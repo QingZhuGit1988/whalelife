@@ -985,6 +985,7 @@ export class Sessions {
           reply = await llm.chat({
             provider: activeTools.length ? glmToolProvider(p.provider) : p.provider, messages, tools: activeTools,
             includePerformance: true,
+            session_id: id,
             onChunk: channelPictures.length ? undefined : stream?.push ?? onChunk, signal: requestSignal,
             ...(layout === "claude" && frame.volatileStart !== undefined ? { cacheVolatileStart: frame.volatileStart } : {}),
             ...(showReasoning && route?.onReasoning && {

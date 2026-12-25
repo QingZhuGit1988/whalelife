@@ -7,6 +7,10 @@ import type { PersonaDraftState, PersonaSaveOutcomeState } from './persona-draft
 
 export const EDIT_DRAFT_KEY = 'whalelife.personaEditDrafts'
 
+export function isPersonaEditReload(activation: NavigationActivation | null, currentUrl: string): boolean {
+  return activation?.navigationType === 'reload' && activation.entry?.url === currentUrl
+}
+
 type Draft = PersonaDraftState
 type Outcome = PersonaSaveOutcomeState
 

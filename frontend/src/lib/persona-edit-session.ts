@@ -4,7 +4,7 @@
  */
 
 import { ref } from 'vue'
-import { decodeEditDrafts, EDIT_DRAFT_KEY, encodeEditDrafts } from './persona-edit-cache'
+import { decodeEditDrafts, EDIT_DRAFT_KEY, encodeEditDrafts, isPersonaEditReload } from './persona-edit-cache'
 import {
   createPersonaSaveOutcome,
   sharedPersonaDrafts as drafts,
@@ -14,16 +14,16 @@ import {
 import { markPersonaEditing } from './persona-transfer'
 
 export const draftStorageFailed = ref(false)
-let leavingForLegacy = false
+export const canIdentifyReload = 'onpageswap' in window
 
-export function discardOnConsoleSwitch() {
-  leavingForLegacy = true
-}
+// 首屏脚本执行过时仅从其闭包领取一次。单独加载模块时仍能自行清理。
+declare const takeWhaleLifePersonaEditDrafts: (() => string | null) | null
 
 function restore() {
-  const raw = sessionStorage.getItem(EDIT_DRAFT_KEY)
+  const early = typeof takeWhaleLifePersonaEditDrafts === 'function' ? takeWhaleLifePersonaEditDrafts() : null
+  const raw = early ?? sessionStorage.getItem(EDIT_DRAFT_KEY)
   if (!raw) return
-  sessionStorage.removeItem(EDIT_DRAFT_KEY)
+  if (!early) sessionStorage.removeItem(EDIT_DRAFT_KEY)
   const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined
   if (navigation?.type !== 'reload') return
   const { rows, selected } = decodeEditDrafts(raw)
@@ -42,34 +42,38 @@ function restore() {
   if (drafts.size) selection.id = selected
 }
 
-// 页面显示期间不留明文副本，避免 window.open 连同 sessionStorage 一起复制正文。
-// 离开前先检查可用容量。用户取消离开时仍保留内存草稿。
-function backup(checkOnly: boolean) {
-  if (!drafts.size || leavingForLegacy) return
+// 地址栏跳转和刷新都会触发 beforeunload。这里只用等长占位符测试容量，不写入正文。
+// Chrome 在导航停止、请求中止或返回 204 时不会换页，编辑和下一次刷新仍然有效。
+function checkCapacity() {
   try {
-    const data = encodeEditDrafts(drafts, outcomes, selection.id)
-    if (!data) return
-    sessionStorage.setItem(EDIT_DRAFT_KEY, data)
-    if (checkOnly) sessionStorage.removeItem(EDIT_DRAFT_KEY)
+    const length = encodeEditDrafts(drafts, outcomes, selection.id).length
+    sessionStorage.setItem(EDIT_DRAFT_KEY, '\u3000'.repeat(length))
+    sessionStorage.removeItem(EDIT_DRAFT_KEY)
     draftStorageFailed.value = false
   } catch {
     draftStorageFailed.value = true
-    try { sessionStorage.removeItem(EDIT_DRAFT_KEY) } catch { /* 存储不可用 */ }
   }
 }
 
 export function installPersonaEditSession() {
   try { restore() } catch { draftStorageFailed.value = true }
   window.addEventListener('beforeunload', event => {
-    if (!drafts.size || leavingForLegacy) return
-    backup(true)
-    if (draftStorageFailed.value) {
+    if (!drafts.size) return
+    if (canIdentifyReload) checkCapacity()
+    if (!canIdentifyReload || draftStorageFailed.value) {
       event.preventDefault()
       event.returnValue = true
     }
   })
-  window.addEventListener('pagehide', event => {
-    if (!event.persisted) backup(false)
+  // 浏览器刷新不一定发出 navigate。仅在即将交给同一页的重载文档时暂存一次，
+  // 普通离开、换版、前进后退及不能确定目标的导航均不交接。
+  window.addEventListener('pageswap', event => {
+    if (!event.isTrusted || !drafts.size || !isPersonaEditReload(event.activation, location.href)) return
+    try {
+      const data = encodeEditDrafts(drafts, outcomes, selection.id)
+      if (data) sessionStorage.setItem(EDIT_DRAFT_KEY, data)
+    } catch {
+      draftStorageFailed.value = true
+    }
   })
-  window.addEventListener('pageshow', () => { leavingForLegacy = false })
 }

@@ -26,6 +26,9 @@ import {
   bindLogs,
 } from "./views.js";
 
+// 旧版不接收新版的编辑草稿。清掉升级前或新版启动未完成时遗留的单次刷新数据。
+try { sessionStorage.removeItem("whalelife.personaEditDrafts"); } catch { /* 浏览器禁用存储 */ }
+
 const pages = {
   memory: { name: "记忆管理", render: renderMemory, bind: bindMemory },
   personas: { name: "人格配置", render: renderPersonas, bind: bindPersonas },

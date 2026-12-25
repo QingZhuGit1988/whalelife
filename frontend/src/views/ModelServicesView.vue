@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import Alert from '@/components/ui/Alert.vue'
 import Badge from '@/components/ui/Badge.vue'
@@ -261,9 +261,6 @@ function clearModelEditorState() {
   modelDimensionsError.value = ''
   modelContextText.value = ''
   modelContextError.value = ''
-  modelList.value = null
-  modelListLoading.value = ''
-  modelListError.value = ''
 }
 
 function applySnapshot(data: ConfigSnapshot) {
@@ -290,6 +287,7 @@ function applySnapshot(data: ConfigSnapshot) {
 
 async function load() {
   const seq = ++loadSeq
+  resetModelList()
   loading.value = true
   error.value = ''
   notice.value = ''
@@ -1004,9 +1002,6 @@ function openModelEditor(model: ModelRow, removeOnCancel: boolean) {
   modelDimensionsError.value = ''
   modelContextText.value = model.context_window == null ? '' : String(model.context_window)
   modelContextError.value = ''
-  modelList.value = null
-  modelListError.value = ''
-  modelListLoading.value = ''
   delete modelFormErrors.value[model.uiKey]
   deleteModelKey.value = ''
 }
@@ -1060,10 +1055,6 @@ function confirmDeleteModel(model: ModelRow) {
   delete modelFormErrors.value[key]
   delete testResults.value[key]
   delete compatResults.value[key]
-  if (modelList.value?.uiKey === key) {
-    modelList.value = null
-    modelListError.value = ''
-  }
   if (editingModelKey.value === key) closeModelEditor()
   deleteModelKey.value = ''
   notice.value = model.saved
@@ -1093,10 +1084,6 @@ function setModelIdentifier(model: ModelRow, value: string) {
 function setModelProvider(model: ModelRow, value: string) {
   model.provider = value
   if (modelFilter.value) modelFilter.value = ''
-  if (editingModelKey.value === model.uiKey) {
-    modelList.value = null
-    modelListError.value = ''
-  }
   delete modelFormErrors.value[model.uiKey]
 }
 
@@ -1301,14 +1288,33 @@ function draftProbeProblem(model: ModelRow) {
 }
 
 // ---------- 模型列表 ----------
+let modelListSeq = 0
+const modelListProvider = computed(() => {
+  const row = models.value.find((model) => model.uiKey === editingModelKey.value)
+  return row && providerForModel(row)
+})
+
+function resetModelList() {
+  modelListSeq++
+  modelList.value = null
+  modelListLoading.value = ''
+  modelListError.value = ''
+}
+
+// 连接可在模型编辑期间改地址、协议或应用预设。同步作废旧请求，
+// 即使切回同一连接，也不能让之前的结果、错误或结束状态覆盖新请求。
+watch([editingModelKey, modelListProvider], resetModelList, { deep: true, flush: 'sync' })
+
 async function fetchModelList(model: ModelRow) {
-  if (modelListLoading.value || saving.value) return
-  const provider = providerForModel(model)
+  if (modelListLoading.value || saving.value || loading.value || editingModelKey.value !== model.uiKey)
+    return
+  const provider = modelListProvider.value
   if (!provider) {
     modelListError.value = '请先选择所属连接。'
     return
   }
   const key = model.uiKey
+  const seq = ++modelListSeq
   modelListLoading.value = key
   modelListError.value = ''
   modelList.value = null
@@ -1318,6 +1324,7 @@ async function fetchModelList(model: ModelRow) {
       : await post<any>('/api/model-config/models/draft', {
           provider: providerDraftPayload(provider),
         })
+    if (seq !== modelListSeq) return
     const ids: string[] = Array.isArray(raw?.models)
       ? raw.models.filter((value: unknown): value is string => typeof value === 'string')
       : []
@@ -1342,20 +1349,24 @@ async function fetchModelList(model: ModelRow) {
     }))
     modelList.value = { uiKey: key, details }
   } catch (caught: any) {
+    if (seq !== modelListSeq) return
     modelListError.value = String(caught?.message ?? '获取模型列表失败')
   } finally {
-    if (modelListLoading.value === key) modelListLoading.value = ''
+    if (seq === modelListSeq) modelListLoading.value = ''
   }
 }
 
 function applyModelListItem(model: ModelRow, item: ModelListItem) {
+  const list = modelList.value
+  if (
+    saving.value || loading.value || editingModelKey.value !== model.uiKey ||
+    list?.uiKey !== model.uiKey || !list.details.includes(item)
+  ) return
   model.model = item.id
   if (model.type === 'chat' && typeof item.context_window === 'number') {
     model.context_window = item.context_window
-    if (editingModelKey.value === model.uiKey) {
-      modelContextText.value = String(item.context_window)
-      modelContextError.value = ''
-    }
+    modelContextText.value = String(item.context_window)
+    modelContextError.value = ''
   }
   delete modelFormErrors.value[model.uiKey]
 }
@@ -2065,7 +2076,7 @@ onMounted(load)
                         variant="outline"
                         size="sm"
                         class="shrink-0"
-                        :disabled="saving || modelListLoading !== ''"
+                        :disabled="saving || loading || modelListLoading !== ''"
                         @click="fetchModelList(model)"
                       >
                         <Icon name="refresh" />
@@ -2090,7 +2101,8 @@ onMounted(load)
                         <li v-for="item in modelList.details" :key="item.id">
                           <button
                             type="button"
-                            class="flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            :disabled="saving || loading"
+                            class="flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
                             @click="applyModelListItem(model, item)"
                           >
                             <span class="min-w-0 break-all font-mono text-[11px]">{{ item.id }}</span>

@@ -1267,6 +1267,73 @@ test("人格回执只核销点击时的字段，等待期间新增的输入能�
   assert.deepEqual(mergePersonaSavedFields(clicked, clicked, written, written, true), written);
 });
 
+test("人格草稿只在同一地址的实际刷新交接，排除切版、历史遍历及无法识别的导航", async () => {
+  const { isPersonaEditReload } = await import(new URL("../frontend/src/lib/persona-edit-cache.ts", import.meta.url).href);
+  const url = "http://127.0.0.1:12345/new#models";
+  const entry = { url };
+  assert.equal(isPersonaEditReload({ navigationType: "reload", entry }, url), true);
+  for (const navigationType of ["traverse", "replace", "push", undefined]) {
+    assert.equal(isPersonaEditReload({ navigationType, entry }, url), false);
+  }
+  for (const next of [null, undefined, {}, { url: null }, { url: url.replace("/new", "/") }, { url: url + "-other" }]) {
+    assert.equal(isPersonaEditReload({ navigationType: "reload", entry: next }, url), false);
+  }
+  assert.equal(isPersonaEditReload(null, url), false);
+});
+
+test("主脚本尚未启动时首屏脚本已取走正文，重复刷新保留，普通离页放弃", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const { runInNewContext } = await import("node:vm");
+  const { EDIT_DRAFT_KEY } = await import(new URL("../frontend/src/lib/persona-edit-cache.ts", import.meta.url).href);
+  const script = await readFile(new URL("../frontend/public/theme-init.js", import.meta.url), "utf8");
+  const raw = JSON.stringify({ rows: [{ id: "one", draft: { dirty: true, prompt: "临时输入" } }] });
+  const url = "http://127.0.0.1:12345/new#models";
+  function start(type = "reload") {
+    const sessionStorage = new Map([[EDIT_DRAFT_KEY, raw]]);
+    const events = new Map<string, (event: object) => void>();
+    const held = new Map<string, Promise<void>>();
+    const take = runInNewContext(script + "\ntakeWhaleLifePersonaEditDrafts", {
+      window: { addEventListener: events.set.bind(events), removeEventListener: events.delete.bind(events) },
+      document: { documentElement: { classList: { toggle() {} }, dataset: {}, style: {} } },
+      performance: { getEntriesByType: () => [{ type }] },
+      location: { href: url },
+      sessionStorage: {
+        getItem: sessionStorage.get.bind(sessionStorage),
+        setItem: sessionStorage.set.bind(sessionStorage),
+        removeItem: sessionStorage.delete.bind(sessionStorage),
+      },
+      navigator: { locks: { request(name: string, options: { mode: string }, callback: () => Promise<void>) {
+        assert.equal(options.mode, "shared");
+        const hold = callback().finally(() => held.delete(name));
+        held.set(name, hold);
+        return hold;
+      } } },
+      queueMicrotask,
+    });
+    assert.equal(sessionStorage.size, 0);
+    return { take, events, held, sessionStorage };
+  }
+  const first = start();
+  assert.equal(first.held.has("whalelife.persona-edit.one"), true);
+  assert.equal(first.take(), raw);
+  assert.equal(first.take(), null);
+  assert.equal(first.events.size, 0);
+  await Promise.all(first.held.values());
+  assert.equal(first.held.size, 0);
+  for (const navigationType of ["reload", "push", "traverse"]) {
+    const page = start();
+    const activation = { navigationType, entry: { url } };
+    page.events.get("pageswap")!({ isTrusted: false, activation });
+    assert.equal(page.sessionStorage.size, 0);
+    page.events.get("pageswap")!({ isTrusted: true, activation });
+    assert.equal(page.sessionStorage.get(EDIT_DRAFT_KEY), navigationType === "reload" ? raw : undefined);
+    assert.equal(page.take(), null);
+  }
+  const other = start("navigate");
+  assert.equal(other.take, null);
+  assert.equal(other.held.size, 0);
+});
+
 test("人格编辑只恢复有版本的草稿，不缓存服务端配置或重放操作", async () => {
   const { encodeEditDrafts, decodeEditDrafts } = await import(new URL("../frontend/src/lib/persona-edit-cache.ts", import.meta.url).href);
   const draft = {

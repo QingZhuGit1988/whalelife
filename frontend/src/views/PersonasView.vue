@@ -24,7 +24,7 @@ import Textarea from '@/components/ui/Textarea.vue'
 import { api, post } from '@/lib/api'
 import { navigate } from '@/lib/router'
 import { resumeDraft } from '@/lib/persona-edit-cache'
-import { draftStorageFailed } from '@/lib/persona-edit-session'
+import { canIdentifyReload, draftStorageFailed } from '@/lib/persona-edit-session'
 import {
   applyPersonaMutation,
   createPersonaSaveOutcome,
@@ -1993,8 +1993,10 @@ onMounted(async () => {
             <span role="status" class="min-w-0 flex-1">上一笔已写入，但暂时无法核对最新配置。可先点击「重试核对」。</span>
             <Button id="persona-verify-retry" variant="outline" size="sm" :disabled="saving || saveSubmitInFlightLocked" @click="retryVerifySave">重试核对</Button>
           </div>
-          <p v-if="hasDraft(selectedId)" role="status" class="text-xs leading-relaxed" :class="draftStorageFailed ? 'text-warning' : 'text-muted-foreground'">
-            {{ draftStorageFailed ? '浏览器临时存储不可用，整页刷新会丢失未保存的修改。' : '刷新后可在本标签页恢复草稿。关闭标签页前请先保存。' }}
+          <p v-if="hasDraft(selectedId)" role="status" class="text-xs leading-relaxed" :class="!canIdentifyReload || draftStorageFailed ? 'text-warning' : 'text-muted-foreground'">
+            <template v-if="!canIdentifyReload">此浏览器无法识别刷新，请在离开或刷新前保存修改。</template>
+            <template v-else-if="draftStorageFailed">浏览器临时存储不可用，整页刷新会丢失未保存的修改。</template>
+            <template v-else>刷新后可在本标签页恢复草稿。关闭标签页前请先保存。</template>
           </p>
           <p v-if="targetDeleting && !deleteConfirm" class="text-xs text-muted-foreground">正在删除人格「{{ selected?.name || selected?.id || '' }}」…</p>
           <p v-if="loadingPrompt" class="text-xs text-muted-foreground">正在读取人格正文…</p>
@@ -2158,7 +2160,7 @@ onMounted(async () => {
                   完整人格提示词
                 </label>
                 <p class="text-[11px] leading-normal text-muted-foreground">
-                  默认只导出人格名称；勾选完整人格提示词后，接收插件会收到该人格的完整原文。
+                  默认只导出已保存的人格名称。勾选完整人格提示词后，插件也会收到已保存的完整原文。
                 </p>
               </fieldset>
             </template>
@@ -2227,6 +2229,9 @@ onMounted(async () => {
             <p class="text-xs text-muted-foreground">
               {{ transferReviewExporting ? '接收插件' : '来源插件' }}
               <strong class="text-foreground">{{ transferSelectedPlugin?.name || transferSelectedPlugin?.id }}<span v-if="transferSelectedPlugin?.name && transferSelectedPlugin.name !== transferSelectedPlugin.id"> · {{ transferSelectedPlugin.id }}</span></strong>
+            </p>
+            <p v-if="transferReviewExporting" class="text-xs leading-relaxed text-muted-foreground">
+              仅导出已勾选字段的已保存版本，不含未保存的修改。如果其他窗口正在刷新，请先取消并核对。
             </p>
             <div class="flex flex-col gap-1 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs">
               <span class="text-muted-foreground">{{ transferReviewNameMode }}</span>

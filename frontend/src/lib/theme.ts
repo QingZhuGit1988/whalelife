@@ -31,12 +31,11 @@ function readStored(): ThemeMode {
 
 export const themeMode = ref<ThemeMode>(readStored())
 
-function systemPrefersDark() {
-  return media ? media.matches : false
-}
+// MediaQueryList 不是响应式对象，变化时要让宿主和插件页同时读到新的系统偏好。
+const systemDark = ref(media?.matches ?? false)
 
 export const isDark = computed(() =>
-  themeMode.value === 'dark' || (themeMode.value === 'system' && systemPrefersDark()),
+  themeMode.value === 'dark' || (themeMode.value === 'system' && systemDark.value),
 )
 
 /** 把当前模式同步到 <html>：class + color-scheme + data 属性。 */
@@ -61,8 +60,12 @@ export function setThemeMode(mode: ThemeMode) {
 /** 系统主题变化时，仅 system 模式需要跟随。 */
 export function watchSystemTheme() {
   if (!media) return () => {}
-  const onChange = () => { if (themeMode.value === 'system') applyTheme() }
+  const onChange = () => {
+    systemDark.value = media.matches
+    if (themeMode.value === 'system') applyTheme()
+  }
   media.addEventListener('change', onChange)
+  onChange()
   return () => media.removeEventListener('change', onChange)
 }
 

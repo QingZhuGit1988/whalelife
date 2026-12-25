@@ -1139,6 +1139,21 @@ test("迟到的人格保存回执只推进未再编辑的字段，保留同字�
   assert.deepEqual(next, { ...latest, name: local.name });
 });
 
+test("重试核对与直接保存都只承认核对耗尽时尚未补改且之后未变化的字段", async () => {
+  const { personaSavedBaseline } = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  const saved = { name: "已写", model: "chat", prompt: "原稿" };
+  const local = { name: "主动修改", model: "alternate", prompt: "补写" };
+  const shown = { name: "原名", model: "", prompt: "原稿" };
+  assert.deepEqual(personaSavedBaseline(local, saved, shown, shown),
+    { originalName: shown.name, originalModel: "", originalPrompt: saved.prompt });
+  for (const base of [{ model: "" }, { name: "另一个旧名", model: "" }]) {
+    assert.deepEqual(personaSavedBaseline(local, saved, shown, base),
+      { originalName: saved.name, originalModel: "", originalPrompt: saved.prompt });
+  }
+  assert.deepEqual(personaSavedBaseline(local, saved, shown, { name: shown.name }),
+    { originalName: shown.name, originalModel: saved.model, originalPrompt: saved.prompt });
+});
+
 test("人格回执只核销点击时的字段，等待期间新增的输入能继续编辑", async () => {
   const { mergePersonaSavedFields } = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
   const clicked = { name: "曾用名", model: "chat", prompt: "第一笔" };

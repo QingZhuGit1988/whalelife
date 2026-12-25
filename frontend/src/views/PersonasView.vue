@@ -474,6 +474,7 @@ async function performReload() {
     current.applied = current.version
     current.verifying = 0
     current.exhausted = false
+    current.retryBase = null
     current.verifyError = ''
     current.failure = ''
     current.interrupted = null
@@ -523,7 +524,7 @@ function reconcileSavedBaseline(outcome: PersonaSaveOutcomeState) {
   const latest = { ...personaListMeta(meta, saved), prompt: saved.prompt }
   const merge = (fields: PersonaFormFields) => mergePersonaSavedFields(fields, submitted, saved, latest, true)
   const baselineFor = (next: PersonaFormFields) => ({
-    ...personaSavedBaseline(next, saved, latest),
+    ...personaSavedBaseline(next, saved, latest, outcome.retryBase),
     promptRevision: String(persona.revision),
     configRevision: String((meta ? config.value : outcome.config).revision),
   })
@@ -588,6 +589,17 @@ function scheduleVerifyRetry(outcome: PersonaSaveOutcomeState, version: number) 
     entry.timer = null
     verifyRetries.set(id, entry)
     // 自动重试耗尽：解除保存锁定但保留草稿；核对仍需完成（保存前会先重试，或手动点「重试核对」）。
+    if (!outcome.retryBase) {
+      outcome.retryBase = {}
+      // 此后才主动修改的字段可沿用眼前的列表值，前提是保存时核对仍一致。
+      // 已在等待回执期间修改的字段继续对照自己的写入，不能借切页重读消除冲突。
+      const sent = outcome.submitted
+      if (sent && selectedId.value === id && promptReady.value && !formOutdated.value &&
+          personaConfigReadSeq() !== outcome.configReadAtSubmit) {
+        if (editName.value.trim() === sent.name) outcome.retryBase.name = originalName.value
+        if ((editModel.value || null) === sent.model) outcome.retryBase.model = originalModel.value
+      }
+    }
     outcome.exhausted = true
     outcome.verifying = 0
     setNotice('上一笔已写入，但未能核对最新配置。请点击「重试核对」或直接「保存」先核对再提交。整页刷新会丢失未保存的补写。')
@@ -792,8 +804,11 @@ async function saveSelected(activate: boolean) {
     error.value = '请填写人格名称。'
     return
   }
-  const original = { name: originalName.value.trim(), model: originalModel.value || null }
   const recovering = personaVerifyExhausted(outcome)
+  const original = recovering ? {
+    name: outcome.retryBase?.name ?? outcome.persona.name,
+    model: (outcome.retryBase?.model ?? outcome.persona.model) || null,
+  } : { name: originalName.value.trim(), model: originalModel.value || null }
   const interrupted = outcome.interrupted
   const previous = recovering ? outcome.submitted : interrupted
   const outdatedAtClick = formOutdated.value
@@ -864,6 +879,7 @@ async function saveSelected(activate: boolean) {
     outcome.persona = saved
     // 比对等待期间的补写要用点击时的表单，不能用合并过服务端字段的请求。
     outcome.submitted = clicked
+    outcome.retryBase = null
     outcome.configRevisionBefore = cfgRevision
     outcome.configReadAtSubmit = readAtSubmit
     outcome.activate = activate

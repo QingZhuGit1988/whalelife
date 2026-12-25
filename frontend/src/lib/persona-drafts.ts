@@ -96,6 +96,8 @@ export interface PersonaSaveOutcomeState {
   verifying: number
   /** 自动核对重试已耗尽：保存按钮不再锁定，但保存前必须先重试核对，保留草稿。 */
   exhausted: boolean
+  /** 首次核对耗尽时仍未补改的字段，记录当时已展示的列表值。重试不能消除此前已存在的冲突。 */
+  retryBase: Partial<Pick<PersonaFormFields, 'name' | 'model'>> | null
   /** 最近一次核对失败的原因；恢复核对成功后清空。 */
   verifyError: string
   seq: number
@@ -125,6 +127,7 @@ export function createPersonaSaveOutcome(): PersonaSaveOutcomeState {
     applied: 0,
     verifying: 0,
     exhausted: false,
+    retryBase: null,
     verifyError: '',
     seq: 0,
     id: '',
@@ -317,10 +320,11 @@ export function personaSavedBaseline(
   merged: PersonaFormFields,
   saved: PersonaFormFields,
   latest: PersonaFormFields,
+  retryBase: PersonaSaveOutcomeState['retryBase'] = null,
 ) {
   return {
-    originalName: merged.name.trim() === latest.name ? latest.name : saved.name,
-    originalModel: merged.model === latest.model ? latest.model : saved.model,
+    originalName: merged.name.trim() === latest.name || retryBase?.name === latest.name ? latest.name : saved.name,
+    originalModel: merged.model === latest.model || retryBase?.model === latest.model ? latest.model : saved.model,
     originalPrompt: saved.prompt,
   }
 }

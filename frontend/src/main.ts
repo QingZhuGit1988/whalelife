@@ -5,6 +5,9 @@
 import { createApp, vaporInteropPlugin } from 'vue'
 import App from './App.vue'
 import './styles/main.css'
+import { installPersonaEditSession } from './lib/persona-edit-session'
+
+installPersonaEditSession()
 
 // 规范 1.2：Vapor 与 VDOM（reka-ui）混用必须注册互操作插件。
 createApp(App).use(vaporInteropPlugin).mount("#app")

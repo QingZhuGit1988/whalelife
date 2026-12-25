@@ -23,6 +23,8 @@ import { modelSelectOptions, namedOptions } from '@/lib/select-options'
 import Textarea from '@/components/ui/Textarea.vue'
 import { api, post } from '@/lib/api'
 import { navigate } from '@/lib/router'
+import { resumeDraft } from '@/lib/persona-edit-cache'
+import { draftStorageFailed } from '@/lib/persona-edit-session'
 import {
   applyPersonaMutation,
   createPersonaSaveOutcome,
@@ -180,9 +182,14 @@ function publishCreateOutcome(id: string, message: string, selectionVersion: num
 async function applyCreateOutcome() {
   const { version, selectionVersion, personaId: id, notice: message } = createOutcome
   // 200 只确认新 ID。即使一直留在本页，等待回执时名称、模型和当前人格也可能已被别窗修改。
+  const editing = selectedId.value
   const requested = configRequestSeq + 1
   await loadConfig()
   if (!applyAlive || createOutcome.version !== version) return
+  if (!id && editing && selected.value && !personas.value.some(item => item.id === editing)) {
+    setCreateError('配置已变化，本次未创建。已保留新建草稿。原编辑对象已不在列表中，编辑区已切换到「' +
+      (selected.value.name || selectedId.value) + '」（' + selectedId.value + '），请核对后再保存。')
+  }
   const listed = requested === configRequestSeq && !error.value && personas.value.some((item: any) => item.id === id)
   if (id && listed && selectionVersion === createDraft.selectionVersion) {
     if (selectedId.value !== id) selectPersona(id)
@@ -312,6 +319,11 @@ function syncLoadedDraft() {
 function restoreDraft(id: string): boolean {
   const draft = personaDrafts.get(id)
   if (!draft) return false
+  if (draft.follow) {
+    const meta = personas.value.find((item: any) => item.id === id)
+    if (!meta || !config.value?.revision) return false
+    resumeDraft(draft, { name: meta.name, model: meta.model ?? '' }, config.value.revision)
+  }
   // 在途提交未回执时保留用户草稿自身名称/模型（否则「写入前暂扣」切回会把刚提交的新名称覆盖成服务端旧名）；
   // 防覆盖由在途期间锁住保存按钮 + 回执到达后的最新列表核对合并共同保证。
   editName.value = draft.name
@@ -462,6 +474,7 @@ function selectPersona(id: string, userSelected = false) {
 watch(selectedId, (id, previousId) => {
   // 先把上一个人格的未保存修改收进草稿表（同时保持编辑锁），再切换。
   if (previousId && previousId !== id) syncLoadedDraft()
+  if (id) sharedPersonaSelection.id = id
   reloadConfirm.value = false
   deleteConfirm.value = false
   void loadPrompt(id)
@@ -620,7 +633,7 @@ function scheduleVerifyRetry(outcome: PersonaSaveOutcomeState, version: number) 
     }
     outcome.exhausted = true
     outcome.verifying = 0
-    setNotice('上一笔已写入，但未能核对最新配置。请点击「重试核对」或直接「保存」先核对再提交。整页刷新会丢失未保存的补写。')
+    setNotice('上一笔已写入，但未能核对最新配置。请点击「重试核对」或直接「保存」先核对再提交。')
     return
   }
   entry.timer = setTimeout(() => {
@@ -1977,9 +1990,12 @@ onMounted(async () => {
             v-if="saveVerifyExhausted"
             class="flex flex-wrap items-center gap-2 rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-xs leading-relaxed text-warning"
           >
-            <span role="status" class="min-w-0 flex-1">上一笔已写入，但暂时无法核对最新配置。整页刷新会丢失未保存的补写，可先点击「重试核对」。</span>
+            <span role="status" class="min-w-0 flex-1">上一笔已写入，但暂时无法核对最新配置。可先点击「重试核对」。</span>
             <Button id="persona-verify-retry" variant="outline" size="sm" :disabled="saving || saveSubmitInFlightLocked" @click="retryVerifySave">重试核对</Button>
           </div>
+          <p v-if="hasDraft(selectedId)" role="status" class="text-xs leading-relaxed" :class="draftStorageFailed ? 'text-warning' : 'text-muted-foreground'">
+            {{ draftStorageFailed ? '浏览器临时存储不可用，整页刷新会丢失未保存的修改。' : '刷新后可在本标签页恢复草稿。关闭标签页前请先保存。' }}
+          </p>
           <p v-if="targetDeleting && !deleteConfirm" class="text-xs text-muted-foreground">正在删除人格「{{ selected?.name || selected?.id || '' }}」…</p>
           <p v-if="loadingPrompt" class="text-xs text-muted-foreground">正在读取人格正文…</p>
           <p v-else-if="selected && !promptReady" class="text-xs text-muted-foreground">尚未读取到所选人格的正文，保存暂不可用；请点击「重新读取」。</p>

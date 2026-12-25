@@ -1011,6 +1011,7 @@ input.pref-toggle[type="checkbox"] {
 .service-line small {
   display: block;
   font-size: 11px;
+  overflow-wrap: anywhere;
 }
 .service-line .badge {
   margin-left: auto;

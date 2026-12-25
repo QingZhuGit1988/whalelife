@@ -16,6 +16,8 @@ export interface PersonaDraftState {
   promptRevision: string
   configRevision: string
   dirty: boolean
+  /** 刷新时已有成功回执，等首次读到对应配置后按字段核对。 */
+  follow?: { name: boolean; model: boolean; retryName?: string; retryModel?: string }
 }
 
 export const sharedPersonaDrafts = new Map<string, PersonaDraftState>()

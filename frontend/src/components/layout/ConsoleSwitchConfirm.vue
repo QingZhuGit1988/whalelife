@@ -8,11 +8,13 @@ import { onMounted, onUnmounted } from 'vue'
 import Button from '@/components/ui/Button.vue'
 import { cancelConsoleSwitch, confirmConsoleSwitch } from '@/lib/console-switch'
 import { sharedConsoleSwitch } from '@/lib/console-switch-state'
+import { discardOnConsoleSwitch } from '@/lib/persona-edit-session'
 
 const state = sharedConsoleSwitch
 
 function proceed() {
   const href = confirmConsoleSwitch(state)
+  discardOnConsoleSwitch()
   window.location.assign(href)
 }
 

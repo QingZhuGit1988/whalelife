@@ -22,7 +22,7 @@ import Select from '@/components/ui/Select.vue'
 import { modelSelectOptions } from '@/lib/select-options'
 import Switch from '@/components/ui/Switch.vue'
 import { api, post } from '@/lib/api'
-import { accessSettingsState, networkDraftFrom, sameAccessSettings, sameNetworkDraft } from '@/lib/settings-sync'
+import { accessSettingsState, fallbackStopped, networkDraftFrom, sameAccessSettings, sameNetworkDraft } from '@/lib/settings-sync'
 import { cn } from '@/lib/utils'
 
 const emit = defineEmits<{ (event: 'refresh'): void }>()
@@ -409,7 +409,7 @@ async function syncSharedRevisions(source: 'access' | 'startup' | 'network' | 'c
             return
           }
           if (sameNetworkDraft(networkDraftFrom(network.value.settings), networkDraftFrom(fresh.settings))) {
-            if (network.value.effective.directFallback && fresh.effective.enabled && fresh.effective.directFallback === false) {
+            if (fallbackStopped(network.value.effective, fresh.effective)) {
               netDraft.value.direct_fallback = false
             }
             network.value = fresh
@@ -710,8 +710,9 @@ async function saveNetwork() {
           networkConflict.value = true
           return
         }
-        if (fresh.effective.enabled && fresh.effective.directFallback === false) {
+        if (fallbackStopped(current.effective, fresh.effective)) {
           network.value = fresh
+          runtimeUnknown.value = false
           netDraft.value.direct_fallback = false
           networkError.value = '直连回退已在其他窗口临时关闭。已保留输入，请核对开关后再保存。'
           return
@@ -736,10 +737,11 @@ async function saveNetwork() {
     networkError.value = conflictAwareError(caught, '保存网络设置失败')
     if (caught?.status === 409) networkConflict.value = true
     if (typeof current.settings.direct_fallback === 'boolean') {
-      // 无效地址也可能已经临时停用回退。保留用户的表单和错误，只重读实际状态。
+      // 保存或预读失败后也可能发现别窗已临时关停。保留其他输入与原始错误。
       try {
         const fresh = await api<NetworkView>('/api/network')
         if (fresh.revision !== current.revision) networkConflict.value = true
+        if (fallbackStopped(current.effective, fresh.effective)) netDraft.value.direct_fallback = false
         network.value = fresh
         runtimeUnknown.value = false
       } catch {

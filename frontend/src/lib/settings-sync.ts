@@ -14,12 +14,19 @@ export interface NetworkSettingsDraft {
   mirror_url: string
 }
 
+type ProxyRuntime = { enabled: boolean; directFallback?: boolean }
+
+/** 仅同步新观察到的运行中关停。用户看到已关后重新打开，重试应保留明确选择。 */
+export function fallbackStopped(previous: ProxyRuntime, fresh: ProxyRuntime): boolean {
+  return previous.directFallback === true && fresh.enabled && fresh.directFallback === false
+}
+
 function normalizeDownloadMode(value: unknown): string {
   return typeof value === 'string' && (DOWNLOAD_MODE_VALUES as readonly string[]).includes(value) ? value : 'multi'
 }
 
 /** 把 /api/network 的 settings 规范为表单草稿（缺失/非法值按界面默认值处理）。 */
-export function networkDraftFrom(settings: any, effective?: { enabled: boolean; directFallback?: boolean }): NetworkSettingsDraft {
+export function networkDraftFrom(settings: any, effective?: ProxyRuntime): NetworkSettingsDraft {
   return {
     enabled: settings?.enabled === true,
     url: typeof settings?.url === 'string' ? settings.url : '',

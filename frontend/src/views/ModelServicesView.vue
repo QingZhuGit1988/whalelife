@@ -57,7 +57,7 @@ type ProviderRow = ProviderDraft & {
   api_key: string
   clear_key: boolean
 }
-type ModelRow = ModelDraft & { uiKey: string; saved: boolean }
+type ModelRow = ModelDraft & { uiKey: string; saved: boolean; purposeEdited?: boolean }
 
 type ModelListItem = { id: string; context_window: number | null }
 type TestResult = { ok: boolean; message: string; latency_ms?: number; dimensions?: number }
@@ -226,7 +226,7 @@ function canonicalModel(model: ModelDraft) {
 function canonicalState() {
   return JSON.stringify({
     providers: providers.value.map(canonicalProvider),
-    models: models.value.map(canonicalModel),
+    models: models.value.map((row) => canonicalModel(modelForSubmission(row))),
     bindings: bindings.value,
     personaModels: personaModels.value,
   })
@@ -453,18 +453,55 @@ function willClearReasoning(model: ModelRow) {
     config.value?.models.find((item) => item.id === model.id)?.provider !== model.provider
 }
 
-// 连接和模型可以同时编辑。只在校验、测试和保存时按当前协议生成副本，
-// 保留原草稿，切回协议或取消连接编辑时无需覆盖模型上的其他改动。
-function modelForProtocol(model: ModelRow): ModelRow {
-  return willClearReasoning(model)
-    ? { ...model, reasoning_language: null, reasoning_compatibility: null }
-    : model
+// 用途和协议都可以临时切换。校验、测试和保存共用按当前设置生成的副本，
+// 不改写原草稿。未编辑过用途的旧记录仍须经过原有的字段校验。
+function modelForSubmission(model: ModelRow): ModelRow {
+  const omitChat = model.purposeEdited && model.type !== 'chat'
+  const omitDimensions = model.purposeEdited && model.type !== 'embedding'
+  return {
+    ...model,
+    ...(omitDimensions ? { dimensions: null } : {}),
+    ...(omitChat ? { context_window: null } : {}),
+    ...(omitChat || willClearReasoning(model)
+      ? { reasoning_language: null, reasoning_compatibility: null }
+      : {}),
+  }
 }
 
+function hasChatSettings(model: ModelDraft) {
+  return model.context_window != null || !!model.reasoning_language ||
+    !!normalizeReasoningCompatibility(model.reasoning_compatibility)
+}
+
+function hasExtraSettings(model: ModelRow) {
+  return parameterCount(model) > 0 ||
+    (model.type === 'chat' && hasChatSettings(model)) ||
+    (model.type === 'embedding' && model.dimensions != null)
+}
+
+function purposeWarning(model: ModelRow) {
+  if (!model.saved || !model.purposeEdited) return ''
+  const original = config.value?.models.find((item) => item.id === model.id)
+  if (!original || original.type === model.type) return ''
+  if (original.type === 'embedding' && original.dimensions != null)
+    return '保存新用途后将清除预期向量维度。'
+  if (original.type === 'chat' && hasChatSettings(original))
+    return '保存新用途后将清除原有的上下文窗口和思考设置。'
+  return ''
+}
+
+const hiddenSettingChanges = computed(() => {
+  if (!modelFilter.value) return 0
+  const visible = new Set(filteredModels.value)
+  return models.value.filter((model) =>
+    !visible.has(model) && (purposeWarning(model) || (model.type === 'chat' && willClearReasoning(model)))
+  ).length
+})
+
 function modelFormProblem(row: ModelRow) {
-  const model = modelForProtocol(row)
+  const model = modelForSubmission(row)
   if (editingModelKey.value === model.uiKey) {
-    const local = modelParamsError.value || modelDimensionsError.value || modelContextError.value
+    const local = currentModelTextProblem(model)
     if (local) return local
   }
   if (!validId(model.id))
@@ -529,7 +566,8 @@ function isModelSavedUnchanged(model: ModelRow) {
   if (!model.saved) return false
   const original = config.value?.models.find((item) => item.id === model.id)
   if (!original) return false
-  if (JSON.stringify(canonicalModel(model)) !== JSON.stringify(canonicalModel(original))) return false
+  if (JSON.stringify(canonicalModel(modelForSubmission(model))) !== JSON.stringify(canonicalModel(original)))
+    return false
   const provider = providerForModel(model)
   return !!provider && providerIsSavedUnchanged(provider)
 }
@@ -550,7 +588,7 @@ function providerDraftPayload(provider: ProviderRow) {
 }
 
 function modelDraftPayload(row: ModelRow) {
-  const model = modelForProtocol(row)
+  const model = modelForSubmission(row)
   const name = model.name.trim()
   return {
     id: model.id,
@@ -1063,23 +1101,9 @@ function setModelProvider(model: ModelRow, value: string) {
 }
 
 function setModelType(model: ModelRow, value: string) {
+  if (model.type === value) return
   model.type = value
-  if (value !== 'embedding') {
-    model.dimensions = null
-    if (editingModelKey.value === model.uiKey) {
-      modelDimensionsText.value = ''
-      modelDimensionsError.value = ''
-    }
-  }
-  if (value !== 'chat') {
-    model.context_window = null
-    model.reasoning_language = null
-    model.reasoning_compatibility = null
-    if (editingModelKey.value === model.uiKey) {
-      modelContextText.value = ''
-      modelContextError.value = ''
-    }
-  }
+  model.purposeEdited = true
   delete modelFormErrors.value[model.uiKey]
 }
 
@@ -1257,13 +1281,16 @@ function clearModelCompatibility(model: ModelRow) {
   notice.value = '已清除当前模型的思考字段兼容性草稿，保存配置后生效。'
 }
 
-function currentModelTextProblem() {
-  return modelParamsError.value || modelDimensionsError.value || modelContextError.value || ''
+function currentModelTextProblem(model: ModelRow) {
+  if (modelParamsError.value) return modelParamsError.value
+  if (model.type === 'embedding') return modelDimensionsError.value
+  if (model.type === 'chat') return modelContextError.value
+  return ''
 }
 
 function draftProbeProblem(model: ModelRow) {
   if (editingModelKey.value === model.uiKey) {
-    const local = currentModelTextProblem()
+    const local = currentModelTextProblem(model)
     if (local) return local
   }
   if (!providerForModel(model)) return '请先选择所属连接。'
@@ -1551,7 +1578,7 @@ async function save() {
     const payload = savePayload(
       snapshot,
       providers.value,
-      models.value.map(modelForProtocol),
+      models.value.map(modelForSubmission),
       bindings.value,
       personaModels.value,
     )
@@ -2218,32 +2245,31 @@ onMounted(load)
               <div
                 class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] leading-normal tabular-nums text-muted-foreground"
               >
-                <span v-if="model.dimensions != null">预期维度 {{ model.dimensions }}</span>
-                <span v-if="model.context_window != null">
+                <span v-if="model.type === 'embedding' && model.dimensions != null">预期维度 {{ model.dimensions }}</span>
+                <span v-if="model.type === 'chat' && model.context_window != null">
                   上下文 {{ model.context_window }} token
                 </span>
-                <span v-if="model.reasoning_language">
+                <span v-if="model.type === 'chat' && model.reasoning_language">
                   思考语言 {{ model.reasoning_language === 'zh' ? '优先中文' : model.reasoning_language }}
                 </span>
                 <span v-if="model.type === 'chat' && reasoningEffortValue(model)">
                   思考等级 {{ reasoningEffortValue(model) === 'custom' ? '自定义' : reasoningEffortValue(model) }}
                 </span>
                 <span
-                  v-if="normalizeReasoningCompatibility(model.reasoning_compatibility)"
+                  v-if="model.type === 'chat' && normalizeReasoningCompatibility(model.reasoning_compatibility)"
                   class="break-all font-mono"
                 >
                   兼容：{{ reasoningCompatibilitySummary(model.reasoning_compatibility) }}
                 </span>
                 <span v-if="parameterCount(model)">参数 {{ parameterCount(model) }} 项</span>
-                <span
-                  v-if="model.dimensions == null && model.context_window == null && !model.reasoning_language && !normalizeReasoningCompatibility(model.reasoning_compatibility) && !parameterCount(model)"
-                >
-                  未设置附加参数
-                </span>
+                <span v-if="!hasExtraSettings(model)">未设置附加参数</span>
               </div>
             </template>
 
-            <Alert v-if="willClearReasoning(model)" tone="warning">
+            <Alert v-if="purposeWarning(model)" tone="warning">
+              {{ purposeWarning(model) }}
+            </Alert>
+            <Alert v-else-if="model.type === 'chat' && willClearReasoning(model)" tone="warning">
               当前连接协议不支持思考语言和兼容设置，保存配置时将清除这两项。
             </Alert>
             <Alert
@@ -2478,6 +2504,9 @@ onMounted(load)
     <div
       class="sticky bottom-0 z-10 mt-6 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-border bg-card/95 px-4 py-3 backdrop-blur"
     >
+      <Alert v-if="hiddenSettingChanges" tone="warning" class="w-full break-all">
+        保存时将清除 {{ hiddenSettingChanges }} 个未显示模型的不兼容设置，切回「全部连接」可核对详情。
+      </Alert>
       <div class="mr-auto flex min-w-0 flex-wrap items-center gap-2">
         <Badge v-if="dirty" variant="warning">有未保存改动</Badge>
         <span class="min-w-0 text-[11px] leading-normal text-muted-foreground">

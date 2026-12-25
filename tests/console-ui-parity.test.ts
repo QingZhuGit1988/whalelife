@@ -326,6 +326,12 @@ test("下载回退区分临时关闭、代理未启用和未配置，开关变�
   assert.equal(stopped.direct_fallback, false);
   assert.equal(settingsSync.sameNetworkDraft(active, stopped), false);
   assert.equal(settingsSync.networkDraftFrom({ ...saved, enabled: false }, { enabled: false, directFallback: false }).direct_fallback, true);
+  const on = { enabled: true, directFallback: true };
+  const off = { enabled: true, directFallback: false };
+  assert.equal(settingsSync.fallbackStopped(on, off), true);
+  assert.equal(settingsSync.fallbackStopped(off, off), false);
+  assert.equal(settingsSync.fallbackStopped(on, { ...off, enabled: false }), false);
+  assert.equal(settingsSync.fallbackStopped(on, { enabled: true }), false);
   assert.equal(settingsSync.networkDraftFrom({}).direct_fallback, false);
   assert.equal(settingsSync.networkDraftFrom({ direct_fallback: false }, { enabled: true, directFallback: true }).direct_fallback, false);
 });
@@ -1259,5 +1265,61 @@ test("人格回执只核销点击时的字段，等待期间新增的输入能�
   const current = { ...clicked, model: "alternate", prompt: "第二笔" };
   assert.deepEqual(mergePersonaSavedFields(current, clicked, written, written, true), { ...current, name: "乙" });
   assert.deepEqual(mergePersonaSavedFields(clicked, clicked, written, written, true), written);
+});
+
+test("人格编辑只恢复有版本的草稿，不缓存服务端配置或重放操作", async () => {
+  const { encodeEditDrafts, decodeEditDrafts } = await import(new URL("../frontend/src/lib/persona-edit-cache.ts", import.meta.url).href);
+  const draft = {
+    name: "甲", model: "chat", prompt: "补写", originalName: "原名", originalModel: "",
+    originalPrompt: "原文", promptRevision: "p0", configRevision: "c0", dirty: true,
+  };
+  const drafts = new Map([["one", draft], ["two", { ...draft, dirty: false, prompt: "其他正文" }]]);
+  const state = { inflightSubmit: { name: "甲", model: "chat" }, activate: true, config: { unrelated: "其他配置" } };
+  const raw = encodeEditDrafts(drafts, { one: state }, "one");
+  assert.doesNotMatch(raw, /其他配置|其他正文|activate|inflightSubmit/);
+  const { rows, selected } = decodeEditDrafts(raw);
+  assert.equal(selected, "one");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].review, true);
+  assert.equal(rows[0].draft.prompt, "补写");
+  assert.equal(rows[0].draft.promptRevision, "p0");
+  for (const bad of ["{", null, raw.replace('"one"', '"__proto__"'), raw.replace('"p0"', '""'),
+    raw.replace('"原文"', "null"), raw.replace('"c0"', "3")]) {
+    assert.deepEqual(decodeEditDrafts(bad).rows, []);
+  }
+  assert.equal(encodeEditDrafts(new Map(), {}, ""), "");
+});
+
+test("人格保存已写入但核对耗尽，刷新只跟随未补改的字段，保留正文版本和同字段冲突", async () => {
+  const { draftForReload, resumeDraft } = await import(new URL("../frontend/src/lib/persona-edit-cache.ts", import.meta.url).href);
+  const { planPersonaSave } = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  const sent = { name: "首笔", model: "chat", prompt: "已保存" };
+  const pending = {
+    version: 2, applied: 1, submitted: sent, persona: { ...sent, revision: "p1" }, config: { revision: "c1" },
+  };
+  const draft = {
+    ...sent, prompt: "补写", originalName: "乙", originalModel: "", originalPrompt: "旧正文",
+    promptRevision: "p0", configRevision: "c0", dirty: true,
+  };
+  const fresh = { name: "乙", model: "" };
+  for (const edit of [{}, { name: "再改名" }, { model: "other" }]) {
+    const restored = draftForReload({ ...draft, ...edit }, pending);
+    resumeDraft(restored, fresh, "c2");
+    assert.equal(restored.name, "name" in edit ? edit.name : fresh.name);
+    assert.equal(restored.model, "model" in edit ? edit.model : fresh.model);
+    assert.equal(restored.prompt, "补写");
+    assert.equal(restored.originalPrompt, "已保存");
+    assert.equal(restored.promptRevision, "p1");
+    assert.equal(restored.configRevision, "c2");
+    assert.equal(restored.follow, undefined);
+    const plan = planPersonaSave(restored, { name: restored.originalName, model: restored.originalModel }, null, fresh);
+    assert.equal(plan === null, Object.keys(edit).length !== 0);
+    resumeDraft(restored, sent, "c3");
+    assert.equal(restored.configRevision, "c2");
+  }
+  const edited = draftForReload({ ...draft, name: "耗尽后补写" }, { ...pending, retryBase: { name: "乙" } });
+  resumeDraft(edited, fresh, "c2");
+  assert.equal(edited.originalName, "乙");
+  assert.equal(edited.name, "耗尽后补写");
 });
 

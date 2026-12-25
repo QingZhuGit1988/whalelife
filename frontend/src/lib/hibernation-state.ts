@@ -16,8 +16,7 @@ export const sharedHibernation = reactive<{ data: HibernationSnapshot | null; lo
 // 弹窗读取只接收最近一次请求。保存回执只让位给后来已确认的状态，失败的 GET 不算新快照。
 let snapshotSeq = 0
 let appliedSeq = 0
-let readingSeq = 0
-let lastSave = { seq: 0, previousRevision: '' }
+let activeRead: { seq: number; previousRevisions: Set<string> } | null = null
 function acceptSnapshot(data: HibernationSnapshot): HibernationSnapshot | null {
   if (!data?.revision || typeof data.enabled !== 'boolean' ||
       validIdleMinutes(data.idleMinutes) === null || !Array.isArray(data.alwaysOn) || !Array.isArray(data.plugins)) return null
@@ -30,14 +29,16 @@ function acceptSnapshot(data: HibernationSnapshot): HibernationSnapshot | null {
 export async function saveHibernationState(payload: ReturnType<typeof buildHibernationSavePayload>) {
   const seq = ++snapshotSeq
   const saved = await post<HibernationSnapshot>('/api/plugin-hibernation', payload)
-  if (seq <= lastSave.seq) return
-  lastSave = { seq, previousRevision: saved?.revision === payload.revision ? '' : payload.revision }
+  // 后发的保存若没改值，版本仍然有效，先发的请求仍可能最后写入。
+  // 记录本次读取期间被改过的版本，避免后到的相同值回执抹掉核对依据。
+  const changed = saved?.revision !== payload.revision
+  if (changed) activeRead?.previousRevisions.add(payload.revision)
   if (seq <= appliedSeq) {
     // 导航后的 GET 可能在 POST 写入前就读完，也可能读到别窗改回原值。
     // 只有读到旧版本才需核对。已有读取在途时交给它处理，避免打断新弹窗。
-    if (sharedHibernation.supported && sharedHibernation.data?.revision === lastSave.previousRevision) {
+    if (changed && sharedHibernation.supported && sharedHibernation.data?.revision === payload.revision) {
       sharedHibernation.data = null
-      if (readingSeq !== snapshotSeq) void refreshHibernationState()
+      if (activeRead?.seq !== snapshotSeq) void refreshHibernationState()
     }
     return
   }
@@ -48,13 +49,13 @@ export async function saveHibernationState(payload: ReturnType<typeof buildHiber
 
 export async function refreshHibernationState(): Promise<HibernationSnapshot | null> {
   const seq = ++snapshotSeq
-  const saveAtStart = lastSave
-  readingSeq = seq
+  const read = { seq, previousRevisions: new Set<string>() }
+  activeRead = read
   try {
     const data = await api<HibernationSnapshot>('/api/plugin-hibernation')
     if (seq !== snapshotSeq) return null
     // GET 先读到旧值，响应却晚于保存回执时，也不能把旧值填回按钮或表单。
-    if (lastSave !== saveAtStart && data?.revision === lastSave.previousRevision) {
+    if (data?.revision && read.previousRevisions.has(data.revision)) {
       sharedHibernation.data = null
       return refreshHibernationState()
     }
@@ -69,7 +70,7 @@ export async function refreshHibernationState(): Promise<HibernationSnapshot | n
     }
     return null
   } finally {
-    if (readingSeq === seq) readingSeq = 0
+    if (activeRead === read) activeRead = null
   }
 }
 

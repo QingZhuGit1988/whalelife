@@ -567,9 +567,10 @@ test("人格草稿的配置与正文基线版本不随后续刷新或新建人�
   assert.equal(pd.draftPromptRevisionFor(existing, "p2"), "p0");
   assert.equal(typeof pd.sharedPersonaDrafts.get, "function");
   assert.deepEqual(pd.sharedPersonaCreateDraft, {
-    restored: false, verifying: false, open: false, name: "", model: "", prompt: "", submitting: false, pending: null, error: "",
+    restored: false, verifying: false, open: false, name: "", model: "", prompt: "", submitting: false, pending: null,
+    review: null, selectionVersion: 0, error: "",
   });
-  assert.deepEqual(pd.sharedPersonaCreateOutcome, { version: 0, config: null, personaId: "", notice: "" });
+  assert.deepEqual(pd.sharedPersonaCreateOutcome, { version: 0, selectionVersion: 0, personaId: "", notice: "" });
 });
 
 test("创建待核对记录按实际提交内容更新，只有名称、模型与正文都一致才核销", async () => {

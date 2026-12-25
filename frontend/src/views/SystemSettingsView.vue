@@ -409,7 +409,11 @@ async function syncSharedRevisions(source: 'access' | 'startup' | 'network' | 'c
             return
           }
           if (sameNetworkDraft(networkDraftFrom(network.value.settings), networkDraftFrom(fresh.settings))) {
+            if (network.value.effective.directFallback && fresh.effective.enabled && fresh.effective.directFallback === false) {
+              netDraft.value.direct_fallback = false
+            }
             network.value = fresh
+            runtimeUnknown.value = false
             return
           }
           if (sameNetworkDraft(netDraft.value, networkDraftFrom(fresh.settings))) {
@@ -581,12 +585,13 @@ async function saveStartup() {
 }
 
 // ---------- 网络代理与下载源 ----------
-type NetworkEffective = { enabled: boolean; source: 'settings' | 'env' | null; url: string; noProxy: string[] }
-type NetworkSettings = { enabled: boolean; url: string; no_proxy: string; download_mode: string; mirror_url: string }
+type NetworkEffective = { enabled: boolean; source: 'settings' | 'env' | null; url: string; noProxy: string[]; directFallback?: boolean }
+type NetworkSettings = { enabled: boolean; direct_fallback?: boolean; url: string; no_proxy: string; download_mode: string; mirror_url: string }
 type NetworkView = { revision: string; settings: NetworkSettings; effective: NetworkEffective; invalidProxy?: boolean }
 type NetworkTestResult = { ok: boolean; url: string; status?: number; ms: number; mode: string; proxy: string; error?: string }
 const network = ref<NetworkView | null>(null)
-const netDraft = ref({ enabled: false, url: '', no_proxy: '', download_mode: '', mirror_url: '' })
+const netDraft = ref(networkDraftFrom(null))
+const runtimeUnknown = ref(false)
 const networkLoading = ref(false)
 const networkSaving = ref(false)
 const proxyTesting = ref(false)
@@ -621,7 +626,8 @@ function downloadModeHelp(mode: string) {
 }
 
 function applyNetworkDraft(data: NetworkView) {
-  netDraft.value = networkDraftFrom(data.settings)
+  netDraft.value = networkDraftFrom(data.settings, data.effective)
+  runtimeUnknown.value = false
 }
 
 const networkDirty = computed(() =>
@@ -662,7 +668,9 @@ const networkTestLine = computed(() => {
 })
 
 async function loadNetwork() {
+  if (networkSaving.value) return
   networkLoading.value = true
+  networkNotice.value = ''
   networkError.value = ''
   try {
     const data = await api<NetworkView>('/api/network')
@@ -679,7 +687,7 @@ async function loadNetwork() {
 
 async function saveNetwork() {
   const current = network.value
-  if (!current || networkSaving.value) return
+  if (!current || networkSaving.value || networkLoading.value) return
   if (networkConflict.value) {
     networkError.value = '其它窗口已修改网络设置，请先载入最新设置再保存。'
     return
@@ -693,6 +701,23 @@ async function saveNetwork() {
       enabled: netDraft.value.enabled,
       url: netDraft.value.url.trim(),
       no_proxy: netDraft.value.no_proxy.trim(),
+    }
+    if (typeof current.settings.direct_fallback === 'boolean') {
+      // 另一窗口失败的关停操作不推进配置版本，保存前核对原本开启的运行值。
+      if (netDraft.value.direct_fallback && current.effective.directFallback) {
+        const fresh = await api<NetworkView>('/api/network')
+        if (fresh.revision !== current.revision) {
+          networkConflict.value = true
+          return
+        }
+        if (fresh.effective.enabled && fresh.effective.directFallback === false) {
+          network.value = fresh
+          netDraft.value.direct_fallback = false
+          networkError.value = '直连回退已在其他窗口临时关闭。已保留输入，请核对开关后再保存。'
+          return
+        }
+      }
+      payload.direct_fallback = netDraft.value.direct_fallback
     }
     if (downloadModeSet.has(netDraft.value.download_mode)) {
       payload.download_mode = netDraft.value.download_mode
@@ -709,6 +734,18 @@ async function saveNetwork() {
     void syncSharedRevisions('network')
   } catch (caught: any) {
     networkError.value = conflictAwareError(caught, '保存网络设置失败')
+    if (caught?.status === 409) networkConflict.value = true
+    if (typeof current.settings.direct_fallback === 'boolean') {
+      // 无效地址也可能已经临时停用回退。保留用户的表单和错误，只重读实际状态。
+      try {
+        const fresh = await api<NetworkView>('/api/network')
+        if (fresh.revision !== current.revision) networkConflict.value = true
+        network.value = fresh
+        runtimeUnknown.value = false
+      } catch {
+        runtimeUnknown.value = true
+      }
+    }
   } finally {
     networkSaving.value = false
   }
@@ -1539,6 +1576,27 @@ onUnmounted(() => {
             </div>
             <div class="flex min-w-0 flex-col gap-3">
               <h4 class="text-[13px] font-semibold text-card-foreground">下载源</h4>
+              <div v-if="typeof network.settings.direct_fallback === 'boolean'" class="space-y-2 rounded-lg border border-border bg-muted/40 p-3">
+                <div class="flex items-center justify-between gap-4">
+                  <label class="text-[13px] font-medium" for="network-direct-fallback">公开下载回退直连</label>
+                  <Switch
+                    id="network-direct-fallback"
+                    v-model="netDraft.direct_fallback"
+                    aria-describedby="network-direct-fallback-help"
+                    :disabled="networkSaving || networkLoading || proxyTesting"
+                  />
+                </div>
+                <p id="network-direct-fallback-help" class="text-xs leading-relaxed text-muted-foreground">
+                  默认关闭。检查本体更新、读取商店目录和官方发行清单、下载公开文件时，若代理连接失败，每个符合条件的请求可直连重试一次。模型列表、模型调用、带凭据的请求和原因不明的失败均不回退。
+                </p>
+                <p class="text-xs">
+                  已保存{{ network.settings.direct_fallback ? '开启' : '关闭' }} ·
+                  当前{{ runtimeUnknown ? '待核实' : !network.effective.enabled ? '未使用代理' : network.effective.directFallback ? '开启' : '关闭' }}
+                </p>
+                <Alert v-if="!runtimeUnknown && network.settings.direct_fallback && network.effective.enabled && network.effective.directFallback === false" tone="warning">
+                  直连回退仅在本次运行中临时关闭，重启后可能恢复。请确认开关处于关闭状态，再保存有效的网络设置。
+                </Alert>
+              </div>
               <Field label="本体和插件下载源" for="network-download-mode" :hint="downloadHelpText">
                 <Select
                   id="network-download-mode"

@@ -9,6 +9,7 @@ export interface NetworkSettingsDraft {
   enabled: boolean
   url: string
   no_proxy: string
+  direct_fallback: boolean
   download_mode: string
   mirror_url: string
 }
@@ -18,11 +19,14 @@ function normalizeDownloadMode(value: unknown): string {
 }
 
 /** 把 /api/network 的 settings 规范为表单草稿（缺失/非法值按界面默认值处理）。 */
-export function networkDraftFrom(settings: any): NetworkSettingsDraft {
+export function networkDraftFrom(settings: any, effective?: { enabled: boolean; directFallback?: boolean }): NetworkSettingsDraft {
   return {
     enabled: settings?.enabled === true,
     url: typeof settings?.url === 'string' ? settings.url : '',
     no_proxy: typeof settings?.no_proxy === 'string' ? settings.no_proxy : '',
+    // 保存失败可能已经关闭运行中的回退。只修改其他字段时，不应意外恢复落盘的开启值。
+    // 代理未启用时没有运行中的回退，仍保留之前明确保存的偏好。
+    direct_fallback: settings?.direct_fallback === true && !(effective?.enabled && effective.directFallback === false),
     download_mode: normalizeDownloadMode(settings?.download_mode),
     mirror_url: typeof settings?.mirror_url === 'string' ? settings.mirror_url : '',
   }
@@ -32,6 +36,7 @@ export function networkDraftFrom(settings: any): NetworkSettingsDraft {
 export function sameNetworkDraft(left: NetworkSettingsDraft, right: NetworkSettingsDraft): boolean {
   return left.enabled === right.enabled
     && left.url.trim() === right.url.trim()
+    && left.direct_fallback === right.direct_fallback
     && left.no_proxy.trim() === right.no_proxy.trim()
     && left.download_mode === right.download_mode
     && left.mirror_url.trim() === right.mirror_url.trim()

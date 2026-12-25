@@ -47,7 +47,8 @@ export interface PersonaCreateDraftState {
   /** 读取到的新条目只能用于让用户核对，内容相同不代表属于本窗口。 */
   review: {
     revision: string
-    candidates: { id: string; name: string; matches: boolean }[]
+    /** 仅对核对过正文的候选记录正文版本，配置版本不包含正文变化。 */
+    candidates: { id: string; name: string; matches: boolean; promptRevision: string | null }[]
   } | null
   /** 用户主动切换编辑对象时递增。迟到的创建回执不得撤销这个选择。 */
   selectionVersion: number

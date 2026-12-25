@@ -318,6 +318,63 @@ test("设置草稿比较：未改动的分区可整体刷新，草稿被别窗�
   assert.equal(unavailable.lanEnabled, true);
 });
 
+test("下载回退区分临时关闭、代理未启用和未配置，开关变动参与草稿冲突比较", () => {
+  const saved = { enabled: true, direct_fallback: true };
+  const active = settingsSync.networkDraftFrom(saved, { enabled: true, directFallback: true });
+  const stopped = settingsSync.networkDraftFrom(saved, { enabled: true, directFallback: false });
+  assert.equal(active.direct_fallback, true);
+  assert.equal(stopped.direct_fallback, false);
+  assert.equal(settingsSync.sameNetworkDraft(active, stopped), false);
+  assert.equal(settingsSync.networkDraftFrom({ ...saved, enabled: false }, { enabled: false, directFallback: false }).direct_fallback, true);
+  assert.equal(settingsSync.networkDraftFrom({}).direct_fallback, false);
+  assert.equal(settingsSync.networkDraftFrom({ direct_fallback: false }, { enabled: true, directFallback: true }).direct_fallback, false);
+});
+
+test("休眠模式使用全局、出厂或自定义分钟，保存保留不可编辑偏好和缺少出厂声明的选择", async () => {
+  const hib = await import(new URL("../frontend/src/lib/plugin-hibernation.ts", import.meta.url).href);
+  const snap = {
+    revision: "before", enabled: true, idleMinutes: 11, alwaysOn: ["absent", "clock"],
+    plugins: [
+      { id: "clock", eligible: true, pluginIdleMinutes: 35 },
+      { id: "other", eligible: true },
+      { id: "pending", eligible: true, pluginIdleMinutes: null },
+      { id: "disabled", eligible: false },
+    ],
+    idleMinutesByPlugin: {
+      clock: { mode: "plugin" }, other: { mode: "custom", idleMinutes: 23 }, pending: { mode: "plugin" },
+      absent: { mode: "plugin" }, disabled: { mode: "custom", idleMinutes: 42 },
+    },
+  };
+  const rows = hib.pluginIdleDrafts(snap);
+  const [clock, other, pending] = rows;
+  assert.equal(rows.length, 3);
+  assert.equal(hib.displayedIdleMinutes(clock, "37"), "35");
+  assert.equal(hib.displayedIdleMinutes(other, "37"), "23");
+  assert.equal(pending.keepFactory, true);
+  assert.equal(hib.displayedIdleMinutes(pending, "37"), "37");
+  clock.mode = "global";
+  assert.equal(hib.displayedIdleMinutes(clock, "37"), "37");
+  other.custom = "1440";
+  const payload = hib.buildHibernationSavePayload(snap, false, 37, ["other"], rows);
+  assert.deepEqual(payload, {
+    revision: "before", enabled: false, idleMinutes: 37, alwaysOn: ["absent", "other"],
+    idleMinutesByPlugin: {
+      other: { mode: "custom", idleMinutes: 1440 }, pending: { mode: "plugin" },
+      absent: { mode: "plugin" }, disabled: { mode: "custom", idleMinutes: 42 },
+    },
+  });
+  assert.equal(snap.idleMinutesByPlugin.other.idleMinutes, 23);
+  assert.equal(snap.idleMinutesByPlugin.clock.mode, "plugin");
+  for (const invalid of ["0", "1.5", "1441", "", "1e"]) {
+    other.custom = invalid;
+    assert.throws(() => hib.buildHibernationSavePayload(snap, true, 37, [], rows), /other/);
+  }
+  const legacy = { ...snap, idleMinutesByPlugin: undefined };
+  assert.deepEqual(hib.buildHibernationSavePayload(legacy, true, 37, [], rows), {
+    revision: "before", enabled: true, idleMinutes: 37, alwaysOn: ["absent"],
+  });
+});
+
 test("首次会话迁移只接受合法的 whaleSession，无效值不交给主干", () => {
   const store = (value: string | null) => ({ getItem: () => value });
   assert.equal(sessionInit.readLegacySessionId(store("web_abc_123")), "web_abc_123");

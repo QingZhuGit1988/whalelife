@@ -4,7 +4,7 @@
   Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
 -->
 <script setup vapor lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import ConfirmBar from '@/components/ui/ConfirmBar.vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import Alert from '@/components/ui/Alert.vue'
@@ -356,7 +356,12 @@ async function loadConfig() {
     notePersonaConfigRead()
     const list = Array.isArray(data?.personas) ? data.personas : []
     if (!selectedId.value || !list.some((item: any) => item.id === selectedId.value)) {
-      selectedId.value = data?.activePersona || list[0]?.id || ''
+      // 待核对时，不能因原编辑对象被删或当前聊天人格变化，自动进入未选择的新候选。
+      const known = createDraft.pending?.knownIds
+      const fallback = data?.activePersona || list[0]?.id || ''
+      selectedId.value = known && !known.includes(fallback)
+        ? list.find((item: any) => known.includes(item.id))?.id ?? ''
+        : fallback
     }
   } catch (caught: any) {
     if (seq !== configRequestSeq) return
@@ -379,6 +384,9 @@ async function loadConfig() {
 
 let promptSeq = 0
 let promptLoadingTarget = ''
+type ReviewedDetail = { id: string; prompt: string; revision: string }
+// 只在主动打开候选时交接一次已核实的详情，避免再次读取失败或得到另一个版本。
+let reviewedDetail: ReviewedDetail | null = null
 
 async function loadPrompt(id: string) {
   if (!id) {
@@ -388,7 +396,9 @@ async function loadPrompt(id: string) {
     promptLoadingTarget = ''
     return
   }
-  if (loadingPrompt.value && promptLoadingTarget === id) return
+  const verified = reviewedDetail?.id === id ? reviewedDetail : null
+  if (verified) reviewedDetail = null
+  if (!verified && loadingPrompt.value && promptLoadingTarget === id) return
   const target = id
   // 该人格有未保存草稿：直接恢复草稿，不重新请求覆盖用户输入。
   if (restoreDraft(target)) {
@@ -410,7 +420,7 @@ async function loadPrompt(id: string) {
   promptLoadingTarget = target
   error.value = ''
   try {
-    const data = await api<any>('/api/persona?id=' + encodeURIComponent(target))
+    const data = verified ?? await api<any>('/api/persona?id=' + encodeURIComponent(target))
     if (seq !== promptSeq || selectedId.value !== target) return
     if (typeof data?.id === 'string' && data.id !== target) return
     // 晚到结果不覆盖用户已开始编辑的表单（例如首次进入时重复发起的读取）。
@@ -1102,6 +1112,19 @@ function draftMatchesPending(pending: PersonaCreatePending) {
   )
 }
 
+async function readReviewDetail(id: string): Promise<ReviewedDetail> {
+  const detail = await api<ReviewedDetail>('/api/persona?id=' + encodeURIComponent(id))
+  if (detail?.id !== id || typeof detail.prompt !== 'string' || typeof detail.revision !== 'string' || !detail.revision) {
+    throw new Error('无法核对人格正文。')
+  }
+  return detail
+}
+
+function applyReviewList(data: any) {
+  applyConfigSnapshot(data)
+  if (selectedId.value && !selected.value) selectPersona('')
+}
+
 // 没有明确的成功回执时，新增 ID 与内容匹配只能作为核对线索，不能代用户进入可写表单。
 async function verifyPendingCreate(pending: PersonaCreatePending) {
   const readAtVerify = personaConfigReadSeq()
@@ -1116,24 +1139,25 @@ async function verifyPendingCreate(pending: PersonaCreatePending) {
   // 同一提交仍沿用原配置版本。核对后恰有其他窗口先写入时，主干会返回 409。
   if (revision === pending.revision) return 'not-created'
   const known = new Set(pending.knownIds)
-  const candidates: { id: string; name: string; matches: boolean }[] = []
+  const candidates: NonNullable<typeof createDraft.review>['candidates'] = []
   for (const item of latest.personas) {
     if (!item?.id || known.has(item.id)) continue
     const name = String(item.name ?? '').trim()
     let matches = false
+    let promptRevision: string | null = null
     if (name === pending.name.trim() && (item.model ?? null) === pending.model) {
       try {
-        const detail = await api<any>('/api/persona?id=' + encodeURIComponent(item.id))
-        if (detail?.id !== item.id || typeof detail.prompt !== 'string') return 'unavailable'
+        const detail = await readReviewDetail(item.id)
+        promptRevision = detail.revision
         matches = matchesPendingCreate(item, detail.prompt, pending)
       } catch {
         return 'unavailable'
       }
     }
-    candidates.push({ id: item.id, name, matches })
+    candidates.push({ id: item.id, name, matches, promptRevision })
   }
   if (createDraft.pending !== pending) return 'unavailable'
-  if (applyAlive && !loading.value && readAtVerify === personaConfigReadSeq()) applyConfigSnapshot(latest)
+  if (applyAlive && !loading.value && readAtVerify === personaConfigReadSeq()) applyReviewList(latest)
   if (!candidates.length) {
     createDraft.pending = null
     return 'changed'
@@ -1162,8 +1186,8 @@ async function runPendingVerification() {
   }
 }
 
-function resolveCreateDraft(pending: PersonaCreatePending) {
-  if (draftMatchesPending(pending)) {
+function resolveCreateDraft(pending: PersonaCreatePending, matches = true) {
+  if (matches && draftMatchesPending(pending)) {
     createDraft.open = false
     createDraft.name = ''
     createDraft.model = ''
@@ -1176,25 +1200,68 @@ function resolveCreateDraft(pending: PersonaCreatePending) {
 }
 
 async function openReviewedPersona(id: string) {
-  const { pending, review } = createDraft
-  if (!pending || !review || createDraft.submitting || createDraft.verifying || saving.value) return
-  if (!review.candidates.some((candidate) => candidate.id === id)) return
-  const selectionVersion = createDraft.selectionVersion
+  const { pending, review, selectionVersion } = createDraft
+  const candidate = review?.candidates.find(item => item.id === id)
+  if (!pending || !review || !candidate || createDraft.submitting || createDraft.verifying || saving.value || loading.value) return
+  const configAtClick = configRequestSeq
+  const current = () => applyAlive && pending === createDraft.pending && review === createDraft.review &&
+    selectionVersion === createDraft.selectionVersion
+  const invalidate = (reason: string) => {
+    createDraft.review = null
+    createDraft.open = true
+    setCreateError(reason + '已保留草稿，请重新核对。')
+  }
+  // 只读核对不调用 loadConfig，避免其在原对象消失时自动改选另一个人格。
+  const checkList = (data: any) => {
+    if (!current()) return false
+    const valid = Array.isArray(data?.personas) && !!data.revision
+    if (configAtClick !== configRequestSeq || saving.value || !valid || data.revision !== review.revision ||
+        !data.personas.some((item: any) => item.id === id)) {
+      if (valid && configAtClick === configRequestSeq && !saving.value) applyReviewList(data)
+      invalidate('人格列表已变化或暂时无法读取。')
+      return false
+    }
+    return true
+  }
   createDraft.verifying = true
+  setNotice('')
   try {
-    const requested = configRequestSeq + 1
-    await loadConfig()
-    if (!applyAlive || pending !== createDraft.pending || selectionVersion !== createDraft.selectionVersion) return
-    if (requested !== configRequestSeq || error.value || config.value?.revision !== review.revision ||
-        !personas.value.some((item: any) => item.id === id)) {
-      createDraft.review = null
-      setCreateError('人格列表已变化或暂时无法读取。已保留草稿，请重新核对。')
+    if (!checkList(await api('/api/model-config'))) return
+    const detail = await readReviewDetail(id)
+    if (!current()) return
+    if (candidate.promptRevision !== null && detail.revision !== candidate.promptRevision) {
+      invalidate('人格正文已变化。')
       return
     }
-    resolveCreateDraft(pending)
+    // 等待详情期间列表也可能改变。用同一份详情填入表单并保留其版本，后续保存仍受版本冲突保护。
+    const latest = await api<any>('/api/model-config')
+    if (!checkList(latest)) return
+    const meta = latest.personas.find((item: any) => item.id === id)
+    const matches = matchesPendingCreate(meta, detail.prompt, pending)
+    if (matches !== candidate.matches) {
+      invalidate('人格内容已变化。')
+      return
+    }
+    applyReviewList(latest)
+    const sameSelection = selectedId.value === id
+    reviewedDetail = detail
     selectPersona(id, true)
+    if (sameSelection) {
+      syncLoadedDraft()
+      await loadPrompt(id)
+    }
+    await nextTick()
+    if (!applyAlive || createDraft.pending !== pending || createDraft.selectionVersion !== selectionVersion + 1) return
+    if (selectedId.value !== id || !promptReady.value) {
+      invalidate('未能打开所选人格。')
+      return
+    }
+    resolveCreateDraft(pending, matches)
     setNotice('已按你的选择打开现有人格，没有创建或修改文件。')
+  } catch {
+    if (current()) invalidate('暂时无法核对列表或人格正文。')
   } finally {
+    reviewedDetail = null
     createDraft.verifying = false
   }
 }
@@ -1723,9 +1790,6 @@ onMounted(async () => {
   if (appliedOutcomeVersion === outcomeAtMount && remembered && remembered !== selectedId.value &&
       personas.value.some((item: any) => item.id === remembered)) {
     selectedId.value = remembered
-  } else if (!remembered && createDraft.pending && !createDraft.pending.knownIds.includes(selectedId.value)) {
-    const known = createDraft.pending.knownIds
-    selectedId.value = personas.value.find((item: any) => known.includes(item.id))?.id ?? ''
   }
   // 离开前提交的创建若结果不明确，先核实是否已写入，避免同一次新建被原样重复提交；未写入则保留输入可正常重试。
   if (createDraft.pending && !createDraft.submitting) await runPendingVerification()
@@ -1775,12 +1839,18 @@ onMounted(async () => {
   </PageHeader>
 
   <Alert v-if="error" tone="danger" role="alert" class="mb-4">{{ error }}</Alert>
-  <Alert v-if="createDraft.error" tone="danger" role="alert" class="mb-4">{{ createDraft.error }}</Alert>
+  <Alert v-if="createDraft.error" tone="danger" role="alert" class="mb-4">
+    {{ createDraft.error }}
+    <Button
+      v-if="createDraft.pending && !createDraft.review && !createDraft.submitting"
+      size="sm" variant="outline" :disabled="saving || createDraft.verifying" @click="runPendingVerification()"
+    >重新核对</Button>
+  </Alert>
   <Card v-if="createDraft.review" class="mb-4">
     <CardHeader>
       <CardTitle>核对新增人格</CardTitle>
       <CardDescription>
-        同名或内容相同的人格可能来自其他窗口。打开现有人格不会写入文件，和上次提交一致的草稿会清除，后来修改的输入会保留。
+        同名或内容相同的人格可能来自其他窗口。打开现有人格不会写入文件。仅当它与上次提交和当前草稿都一致时，才会清除草稿。
       </CardDescription>
     </CardHeader>
     <CardContent class="flex flex-col gap-3">

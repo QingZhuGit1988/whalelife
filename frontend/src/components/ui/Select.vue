@@ -43,7 +43,9 @@ const disabled = computed(() => props.disabled || !items.value.length)
 watch(disabled, (value) => {
   if (value) open.value = false
 })
-onMounted(() => { portal.value = label.value?.closest('dialog') ?? undefined })
+onMounted(() => {
+  portal.value = label.value?.closest<HTMLElement>('dialog, [role="dialog"][aria-modal="true"]') ?? undefined
+})
 </script>
 
 <template>

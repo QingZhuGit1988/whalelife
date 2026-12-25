@@ -16,6 +16,8 @@ export const sharedHibernation = reactive<{ data: HibernationSnapshot | null; lo
 // 弹窗读取只接收最近一次请求。保存回执只让位给后来已确认的状态，失败的 GET 不算新快照。
 let snapshotSeq = 0
 let appliedSeq = 0
+let readingSeq = 0
+let lastSave = { seq: 0, previousRevision: '' }
 function acceptSnapshot(data: HibernationSnapshot): HibernationSnapshot | null {
   if (!data?.revision || typeof data.enabled !== 'boolean' ||
       validIdleMinutes(data.idleMinutes) === null || !Array.isArray(data.alwaysOn) || !Array.isArray(data.plugins)) return null
@@ -28,7 +30,17 @@ function acceptSnapshot(data: HibernationSnapshot): HibernationSnapshot | null {
 export async function saveHibernationState(payload: ReturnType<typeof buildHibernationSavePayload>) {
   const seq = ++snapshotSeq
   const saved = await post<HibernationSnapshot>('/api/plugin-hibernation', payload)
-  if (seq <= appliedSeq) return
+  if (seq <= lastSave.seq) return
+  lastSave = { seq, previousRevision: saved?.revision === payload.revision ? '' : payload.revision }
+  if (seq <= appliedSeq) {
+    // 导航后的 GET 可能在 POST 写入前就读完，也可能读到别窗改回原值。
+    // 只有读到旧版本才需核对。已有读取在途时交给它处理，避免打断新弹窗。
+    if (sharedHibernation.supported && sharedHibernation.data?.revision === lastSave.previousRevision) {
+      sharedHibernation.data = null
+      if (readingSeq !== snapshotSeq) void refreshHibernationState()
+    }
+    return
+  }
   appliedSeq = seq
   // 后续刷新失败时，按钮仍能显示此次落盘结果。缺少有效回执则不再展示保存前的开关值。
   if (!acceptSnapshot(saved)) sharedHibernation.data = null
@@ -36,9 +48,16 @@ export async function saveHibernationState(payload: ReturnType<typeof buildHiber
 
 export async function refreshHibernationState(): Promise<HibernationSnapshot | null> {
   const seq = ++snapshotSeq
+  const saveAtStart = lastSave
+  readingSeq = seq
   try {
     const data = await api<HibernationSnapshot>('/api/plugin-hibernation')
     if (seq !== snapshotSeq) return null
+    // GET 先读到旧值，响应却晚于保存回执时，也不能把旧值填回按钮或表单。
+    if (lastSave !== saveAtStart && data?.revision === lastSave.previousRevision) {
+      sharedHibernation.data = null
+      return refreshHibernationState()
+    }
     const snapshot = acceptSnapshot(data)
     if (snapshot) appliedSeq = seq
     return snapshot
@@ -49,6 +68,8 @@ export async function refreshHibernationState(): Promise<HibernationSnapshot | n
       sharedHibernation.loaded = true
     }
     return null
+  } finally {
+    if (readingSeq === seq) readingSeq = 0
   }
 }
 

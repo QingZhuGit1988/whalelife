@@ -443,7 +443,26 @@ function providerFormProblem(provider: ProviderRow) {
   return ''
 }
 
-function modelFormProblem(model: ModelRow) {
+function willClearReasoning(model: ModelRow) {
+  if (!model.reasoning_language && !model.reasoning_compatibility) return false
+  const provider = providerForModel(model)
+  if (!provider || provider.protocol === 'openai-compatible') return false
+  // 原配置本来就无效时沿用原有校验，不能因编辑其他连接而顺带清除。
+  if (!provider.saved || !model.saved) return true
+  return config.value?.providers.find((item) => item.id === provider.id)?.protocol !== provider.protocol ||
+    config.value?.models.find((item) => item.id === model.id)?.provider !== model.provider
+}
+
+// 连接和模型可以同时编辑。只在校验、测试和保存时按当前协议生成副本，
+// 保留原草稿，切回协议或取消连接编辑时无需覆盖模型上的其他改动。
+function modelForProtocol(model: ModelRow): ModelRow {
+  return willClearReasoning(model)
+    ? { ...model, reasoning_language: null, reasoning_compatibility: null }
+    : model
+}
+
+function modelFormProblem(row: ModelRow) {
+  const model = modelForProtocol(row)
   if (editingModelKey.value === model.uiKey) {
     const local = modelParamsError.value || modelDimensionsError.value || modelContextError.value
     if (local) return local
@@ -530,7 +549,8 @@ function providerDraftPayload(provider: ProviderRow) {
   }
 }
 
-function modelDraftPayload(model: ModelRow) {
+function modelDraftPayload(row: ModelRow) {
+  const model = modelForProtocol(row)
   const name = model.name.trim()
   return {
     id: model.id,
@@ -685,13 +705,6 @@ function setProviderId(provider: ProviderRow, value: string) {
 
 function setProviderProtocol(provider: ProviderRow, value: string) {
   provider.protocol = value
-  if (value !== 'openai-compatible') {
-    for (const model of models.value) {
-      if (model.provider !== provider.id) continue
-      model.reasoning_language = null
-      model.reasoning_compatibility = null
-    }
-  }
   delete providerErrors.value[provider.uiKey]
 }
 
@@ -768,16 +781,8 @@ function fillProviderFromPreset(provider: ProviderRow, key: string) {
   const preset = presets.value.find((item) => presetKey(item) === key)
   if (!preset) return
   provider.name = preset.label
-  provider.protocol = preset.protocol
+  setProviderProtocol(provider, preset.protocol)
   provider.base_url = preset.baseUrl
-  if (preset.protocol !== 'openai-compatible') {
-    for (const model of models.value) {
-      if (model.provider !== provider.id) continue
-      model.reasoning_language = null
-      model.reasoning_compatibility = null
-    }
-  }
-  delete providerErrors.value[provider.uiKey]
   appliedPresetNotice.value =
     '已从插件 ' +
     (preset.owner || '未知插件') +
@@ -1009,9 +1014,11 @@ function requestDeleteModel(model: ModelRow) {
 
 function confirmDeleteModel(model: ModelRow) {
   const key = model.uiKey
-  clearReferences(model.id, bindings.value, personaModels.value)
   const index = models.value.findIndex((item) => item.uiKey === key)
-  if (index >= 0) models.value.splice(index, 1)
+  if (index < 0) return
+  // 新草稿的 ID 可能暂时与已保存模型相同，绑定仍属于已保存模型。
+  if (model.saved) clearReferences(model.id, bindings.value, personaModels.value)
+  models.value.splice(index, 1)
   delete modelFormErrors.value[key]
   delete testResults.value[key]
   delete compatResults.value[key]
@@ -1021,7 +1028,9 @@ function confirmDeleteModel(model: ModelRow) {
   }
   if (editingModelKey.value === key) closeModelEditor()
   deleteModelKey.value = ''
-  notice.value = '已移除模型并清空相关绑定引用，保存配置后生效。'
+  notice.value = model.saved
+    ? '已移除模型并清空相关绑定引用，保存配置后生效。'
+    : '已移除未保存的模型草稿。'
 }
 
 function setModelEnabled(model: ModelRow, value: boolean) {
@@ -1045,11 +1054,6 @@ function setModelIdentifier(model: ModelRow, value: string) {
 
 function setModelProvider(model: ModelRow, value: string) {
   model.provider = value
-  const nextProvider = providers.value.find((provider) => provider.id === value)
-  if (nextProvider && nextProvider.protocol !== 'openai-compatible') {
-    model.reasoning_language = null
-    model.reasoning_compatibility = null
-  }
   if (modelFilter.value) modelFilter.value = ''
   if (editingModelKey.value === model.uiKey) {
     modelList.value = null
@@ -1547,7 +1551,7 @@ async function save() {
     const payload = savePayload(
       snapshot,
       providers.value,
-      models.value,
+      models.value.map(modelForProtocol),
       bindings.value,
       personaModels.value,
     )
@@ -1899,7 +1903,7 @@ onMounted(load)
         <div class="min-w-0">
           <h2 class="text-lg font-semibold leading-snug tracking-tight">模型条目</h2>
           <p class="mt-0.5 text-xs leading-normal text-muted-foreground">
-            每条模型引用一个连接；删除模型会同步清空用途绑定与人格覆盖中的引用。
+            每条模型引用一个连接；删除已保存的模型会同步清空用途绑定与人格覆盖中的引用。
           </p>
         </div>
         <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
@@ -2239,6 +2243,9 @@ onMounted(load)
               </div>
             </template>
 
+            <Alert v-if="willClearReasoning(model)" tone="warning">
+              当前连接协议不支持思考语言和兼容设置，保存配置时将清除这两项。
+            </Alert>
             <Alert
               v-if="modelFormErrors[model.uiKey]"
               tone="danger"
@@ -2329,7 +2336,9 @@ onMounted(load)
             </Alert>
             <ConfirmBar
               v-if="deleteModelKey === model.uiKey"
-              :message="'确认删除模型「' + (model.name || model.id) + '」？用途绑定与人格覆盖中的引用会一并清空，保存配置后生效。'"
+              :message="model.saved
+                ? '确认删除模型「' + (model.name || model.id) + '」？用途绑定与人格覆盖中的引用会一并清空，保存配置后生效。'
+                : '确认删除未保存的模型草稿「' + (model.name || model.id) + '」？已有模型的绑定不会改变。'"
               confirm-label="确认删除"
               :busy="saving"
               @confirm="confirmDeleteModel(model)"

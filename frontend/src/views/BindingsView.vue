@@ -16,7 +16,7 @@ import CardFooter from '@/components/ui/CardFooter.vue'
 import CardHeader from '@/components/ui/CardHeader.vue'
 import CardTitle from '@/components/ui/CardTitle.vue'
 import Icon from '@/components/ui/Icon.vue'
-import Select from '@/components/ui/Select.vue'
+import BindingSelect from '@/components/BindingSelect.vue'
 import Switch from '@/components/ui/Switch.vue'
 import { api, post } from '@/lib/api'
 import { MODEL_ROLES, typeLabel } from '@/lib/model-config'
@@ -95,6 +95,38 @@ function modelsFor(type: string, selectedId?: string) {
     if (existing) return [...list, existing]
   }
   return list
+}
+
+function namedOptions(items: { id: string; name?: string }[]) {
+  return items.map(({ id, name }) => ({
+    value: id,
+    label: name || id,
+    detail: name && name !== id ? id : '',
+  }))
+}
+
+function modelOptions(type: string, current: string, fallback = '未绑定') {
+  const available = modelsFor(type, current)
+  const names = new Set<string>()
+  const repeated = new Set<string>()
+  for (const model of available) {
+    const name = model.name || model.id
+    if (names.has(name)) repeated.add(name)
+    names.add(name)
+  }
+  const options = available.map((model) => {
+    const name = model.name || model.id
+    // 显示名常常就是实际模型名。只有同名选项才额外显示配置 ID。
+    const details = new Set<string>([model.model])
+    if (repeated.has(name)) details.add(model.id)
+    details.delete(name)
+    return {
+      value: model.id,
+      label: name + (isEligibleModel(model, type) ? '' : '（当前不可用）'),
+      detail: [...details].filter(Boolean).join(' · '),
+    }
+  })
+  return [{ value: '', label: fallback }, ...options]
 }
 
 const selectedPersonaInfo = computed(() => personas.value.find((p) => p.id === activePersona.value) ?? null)
@@ -315,19 +347,17 @@ onMounted(loadAll)
       <Card>
         <CardHeader>
           <div class="flex min-w-0 items-center justify-between gap-2">
-            <CardTitle>当前聊天人格</CardTitle>
-            <Badge v-if="selectedPersonaInfo" variant="secondary">{{ selectedPersonaInfo.name || selectedPersonaInfo.id }}</Badge>
+            <CardTitle class="shrink-0">当前聊天人格</CardTitle>
+            <Badge v-if="selectedPersonaInfo" variant="secondary" class="min-w-0 max-w-1/2">
+              <span class="truncate">{{ selectedPersonaInfo.name || selectedPersonaInfo.id }}</span>
+            </Badge>
           </div>
           <CardDescription>控制本机控制台对话页默认使用的人格；修改后点击右上角「保存配置」生效。</CardDescription>
         </CardHeader>
-        <CardContent class="grid gap-2.5">
+        <CardContent class="grid content-start gap-2.5">
           <label for="active-persona-select" class="text-[13px] font-medium">选择人格</label>
-          <Select id="active-persona-select" v-model="activePersona" :disabled="loading || saving || !personas.length">
-            <option v-for="persona in personas" :key="persona.id" :value="persona.id">
-              {{ persona.name || persona.id }}（{{ persona.id }}）
-            </option>
-          </Select>
-          <p class="text-xs leading-relaxed text-muted-foreground">{{ activePersonaRoutingText }}</p>
+          <BindingSelect id="active-persona-select" v-model="activePersona" :options="namedOptions(personas)" :disabled="loading || saving || !personas.length" />
+          <p class="text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{{ activePersonaRoutingText }}</p>
           <p class="border-t border-border pt-2.5 text-[11px] tabular-nums text-muted-foreground">
             主干当前时间（读取时）：{{ clockText }}
           </p>
@@ -337,20 +367,18 @@ onMounted(loadAll)
       <Card>
         <CardHeader>
           <div class="flex min-w-0 items-center justify-between gap-2">
-            <CardTitle>当前活跃会话</CardTitle>
-            <Badge v-if="currentSessionId" variant="outline" class="max-w-[180px] truncate font-mono">{{ currentSessionId }}</Badge>
+            <CardTitle class="shrink-0">当前活跃会话</CardTitle>
+            <Badge v-if="currentSessionId" variant="outline" class="min-w-0 max-w-1/2 font-mono">
+              <span class="truncate">{{ currentSessionId }}</span>
+            </Badge>
           </div>
           <CardDescription>控制台对话页与关联操作默认指向当前会话；可切换既有会话或立即开启新会话。</CardDescription>
         </CardHeader>
-        <CardContent class="grid gap-2.5">
+        <CardContent class="grid content-start gap-2.5">
           <Alert v-if="sessionError" tone="danger" role="alert">{{ sessionError }}</Alert>
           <Alert v-if="sessionNotice" tone="success" role="status">{{ sessionNotice }}</Alert>
           <label for="current-session-select" class="text-[13px] font-medium">活跃会话</label>
-          <Select id="current-session-select" v-model="selectedSessionId" :disabled="sessionBusy || !sessions.length">
-            <option v-for="item in sessions" :key="item.id" :value="item.id">
-              {{ item.name || item.id }}（{{ item.id }}）
-            </option>
-          </Select>
+          <BindingSelect id="current-session-select" v-model="selectedSessionId" :options="namedOptions(sessions)" :disabled="sessionBusy || !sessions.length" />
         </CardContent>
         <CardFooter class="flex-wrap justify-between gap-2">
           <Button variant="ghost" size="sm" @click="navigate('chat')">
@@ -369,7 +397,7 @@ onMounted(loadAll)
     </section>
 
     <!-- 主配置行：默认模型用途 + 人格覆盖与渠道思考开关 -->
-    <section class="grid grid-cols-1 gap-6 @3xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]" aria-label="模型用途与人格覆盖">
+    <section class="grid grid-cols-1 gap-6 @3xl:grid-cols-2" aria-label="模型用途与人格覆盖">
       <Card>
         <CardHeader>
           <CardTitle>默认用途绑定</CardTitle>
@@ -383,16 +411,12 @@ onMounted(loadAll)
                 <span class="text-[13px] font-medium">{{ slot.label }}</span>
                 <span class="font-mono text-[11px] text-muted-foreground">{{ slot.key }}</span>
               </label>
-              <Select :id="'binding-' + slot.key" v-model="bindings[slot.key]" :disabled="saving">
-                <option value="">未绑定</option>
-                <option
-                  v-for="model in modelsFor(slot.key, bindings[slot.key])"
-                  :key="model.id"
-                  :value="model.id"
-                >
-                  {{ model.name || model.id }} · {{ model.model }}{{ isEligibleModel(model, slot.key) ? '' : '（当前不可用）' }}
-                </option>
-              </Select>
+              <BindingSelect
+                :id="'binding-' + slot.key"
+                v-model="bindings[slot.key]"
+                :options="modelOptions(slot.key, bindings[slot.key])"
+                :disabled="saving"
+              />
               <p class="text-[11px] leading-normal text-muted-foreground">{{ slot.hint }}</p>
             </div>
           </div>
@@ -411,18 +435,14 @@ onMounted(loadAll)
               <div v-for="persona in personas" :key="persona.id" class="grid gap-1.5">
                 <label :for="'persona-model-' + persona.id" class="flex min-w-0 items-baseline justify-between gap-3">
                   <span class="min-w-0 truncate text-[13px] font-medium">{{ persona.name || persona.id }}</span>
-                  <span class="shrink-0 font-mono text-[11px] text-muted-foreground break-all">{{ persona.id }}</span>
+                  <span v-if="persona.name && persona.name !== persona.id" class="min-w-0 max-w-2/3 truncate font-mono text-[11px] text-muted-foreground" :title="persona.id">{{ persona.id }}</span>
                 </label>
-                <Select :id="'persona-model-' + persona.id" v-model="personaModels[persona.id]" :disabled="saving">
-                  <option value="">沿用对话模型</option>
-                  <option
-                    v-for="model in modelsFor('chat', personaModels[persona.id])"
-                    :key="model.id"
-                    :value="model.id"
-                  >
-                    {{ model.name || model.id }}{{ isEligibleModel(model, 'chat') ? '' : '（当前不可用）' }}
-                  </option>
-                </Select>
+                <BindingSelect
+                  :id="'persona-model-' + persona.id"
+                  v-model="personaModels[persona.id]"
+                  :options="modelOptions('chat', personaModels[persona.id], '沿用对话模型')"
+                  :disabled="saving"
+                />
               </div>
             </div>
           </CardContent>

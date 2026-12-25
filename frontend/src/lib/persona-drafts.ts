@@ -113,8 +113,10 @@ export interface PersonaSaveOutcomeState {
   failure: string
   /** 从点击到核对、写入、确认结束始终只允许一笔。 */
   inflightSubmit: PersonaSaveSubmission | null
-  /** 响应中断时保留上次发出的字段，供下一次主动编辑时逐项核对。 */
+  /** 只记录确实从服务端读到过的名称和模型，不能把尝试发出的字段当成已保存。 */
   interrupted: PersonaSaveSubmission | null
+  /** 未确认的写入与另一窗口改回原值无法区分时，由用户确认保留输入。 */
+  reviewFields: boolean
 }
 
 export function createPersonaSaveOutcome(): PersonaSaveOutcomeState {
@@ -136,6 +138,7 @@ export function createPersonaSaveOutcome(): PersonaSaveOutcomeState {
     inflightSubmit: null,
     failure: '',
     interrupted: null,
+    reviewFields: false,
   }
 }
 
@@ -307,6 +310,19 @@ export interface PersonaFormFields {
   name: string
   model: string
   prompt: string
+}
+
+/** 等待回执时又编辑过的字段，以自己的写入为基线。另一窗口改动的同一字段仍需报冲突。 */
+export function personaSavedBaseline(
+  merged: PersonaFormFields,
+  saved: PersonaFormFields,
+  latest: PersonaFormFields,
+) {
+  return {
+    originalName: merged.name.trim() === latest.name ? latest.name : saved.name,
+    originalModel: merged.model === latest.model ? latest.model : saved.model,
+    originalPrompt: saved.prompt,
+  }
 }
 
 /**

@@ -36,6 +36,7 @@ import {
   personaConfigReadSeq,
   personaListMeta,
   personaOutcomeOutdated,
+  personaSavedBaseline,
   personaSaveKeptLatestList,
   personaSaveNeedsVerify,
   personaTargetSuperseded,
@@ -165,12 +166,29 @@ function setNotice(text: string) {
   sharedNotice.text = text
 }
 
-function applyCreateOutcome() {
+// 只广播一次完成结果。切页后由当前挂载的实例更新列表，旧实例不能再次应用提交时的快照。
+function publishCreateOutcome(data: any, id: string, message: string, readAtSubmit: number) {
+  createOutcome.config = readAtSubmit === personaConfigReadSeq() ? data : null
+  createOutcome.personaId = id
+  createOutcome.notice = message
+  if (id) sharedPersonaSelection.id = id
+  sharedNotice.text = message
+  createOutcome.version += 1
+}
+
+async function applyCreateOutcome() {
+  const { version, config: snapshot, personaId: id, notice: message } = createOutcome
+  const listed = () => id && personas.value.some((item: any) => item.id === id)
   error.value = ''
-  if (createOutcome.config) applyConfigSnapshot(createOutcome.config)
-  else void loadConfig()
-  if (createOutcome.personaId) selectPersona(createOutcome.personaId)
-  if (createOutcome.notice) setNotice(createOutcome.notice)
+  // 列表已有这个新 ID，说明至少读到了创建之后的状态。保留后续改名、模型和启用标记。
+  // 读到了创建前的列表或期间该 ID 已删除时，重新读取才能区分，不能靠旧回执补回条目。
+  if (loading.value || !listed()) {
+    if (snapshot && !loading.value) applyConfigSnapshot(snapshot)
+    else await loadConfig()
+  }
+  if (!applyAlive || createOutcome.version !== version) return
+  if (listed()) selectPersona(id)
+  setNotice(id && !listed() ? '创建请求已完成，但当前列表中未找到该人格，请重新读取核对。' : message)
   emit('refresh')
 }
 
@@ -179,8 +197,9 @@ watch(
   () => {
     if (createOutcome.version === appliedOutcomeVersion) return
     appliedOutcomeVersion = createOutcome.version
-    applyCreateOutcome()
+    void applyCreateOutcome()
   },
+  { flush: 'sync' },
 )
 
 const personas = computed<any[]>(() => (Array.isArray(config.value?.personas) ? config.value.personas : []))
@@ -458,6 +477,7 @@ async function performReload() {
     current.verifyError = ''
     current.failure = ''
     current.interrupted = null
+    current.reviewFields = false
   }
   setNotice('')
   discardDraft(selectedId.value)
@@ -475,6 +495,15 @@ async function performReload() {
 const saveOutcomes = reactive(sharedPersonaSaveOutcomes)
 const saveSubmitInFlightLocked = computed(() => !!saveOutcomes[selectedId.value]?.inflightSubmit)
 const saveFailure = computed(() => saveOutcomes[selectedId.value]?.failure ?? '')
+const needsFieldReview = computed(() => !!saveOutcomes[selectedId.value]?.reviewFields)
+
+function keepUnconfirmedFields() {
+  const outcome = saveOutcomes[selectedId.value]
+  if (!outcome?.reviewFields || outcome.inflightSubmit) return
+  outcome.reviewFields = false
+  outcome.failure = ''
+  setNotice('已保留表单输入，尚未提交。请点击「保存」提交修改。')
+}
 
 function saveOutcomeFor(id: string): PersonaSaveOutcomeState {
   if (!saveOutcomes[id]) saveOutcomes[id] = { ...createPersonaSaveOutcome(), id }
@@ -493,25 +522,24 @@ function reconcileSavedBaseline(outcome: PersonaSaveOutcomeState) {
   const meta = personas.value.find((item: any) => item.id === id)
   const latest = { ...personaListMeta(meta, saved), prompt: saved.prompt }
   const merge = (fields: PersonaFormFields) => mergePersonaSavedFields(fields, submitted, saved, latest, true)
-  const baseline = {
-    originalName: latest.name,
-    originalModel: latest.model,
-    originalPrompt: saved.prompt,
+  const baselineFor = (next: PersonaFormFields) => ({
+    ...personaSavedBaseline(next, saved, latest),
     promptRevision: String(persona.revision),
     configRevision: String((meta ? config.value : outcome.config).revision),
-  }
+  })
   const draft = personaDrafts.get(id)
   if (draft) {
     const next = merge(draft)
     if (next.name.trim() === latest.name && next.model === latest.model && next.prompt === saved.prompt) {
       discardDraft(id)
     } else {
-      Object.assign(draft, next, baseline)
+      Object.assign(draft, next, baselineFor(next))
       refreshDraftIds()
     }
   }
   if (selectedId.value !== id || loadedPersonaId.value !== id) return
   const next = merge({ name: editName.value, model: editModel.value, prompt: prompt.value })
+  const baseline = baselineFor(next)
   editName.value = next.name
   editModel.value = next.model
   prompt.value = next.prompt
@@ -745,12 +773,16 @@ watch(
   },
 )
 
+// 仅当写入在途且用户离开本页时，读取一次实际列表。它可能在网络断开前已包含这笔修改，
+// 后来又被其他窗口改回原值。只记录曾经读到的字段，不更新表单、配置版本或启用标记。
+const pendingMetadata = new Set<(data: any) => void>()
+
 // 保存与恢复保存共用同一条路径。先固定目标、三个字段和版本，再做任何异步读取。
 async function saveSelected(activate: boolean) {
   if (!selected.value || !config.value || saving.value || !promptReady.value || targetDeleting.value) return
   const id = selectedId.value
   const outcome = saveOutcomeFor(id)
-  if (outcome.inflightSubmit || personaVerifyBlocked(outcome)) return
+  if (outcome.inflightSubmit || outcome.reviewFields || personaVerifyBlocked(outcome)) return
   const clicked: PersonaSaveSubmission = {
     name: editName.value.trim(),
     model: editModel.value || null,
@@ -763,9 +795,8 @@ async function saveSelected(activate: boolean) {
   const original = { name: originalName.value.trim(), model: originalModel.value || null }
   const recovering = personaVerifyExhausted(outcome)
   const interrupted = outcome.interrupted
-  // 同一笔原样重试仍需提交所有输入。中断后继续编辑，未再改过的元数据跟随最新配置。
-  const previous = recovering ? outcome.submitted
-    : interrupted && !sameCreateSubmission(clicked, interrupted) ? interrupted : null
+  const previous = recovering ? outcome.submitted : interrupted
+  const outdatedAtClick = formOutdated.value
   const revision = recovering ? String(outcome.persona?.revision ?? '') : promptRevision.value
   const initialConfigRevision = configRevision.value
   const seq = startPersonaMutation()
@@ -780,13 +811,20 @@ async function saveSelected(activate: boolean) {
   // 正文版本独立校验，绝不将最新详情的版本配给旧草稿，即使配置版本没变。
   const conflict = () => Object.assign(new Error('人格已变化'), { status: 409 })
   let sent: PersonaSaveSubmission | null = null
+  let observed: PersonaSaveSubmission | null = null
+  const rememberMetadata = (data: any) => {
+    const item = data?.personas?.find((p: any) => p.id === id)
+    if (sent && data?.revision && item?.name === sent.name && (item.model ?? null) === sent.model) {
+      observed = sent
+    }
+  }
   let cfgRevision = initialConfigRevision
   async function send(retry: boolean) {
     let latest: any
     try {
       latest = await api<any>('/api/model-config')
     } catch (reason) {
-      if (recovering || previous || retry) throw reason
+      if (recovering || previous || retry || outdatedAtClick) throw reason
       // 普通保存仍可让主干按原来的两个版本校验。
     }
     let fields = clicked
@@ -799,15 +837,16 @@ async function saveSelected(activate: boolean) {
       if (plan) {
         fields = plan
         cfgRevision = String(latest.revision)
-      } else if (previous || retry || latest.revision === initialConfigRevision) {
+      } else if (previous || retry || outdatedAtClick || latest.revision === initialConfigRevision) {
         throw conflict()
       }
       // 普通编辑仍按原配置和正文版本交由主干拒绝过期写入，不能用最新版本掩盖冲突。
-    } else if (recovering || previous || retry) {
+    } else if (recovering || previous || retry || outdatedAtClick) {
       throw new Error('暂时无法核对最新配置')
     }
     if (!revision || !cfgRevision) throw conflict()
     sent = fields
+    pendingMetadata.add(rememberMetadata)
     return post<any>('/api/persona/config', {
       id, ...fields, revision, configRevision: cfgRevision, activate,
     })
@@ -865,15 +904,21 @@ async function saveSelected(activate: boolean) {
       } catch {
         // 无法确认时仍保留原草稿、基线和重试能力。
       }
-      // 切页后回执中断时，新页面可能还未读列表。保留发送快照，让下次补写能区分旧字段与新输入。
-      if (!caught?.status && (!applyAlive || readAtSubmit !== personaConfigReadSeq())) {
-        outcome.interrupted = sent
+      if (!caught?.status) {
+        // 未送达与写入后被改回的最终快照可能完全相同。未见过落盘值时不能省略表单字段。
+        outcome.interrupted = observed
+        if (!observed && (clicked.name !== original.name || clicked.model !== original.model)) {
+          outcome.reviewFields = true
+          outcome.failure = '连接中断，无法确认名称和模型是否写入。已保留全部输入，请核对后再保存。'
+          return
+        }
       }
     }
     outcome.failure = caught?.status === 409
       ? '人格或配置已变化，当前输入尚未丢弃。请先保留需要的修改，再点「重新读取」核对最新内容。'
       : '本次修改尚未提交成功或未能确认。已保留输入，请核对后重试。' + String(caught?.message ?? '')
   } finally {
+    pendingMetadata.delete(rememberMetadata)
     outcome.inflightSubmit = null
   }
 }
@@ -1039,7 +1084,8 @@ function draftMatchesPending(pending: PersonaCreatePending) {
  */
 async function verifyPendingCreate(
   pending: PersonaCreatePending,
-): Promise<'created' | 'not-created' | 'changed' | 'unavailable'> {
+): Promise<'created' | 'not-created' | 'changed' | 'ambiguous' | 'unavailable'> {
+  const readAtVerify = personaConfigReadSeq()
   let latest: any
   try {
     latest = await api<any>('/api/model-config')
@@ -1063,16 +1109,18 @@ async function verifyPendingCreate(
     try {
       const detail = await api<any>('/api/persona?id=' + encodeURIComponent(String(candidate.id)))
       if (!matchesPendingCreate(candidate, String(detail?.prompt ?? ''), pending)) continue
+      // 多个相同的新条目无法判定归属，不自动选中其中一个或核销草稿。
+      if (matchedId) {
+        if (applyAlive && !loading.value && readAtVerify === personaConfigReadSeq()) applyConfigSnapshot(latest)
+        return 'ambiguous'
+      }
       matchedId = String(candidate.id)
-      break
     } catch {
       // 未能读取候选正文时无法确认是否属于本次创建
       detailFailed = true
     }
   }
-  if (createDraft.pending !== pending || (!matchedId && detailFailed)) return 'unavailable'
-  // 更新列表快照；其他未保存草稿的配置基线不随此前移，保存时仍按旧版本触发 409 冲突保护。
-  applyConfigSnapshot(latest)
+  if (createDraft.pending !== pending || detailFailed) return 'unavailable'
   if (matchedId) {
     if (draftMatchesPending(pending)) {
       createDraft.open = false
@@ -1082,18 +1130,11 @@ async function verifyPendingCreate(
     }
     createDraft.pending = null
     createDraft.error = ''
-    selectPersona(matchedId)
-    setNotice('上次创建已完成，已载入新人格。')
-    emit('refresh')
-    // 核实可能发生在已卸载的旧页面里：广播结果，让当前挂载的页面同步列表、版本与选中项。
-    appliedOutcomeVersion = createOutcome.version + 1
-    createOutcome.version = appliedOutcomeVersion
-    createOutcome.config = latest
-    createOutcome.personaId = matchedId
-    createOutcome.notice = notice.value
+    publishCreateOutcome(latest, matchedId, '上次创建已完成，已载入新人格。', readAtVerify)
     return 'created'
   }
   createDraft.pending = null
+  if (applyAlive && !loading.value && readAtVerify === personaConfigReadSeq()) applyConfigSnapshot(latest)
   return 'changed'
 }
 
@@ -1106,6 +1147,7 @@ async function runPendingVerification() {
     if (verified === 'created') setCreateError('')
     else if (verified === 'not-created') setCreateError('上次创建未写入，已保留输入，可重新创建。')
     else if (verified === 'changed') setCreateError('配置已变化，已载入最新内容；请确认后再次创建。')
+    else if (verified === 'ambiguous') setCreateError('多个新人格与上次提交相同，无法确认创建结果。已保留草稿，请核对人格列表。如需另建，请修改名称后再创建。')
     else setCreateError('暂时无法核实上次创建是否成功，已保留当前输入；请稍后再试。')
     return verified
   } finally {
@@ -1128,10 +1170,10 @@ function setCreateError(text: string) {
 
 async function createPersona() {
   if (!config.value || !createDraft.name.trim() || saving.value || createDraft.submitting || createDraft.verifying) return
-  if (createDraft.pending && draftMatchesPending(createDraft.pending)) {
-    const pending = createDraft.pending
+  const previous = createDraft.pending
+  if (previous && draftMatchesPending(previous)) {
     const verified = await runPendingVerification()
-    if (!applyAlive || verified !== 'not-created' || !draftMatchesPending(pending)) return
+    if (!applyAlive || verified !== 'not-created' || !draftMatchesPending(previous)) return
   }
   saving.value = true
   createDraft.submitting = true
@@ -1152,6 +1194,7 @@ async function createPersona() {
     knownIds: personas.value.map((item: any) => String(item.id)),
   })
   const pending = createDraft.pending
+  const readAtSubmit = personaConfigReadSeq()
   storeCreateDraft()
   try {
     const result = await post<any>('/api/persona/config', {
@@ -1175,25 +1218,21 @@ async function createPersona() {
     createDraft.pending = null
     storeCreateDraft()
     createDraft.submitting = false
-    if (result?.config) {
-      // 只更新列表快照；不把新配置版本赋给其他未保存草稿（其基线版本保持不变，保存时由主干判 409）。
-      applyConfigSnapshot(result.config)
-    } else {
-      await loadConfig()
-    }
-    if (result?.persona?.id) selectPersona(result.persona.id)
-    setNotice('新人格已创建。')
-    emit('refresh')
-    // 请求可能由已卸载的旧页面发起：广播结果，让当前重新挂载的人格页同步列表、配置版本与提示。
-    appliedOutcomeVersion = createOutcome.version + 1
-    createOutcome.version = appliedOutcomeVersion
-    createOutcome.config = result?.config ?? null
-    createOutcome.personaId = result?.persona?.id ? String(result.persona.id) : ''
-    createOutcome.notice = notice.value
+    publishCreateOutcome(result?.config ?? null, String(result?.persona?.id ?? ''), '新人格已创建。', readAtSubmit)
   } catch (caught: any) {
-    createDraft.submitting = false
     const status = typeof caught?.status === 'number' ? caught.status : 0
     const action = createFailureAction(status)
+    // 只有同一份旧的未确认提交才可能在这次 409 之前已写入。首次明确拒绝时保留草稿，
+    // 先撤掉本笔临时记录再解锁，防止切页后的观察器把其他窗口创建的同内容人格当作本笔结果。
+    if (action === 'verify' && previous !== pending) {
+      createDraft.pending = null
+      storeCreateDraft()
+      createDraft.submitting = false
+      setCreateError('配置已变化，本次未创建。已保留新建草稿，请核对人格列表后再创建。')
+      publishCreateOutcome(null, '', '', readAtSubmit)
+      return
+    }
+    createDraft.submitting = false
     if (action === 'verify' && createDraft.pending) {
       await runPendingVerification()
       return
@@ -1304,6 +1343,8 @@ function dismissTransfer() {
   if (transferConfirming.value) return
   transferGeneration += 1
   cancelTransferTicket()
+  // 先让浏览器恢复触发按钮的焦点，再卸载弹窗。
+  transferDialog()?.close()
   transferOpen.value = false
   transferStep.value = 'choose'
   transferError.value = ''
@@ -1312,14 +1353,32 @@ function dismissTransfer() {
   transferExportSelection.value = null
   window.removeEventListener('hashchange', dismissTransfer)
   window.removeEventListener('pagehide', dismissTransfer)
-  window.removeEventListener('keydown', onTransferKeydown)
 }
 
+function transferDialog() {
+  return document.querySelector<HTMLDialogElement>('#persona-transfer-dialog')
+}
+
+// showModal 让背景不可交互。切到核对页时焦点落在取消，避免继续回车直接授权。
+watch([transferOpen, transferStep, transferBusy, transferConfirming], ([open, step], [, previousStep]) => {
+  const dialog = transferDialog()
+  if (!open || !dialog) return
+  if (!dialog.open) dialog.showModal()
+  if (step === previousStep && dialog.contains(document.activeElement) && !document.activeElement?.matches(':disabled')) return
+  const target = step === 'review' && !transferConfirming.value ? '#transfer-cancel' : '#transfer-title'
+  dialog.querySelector<HTMLElement>(target)?.focus()
+}, { flush: 'post' })
+
 function onTransferKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && transferOpen.value) {
-    event.preventDefault()
-    dismissTransfer()
-  }
+  if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey) return
+  const dialog = transferDialog()
+  if (!dialog) return
+  const controls = dialog.querySelectorAll<HTMLElement>('button:enabled, input:enabled, select:enabled, textarea:enabled')
+  const first = controls[0]
+  const last = controls[controls.length - 1]
+  if (first && document.activeElement !== (event.shiftKey ? first : last) && document.activeElement?.id !== 'transfer-title') return
+  event.preventDefault()
+  if (first) (event.shiftKey ? last : first).focus()
 }
 
 function failTransfer(message: string) {
@@ -1373,7 +1432,6 @@ async function openPersonaTransfer() {
   cancelTransferTicket()
   window.addEventListener('hashchange', dismissTransfer)
   window.addEventListener('pagehide', dismissTransfer)
-  window.addEventListener('keydown', onTransferKeydown)
   try {
     const data = await transferRequest('list', {}, generation)
     if (generation !== transferGeneration || !transferOpen.value) return
@@ -1598,6 +1656,11 @@ function nextTransfer() {
 onUnmounted(() => {
   // 本实例不再接管保存回执的应用：未核对完的回执由重新挂载的页面接手（applied 未推进）。
   applyAlive = false
+  if (pendingMetadata.size) {
+    void api('/api/model-config').then(data => {
+      for (const remember of pendingMetadata) remember(data)
+    }).catch(() => { /* 无法读取时维持未确认状态，交由用户核对。 */ })
+  }
   clearVerifyRetry()
   // 站内切页不丢草稿与编辑锁：保存当前表单到共享草稿表；锁保留到保存/明确放弃为止。
   syncLoadedDraft()
@@ -1607,7 +1670,6 @@ onUnmounted(() => {
   cancelTransferTicket()
   window.removeEventListener('hashchange', dismissTransfer)
   window.removeEventListener('pagehide', dismissTransfer)
-  window.removeEventListener('keydown', onTransferKeydown)
 })
 
 onMounted(async () => {
@@ -1789,6 +1851,10 @@ onMounted(async () => {
           <p v-if="loadingPrompt" class="text-xs text-muted-foreground">正在读取人格正文…</p>
           <p v-else-if="selected && !promptReady" class="text-xs text-muted-foreground">尚未读取到所选人格的正文，保存暂不可用；请点击「重新读取」。</p>
           <template v-else-if="selected">
+            <Alert v-if="needsFieldReview" tone="warning" class="mb-1">
+              <p class="break-all">列表中的名称为「{{ selected.name }}」，模型为「{{ selected.model || '跟随默认对话模型' }}」。请核对下方输入，或点「重新读取」放弃草稿。</p>
+              <Button class="mt-2" variant="outline" size="sm" @click="keepUnconfirmedFields">保留表单继续编辑</Button>
+            </Alert>
             <Alert v-if="formOutdated" tone="warning" class="mb-1">
               列表中的人格名称或模型已更新，与当前表单不一致；保存时会提示冲突，请点击「重新读取」载入最新配置。
             </Alert>
@@ -1846,12 +1912,12 @@ onMounted(async () => {
             </Button>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" :disabled="saving || targetDeleting || !dirty || !promptReady || saveVerifyPending || saveSubmitInFlightLocked" @click="saveSelected(false)">
+            <Button variant="outline" size="sm" :disabled="saving || targetDeleting || !dirty || !promptReady || needsFieldReview || saveVerifyPending || saveSubmitInFlightLocked" @click="saveSelected(false)">
               <Icon name="check" />{{ saving ? '保存中…' : '保存' }}
             </Button>
             <Button
               size="sm"
-              :disabled="saving || targetDeleting || !promptReady || saveVerifyPending || saveSubmitInFlightLocked || (!dirty && selected.id === activePersona)"
+              :disabled="saving || targetDeleting || !promptReady || needsFieldReview || saveVerifyPending || saveSubmitInFlightLocked || (!dirty && selected.id === activePersona)"
               @click="saveSelected(true)"
             >
               <Icon name="spark" />{{ selected.id === activePersona ? '保存并保持启用' : '保存并启用' }}
@@ -1863,20 +1929,21 @@ onMounted(async () => {
   </div>
 
   <!-- 人格导入 / 导出对话框：每次确认都由主干按次授权，不复用上次授权 -->
-  <div
+  <dialog
     v-if="transferOpen"
-    class="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-foreground/30 p-4 backdrop-blur-[2px]"
-    role="presentation"
+    id="persona-transfer-dialog"
+    class="fixed inset-0 m-0 h-full max-h-none w-full max-w-none items-center justify-center overflow-y-auto bg-foreground/30 p-4 text-foreground backdrop-blur-[2px] open:flex backdrop:bg-transparent"
+    aria-modal="true"
+    aria-labelledby="transfer-title"
+    @cancel.prevent="dismissTransfer"
+    @keydown="onTransferKeydown"
     @click.self="dismissTransfer"
   >
     <div
       class="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-lg"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="transfer-title"
     >
       <div class="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
-        <h2 id="transfer-title" class="text-base font-semibold">{{ transferHeading }}</h2>
+        <h2 id="transfer-title" tabindex="-1" class="text-base font-semibold">{{ transferHeading }}</h2>
         <Button
           type="button"
           variant="ghost"
@@ -2050,6 +2117,7 @@ onMounted(async () => {
           @click="backToTransferChoose"
         >重新选择</Button>
         <Button
+          id="transfer-cancel"
           type="button"
           variant="outline"
           size="sm"
@@ -2065,5 +2133,5 @@ onMounted(async () => {
         >{{ transferNextLabel }}</Button>
       </div>
     </div>
-  </div>
+  </dialog>
 </template>

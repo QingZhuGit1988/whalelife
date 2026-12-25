@@ -8,9 +8,8 @@ import { computed, onUnmounted, reactive, ref, shallowRef } from 'vue'
 import Button from '@/components/ui/Button.vue'
 import Input from '@/components/ui/Input.vue'
 import Icon from '@/components/ui/Icon.vue'
-import { post } from '@/lib/api'
 import { buildHibernationSavePayload, validIdleMinutes, type HibernationSnapshot } from '@/lib/plugin-hibernation'
-import { refreshHibernationState, sharedHibernation } from '@/lib/hibernation-state'
+import { refreshHibernationState, saveHibernationState, sharedHibernation } from '@/lib/hibernation-state'
 
 const props = defineProps<{ status?: any }>()
 const emit = defineEmits<{ (event: 'saved'): void }>()
@@ -77,7 +76,7 @@ async function save() {
   error.value = ''
   try {
     const payload = buildHibernationSavePayload(base.value, draft.enabled, idle, [...draft.alwaysOn])
-    await post('/api/plugin-hibernation', payload)
+    await saveHibernationState(payload)
     open.value = false
     emit('saved')
   } catch (err: any) {
@@ -98,7 +97,7 @@ async function save() {
     :disabled="!sharedHibernation.loaded"
     @click="openDialog"
   >
-    <Icon name="sliders" />插件休眠{{ sharedHibernation.data ? " · " + (sharedHibernation.data.enabled ? "开" : "关") : "" }}
+    <Icon name="sliders" />插件休眠{{ sharedHibernation.data ? " · " + (sharedHibernation.data.enabled ? "开" : "关") : sharedHibernation.loaded ? " · 待核实" : "" }}
   </Button>
 
   <Teleport to="body">

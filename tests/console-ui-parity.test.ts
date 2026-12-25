@@ -1118,6 +1118,27 @@ test("人格保存按字段核对上笔提交、当前编辑和其他窗口的�
   assert.equal(planPersonaSave(current, original, previous, { ...original, model: "other" }), null);
 });
 
+test("迟到的人格保存回执只推进未再编辑的字段，保留同字段冲突", async () => {
+  const { mergePersonaSavedFields, personaSavedBaseline, planPersonaSave } =
+    await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  const saved = { name: "首笔", model: "chat", prompt: "原稿" };
+  const local = { name: "甲待存", model: "alternate", prompt: "补写" };
+  const other = { name: "乙已存", model: "", prompt: "原稿" };
+  for (const edit of [local, { ...saved, name: local.name }, { ...saved, model: local.model }]) {
+    const next = mergePersonaSavedFields(edit, saved, saved, other, true);
+    const base = personaSavedBaseline(next, saved, other);
+    assert.equal(base.originalName, edit.name === saved.name ? other.name : saved.name);
+    assert.equal(base.originalModel, edit.model === saved.model ? other.model : saved.model);
+    assert.equal(planPersonaSave(next, { name: base.originalName, model: base.originalModel || null },
+      null, { name: other.name, model: null }), null);
+  }
+  const latest = { ...saved, model: "" };
+  const next = mergePersonaSavedFields({ ...saved, name: local.name }, saved, saved, latest, true);
+  assert.deepEqual(personaSavedBaseline(next, saved, latest),
+    { originalName: saved.name, originalModel: "", originalPrompt: saved.prompt });
+  assert.deepEqual(next, { ...latest, name: local.name });
+});
+
 test("人格回执只核销点击时的字段，等待期间新增的输入能继续编辑", async () => {
   const { mergePersonaSavedFields } = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
   const clicked = { name: "曾用名", model: "chat", prompt: "第一笔" };

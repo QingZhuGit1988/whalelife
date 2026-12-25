@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import Alert from '@/components/ui/Alert.vue'
 import Badge from '@/components/ui/Badge.vue'
@@ -18,7 +18,7 @@ import ConfirmBar from '@/components/ui/ConfirmBar.vue'
 import PackageProgressBar from '@/components/PackageProgressBar.vue'
 import Icon from '@/components/ui/Icon.vue'
 import Input from '@/components/ui/Input.vue'
-import { api, post } from '@/lib/api'
+import { api, ApiError, post } from '@/lib/api'
 import { marketTarget } from '@/lib/router'
 import { communityPlanFor as communityPlanForEntry, matchingUpdate, removalBackupNotes, repositoryConflictIds, sameRepository } from '@/lib/store-plan'
 
@@ -115,7 +115,6 @@ type Row = {
 }
 type Pending = {
   key: string
-  kind: 'install' | 'uninstall' | 'update'
   source: Source
   id: string
   name: string
@@ -124,7 +123,7 @@ type Pending = {
   tone: 'danger' | 'warning'
   planKey: string
   version: string
-}
+} & ({ kind: 'install' | 'uninstall' } | { kind: 'update'; stillCurrent: () => boolean })
 
 const catalog = ref<Catalog | null>(null)
 const official = ref<OfficialResponse | null>(null)
@@ -134,6 +133,8 @@ const updates = ref<UpdatesResponse | null>(null)
 
 const loading = ref(true)
 const checking = ref(false)
+let updateCheck: Promise<boolean> | null = null
+let directoryRevision = 0
 const busy = ref(false)
 const view = ref<'official' | 'community' | 'installed'>('official')
 const query = ref('')
@@ -274,6 +275,7 @@ async function loadUpdates() {
 }
 
 async function load() {
+  directoryRevision++
   loading.value = true
   error.value = ''
   notice.value = ''
@@ -288,22 +290,47 @@ async function refresh() {
   await load()
 }
 
-async function checkUpdates() {
+function checkUpdates() {
   if (checking.value || loading.value || busy.value) return
+  void readUpdates()
+}
+
+// 手动检查和预览失效后的核验共享同一笔请求。失败时不能拿上次的通知继续预览。
+function readUpdates() {
+  return updateCheck ??= runUpdateCheck()
+}
+
+async function runUpdateCheck() {
+  const revision = directoryRevision
   checking.value = true
   error.value = ''
   notice.value = ''
+  updatesError.value = ''
   try {
     // 该接口会联网核对已发布清单，结果同时用于卡片上的「更新到 vX」。
     // 该路由要求 application/json，post() 只在 body 非空时设置，因此显式传空对象。
-    updates.value = await post<UpdatesResponse>('/api/plugin-updates/check', {})
+    const checked = await post<UpdatesResponse>('/api/plugin-updates/check', {})
+    if (revision !== directoryRevision) return false
+    if (!Array.isArray(checked?.updates)) throw Error('插件更新结果格式有误，请稍后重试。')
+    updates.value = checked
     await Promise.all([loadOfficial(), loadManage()])
-    const count = updateList.value.length
-    notice.value = count ? '已检查更新：' + String(count) + ' 个插件有新版本。' : '已检查更新：当前没有可用更新。'
+    if (revision !== directoryRevision) return false
+    // 用户也可以在确认条打开后重新检查，不能把旧计划留在新版卡片上。
+    if (pending.value?.kind === 'update' && !pending.value.stillCurrent()) {
+      pending.value = null
+    } else if (!busy.value) {
+      const count = updateList.value.length
+      notice.value = count ? '已检查更新：' + String(count) + ' 个插件有新版本。' : '已检查更新：当前没有可用更新。'
+    }
+    return true
   } catch (caught: any) {
+    if (pending.value?.kind === 'update') pending.value = null
+    updates.value = { updates: updateList.value.filter((item) => item.source !== 'community') }
     fail(caught)
+    return false
   } finally {
     checking.value = false
+    updateCheck = null
   }
 }
 
@@ -642,22 +669,46 @@ async function beginUninstall(row: Row) {
 async function beginUpdate(row: Row) {
   const update = row.update
   if (!update || busy.value) return
+  const revision = directoryRevision
+  const check = updateCheck
+  const rows = { official: officialRows, community: communityRows, installed: installedRows }[view.value]
+  const preview = () => post<Plan>('/api/plugin-updates/preview', {
+    id: update.id, source: update.source, version: update.latestVersion,
+  })
+  const sameTarget = () => {
+    if (revision !== directoryRevision) return false
+    const current = rows.value.find((item) => item.key === row.key)?.update
+    if (current && current.id === update.id && current.source === update.source &&
+        current.runtimeId === update.runtimeId && current.repository === update.repository &&
+        current.installedVersion === update.installedVersion && current.latestVersion === update.latestVersion) return true
+    updatesError.value = !current && updates.value?.incomplete
+      ? '暂时无法核验这个插件的新版，请稍后重试。'
+      : '可用版本已变化，已刷新插件列表。请以当前显示的版本为准。'
+    return false
+  }
   busy.value = true
   error.value = ''
   notice.value = ''
+  updatesError.value = ''
   pending.value = null
   try {
-    const plan = await post<Plan>('/api/plugin-updates/preview', {
-      id: update.id,
-      source: update.source,
-      version: update.latestVersion,
-    })
+    let plan: Plan
+    try {
+      plan = await preview()
+      if (check && !await check) return
+    } catch (caught) {
+      // 只有首次预览缺少宿主快照才重查一次。提交仍需用户确认，不重试。
+      if (!(caught instanceof ApiError) || caught.status !== 409 || caught.code !== 'PLUGIN_UPDATE_CHECK_REQUIRED') throw caught
+      if (revision !== directoryRevision || !await (check ?? readUpdates()) || !sameTarget()) return
+      plan = await preview()
+    }
+    if (!sameTarget()) return
     const planKey = text(plan?.planKey)
     if (!planKey) {
       error.value = text(plan?.reason) || '当前安装环境无法更新这个插件。'
       return
     }
-    if (text(plan.version) && plan.version !== update.latestVersion) {
+    if (plan.id !== update.id || (plan.runtimeId && plan.runtimeId !== row.runtimeId) || plan.version !== update.latestVersion) {
       error.value = '插件版本已变化，请重新检查更新。'
       return
     }
@@ -667,20 +718,20 @@ async function beginUpdate(row: Row) {
       return
     }
     const expectedInstalled = text(update.installedVersion) || row.installedVersion
-    if (text(plan?.installedVersion) && expectedInstalled && text(plan.installedVersion) !== expectedInstalled) {
+    if (!expectedInstalled || plan.installedVersion !== expectedInstalled) {
       error.value = '插件已装版本已变化，请重新检查更新。'
       return
     }
     const parts = stepParts(asSteps(plan.steps), asComponents(plan.components))
-    const from = text(plan.installedVersion) || text(update.installedVersion) || row.installedVersion
     pending.value = {
       key: row.key,
       kind: 'update',
+      stillCurrent: sameTarget,
       source: update.source,
       id: update.id,
       name: row.name,
       message: planMessage(
-        '更新 ' + row.name + ' 从 v' + (from || '未知版本') + ' 到 v' + update.latestVersion,
+        '更新 ' + row.name + ' 从 v' + expectedInstalled + ' 到 v' + update.latestVersion,
         parts,
       ),
       confirmLabel: '确认更新',
@@ -689,7 +740,7 @@ async function beginUpdate(row: Row) {
       version: update.latestVersion,
     }
   } catch (caught: any) {
-    fail(caught)
+    if (revision === directoryRevision) fail(caught)
   } finally {
     busy.value = false
   }
@@ -704,6 +755,7 @@ async function applyPending() {
   try {
     let result: ApplyResult | null = null
     if (current.kind === 'update') {
+      if (updateCheck && (!await updateCheck || current !== pending.value)) return
       result = await post<ApplyResult>('/api/plugin-updates/apply', {
         id: current.id,
         source: current.source,
@@ -786,6 +838,8 @@ onMounted(async () => {
   await load()
   await focusMarketTarget()
 })
+
+onBeforeUnmount(() => { directoryRevision++ })
 </script>
 
 <template>

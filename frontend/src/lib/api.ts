@@ -5,10 +5,12 @@
 
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  code?: string
+  constructor(status: number, message: string, code?: string) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.code = code
   }
 }
 
@@ -47,7 +49,7 @@ export async function api<T = unknown>(path: string, init: RequestInit = {}): Pr
   if (!response.ok) {
     if (response.status === 401 && path !== '/api/login') notifyUnauthorized()
     const message = (data && data.error) || response.statusText || "请求失败"
-    throw new ApiError(response.status, String(message))
+    throw new ApiError(response.status, String(message), typeof data?.code === 'string' ? data.code : undefined)
   }
   return data as T
 }

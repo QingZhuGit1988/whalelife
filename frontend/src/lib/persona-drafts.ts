@@ -34,6 +34,8 @@ export interface PersonaCreatePending {
 
 /** 尚未提交的新建人格表单：站内切页后保留，创建成功或用户显式清空后再清除。 */
 export interface PersonaCreateDraftState {
+  restored: boolean
+  verifying: boolean
   open: boolean
   name: string
   model: string
@@ -46,6 +48,8 @@ export interface PersonaCreateDraftState {
   error: string
 }
 export const sharedPersonaCreateDraft: PersonaCreateDraftState = {
+  restored: false,
+  verifying: false,
   open: false,
   name: '',
   model: '',
@@ -104,41 +108,13 @@ export interface PersonaSaveOutcomeState {
   configReadAtSubmit: number
   /** 本次是否「保存并启用」：确认提示要根据最终真实的当前聊天人格给出。 */
   activate: boolean
-  /** 最近一次提交的名称/模型快照（用于网络中断恢复后判断用户是否只补写了正文）。 */
-  lastInflightSnapshot?: { name: string; model: string | null }
   notice: string
-  /**
-   * 从 POST 发出（提交发出）到响应落地或网络中断的全周期在途提交（按人格隔离）：
-   * 第一笔成功响应还没交给界面前，即使切页组件卸载、选中别人格或改回原样，该记录也保留，
-   * 防止另一窗口已确认的同名/默认模型被旧表单值二次保存覆盖。
-   */
-  inflightSubmit: PersonaInflightSubmit | null
-  /**
-   * 本次保存动作（点「保存」或「保存并启用」）尚未发出的提交意图：需要先等前一笔在途保存落定或完成核对。
-   * 核对成功后完成这一次提交（回帖与提示只针对这一次操作）；单独点「重试核对」不会写入此意图。
-   */
-  pendingSaveIntent: PersonaPendingSaveIntent | null
-}
-
-export interface PersonaInflightSubmit {
-  token: number
-  seq: number
-  name: string
-  model: string | null
-  prompt: string
-  configRevision: string
-  activate: boolean
-  startedAt: number
-}
-
-export interface PersonaPendingSaveIntent {
-  token: number
-  name: string
-  model: string | null
-  prompt: string
-  activate: boolean
-  /** 前一笔在途提交时用户已补写的正文（用于合并正文而不是旧名称/模型）。 */
-  basePromptAtClick: string
+  /** 失败属于提交目标，离开页面再回来仍能看到。 */
+  failure: string
+  /** 从点击到核对、写入、确认结束始终只允许一笔。 */
+  inflightSubmit: PersonaSaveSubmission | null
+  /** 响应中断时保留上次发出的字段，供下一次主动编辑时逐项核对。 */
+  interrupted: PersonaSaveSubmission | null
 }
 
 export function createPersonaSaveOutcome(): PersonaSaveOutcomeState {
@@ -158,31 +134,33 @@ export function createPersonaSaveOutcome(): PersonaSaveOutcomeState {
     activate: false,
     notice: '',
     inflightSubmit: null,
-    pendingSaveIntent: null,
+    failure: '',
+    interrupted: null,
   }
 }
 
-/** 该人格是否有已经发出但尚未收到响应（或尚未处理完中断核对）的保存请求。 */
-export function personaSubmitInFlight(outcome: PersonaSaveOutcomeState | undefined): boolean {
-  return !!outcome?.inflightSubmit
-}
-
 /**
- * 生成草稿时的冲突保护：若该人格存在「提交发出后尚未完结的在途保存」，
- * 不能把本次提交前的旧名称/模型写进表单草稿（名称/模型改用最新服务端列表值，只保留补写的正文）。
+ * 已经写入但尚待核对，或回执中断后又有新编辑时，只提交相对上次操作真正改过的字段。
+ * 另一窗口也改了同一项且值不同，保留输入交给用户处理。正文始终使用编辑基线的版本。
  */
-export function draftFieldsDuringInflight(
-  draft: { name: string; model: string; prompt: string },
-  latestMeta: { name: string; model: string },
-  inflight: PersonaInflightSubmit | null | undefined,
-): { name: string; model: string; prompt: string } {
-  if (!inflight) return draft
-  // 草稿与在途提交内容完全一致（是已提交未回执的快照，不是新编辑）：名称/模型全部以最新列表为准
-  const sameAsInflight =
-    draft.name.trim() === inflight.name.trim() &&
-    (draft.model || null) === inflight.model
-  if (sameAsInflight) return { name: latestMeta.name, model: latestMeta.model, prompt: draft.prompt }
-  return { name: latestMeta.name, model: latestMeta.model, prompt: draft.prompt }
+export function planPersonaSave(
+  clicked: PersonaSaveSubmission,
+  original: Pick<PersonaSaveSubmission, 'name' | 'model'>,
+  previous: PersonaSaveSubmission | null,
+  latest: Pick<PersonaSaveSubmission, 'name' | 'model'>,
+): PersonaSaveSubmission | null {
+  if (!previous) {
+    return latest.name === original.name && latest.model === original.model ? clicked : null
+  }
+  const nameChanged = clicked.name !== previous.name
+  const modelChanged = clicked.model !== previous.model
+  if (nameChanged && ![original.name, previous.name, clicked.name].includes(latest.name)) return null
+  if (modelChanged && ![original.model, previous.model, clicked.model].includes(latest.model)) return null
+  return {
+    name: nameChanged ? clicked.name : latest.name,
+    model: modelChanged ? clicked.model : latest.model,
+    prompt: clicked.prompt,
+  }
 }
 
 /** 按人格保存的最近一次回执：站内切页重建后仍保留，等待核对的结果不会因保存别人格而丢失。 */
@@ -203,18 +181,6 @@ export interface SharedPersonaSubmitInFlight {
   activate: boolean
   startedAt: number
 }
-export const sharedPersonaSubmitInFlight: Map<string, SharedPersonaSubmitInFlight> = new Map()
-
-/** 本次保存动作在核对完成后仍需继续执行的原目标提交意图（按人格隔离）。 */
-export interface SharedPersonaSaveIntent {
-  token: number
-  prompt: string
-  activate: boolean
-  /** 用户在点击保存时看到的名称/模型（仅用于判断是否新编辑过名称模型）。 */
-  draftName: string
-  draftModel: string
-}
-export const sharedPersonaSaveIntents: Map<string, SharedPersonaSaveIntent> = new Map()
 
 /**
  * 有在途保存请求时恢复草稿的安全字段：保留本地草稿当前名称/模型与补写正文（不能提前用服务端旧列表覆盖，否则「写入前暂扣」会丢用户已提交的新名称）。

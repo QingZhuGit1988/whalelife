@@ -4,12 +4,11 @@
   Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
 -->
 <script setup vapor lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onUnmounted, reactive, ref, shallowRef } from 'vue'
 import Button from '@/components/ui/Button.vue'
 import Input from '@/components/ui/Input.vue'
-import Badge from '@/components/ui/Badge.vue'
 import Icon from '@/components/ui/Icon.vue'
-import { api, post } from '@/lib/api'
+import { post } from '@/lib/api'
 import { buildHibernationSavePayload, validIdleMinutes, type HibernationSnapshot } from '@/lib/plugin-hibernation'
 import { refreshHibernationState, sharedHibernation } from '@/lib/hibernation-state'
 
@@ -28,9 +27,10 @@ const names = computed(() => {
   return map
 })
 
-const data = computed<HibernationSnapshot | null>(() => sharedHibernation.data)
-const eligiblePlugins = computed(() => (data.value?.plugins || []).filter((p) => p.eligible))
-const unavailablePlugins = computed(() => (data.value?.plugins || []).filter((p) => !p.eligible))
+// 表单、可编辑范围和提交版本来自同一次读取。列表刷新不能替换这份基准。
+const base = shallowRef<HibernationSnapshot | null>(null)
+const eligiblePlugins = computed(() => (base.value?.plugins || []).filter((p) => p.eligible))
+const unavailablePlugins = computed(() => (base.value?.plugins || []).filter((p) => !p.eligible))
 const showUnavailable = ref(false)
 
 function toggleAlwaysOn(id: string, checked: boolean) {
@@ -38,10 +38,14 @@ function toggleAlwaysOn(id: string, checked: boolean) {
   else draft.alwaysOn.delete(id)
 }
 
+let loadSeq = 0
 async function loadForDialog() {
+  const seq = ++loadSeq
+  base.value = null
   loading.value = true
   error.value = ''
   const snap = await refreshHibernationState()
+  if (seq !== loadSeq || !open.value) return
   loading.value = false
   if (!snap) {
     error.value = '无法读取插件休眠设置，请检查宿主版本或稍后重试。'
@@ -50,16 +54,20 @@ async function loadForDialog() {
   draft.enabled = snap.enabled
   draft.idleMinutes = String(snap.idleMinutes)
   draft.alwaysOn = new Set(snap.alwaysOn)
+  base.value = snap
 }
 
 async function openDialog() {
+  if (open.value) return
   open.value = true
   showUnavailable.value = false
   await loadForDialog()
 }
 
+onUnmounted(() => { loadSeq++ })
+
 async function save() {
-  if (!data.value || saving.value) return
+  if (!open.value || !base.value || saving.value) return
   const idle = validIdleMinutes(draft.idleMinutes)
   if (idle === null) {
     error.value = '闲置时间请填写 1–1440 之间的整数分钟。'
@@ -68,9 +76,8 @@ async function save() {
   saving.value = true
   error.value = ''
   try {
-    const payload = buildHibernationSavePayload(data.value, draft.enabled, idle, [...draft.alwaysOn])
+    const payload = buildHibernationSavePayload(base.value, draft.enabled, idle, [...draft.alwaysOn])
     await post('/api/plugin-hibernation', payload)
-    await refreshHibernationState()
     open.value = false
     emit('saved')
   } catch (err: any) {
@@ -79,8 +86,6 @@ async function save() {
     saving.value = false
   }
 }
-
-onMounted(() => { if (sharedHibernation.supported) void refreshHibernationState() })
 </script>
 
 <template>
@@ -93,7 +98,7 @@ onMounted(() => { if (sharedHibernation.supported) void refreshHibernationState(
     :disabled="!sharedHibernation.loaded"
     @click="openDialog"
   >
-    <Icon name="sliders" />插件休眠{{ data ? " · " + (data.enabled ? "开" : "关") : "" }}
+    <Icon name="sliders" />插件休眠{{ sharedHibernation.data ? " · " + (sharedHibernation.data.enabled ? "开" : "关") : "" }}
   </Button>
 
   <Teleport to="body">
@@ -105,27 +110,28 @@ onMounted(() => { if (sharedHibernation.supported) void refreshHibernationState(
         </div>
         <p v-if="error" role="alert" class="mb-3 text-xs text-destructive">{{ error }}</p>
         <p v-if="loading" class="py-6 text-center text-xs text-muted-foreground">正在读取休眠设置…</p>
-        <div v-else-if="data" class="flex flex-col gap-4">
+        <Button v-else-if="!base" variant="outline" size="sm" @click="loadForDialog">重新读取</Button>
+        <div v-else class="flex flex-col gap-4">
           <label class="flex items-center justify-between gap-3 rounded-lg border border-border p-3">
             <span>
               <span class="block font-medium">空闲时自动休眠</span>
               <span class="mt-1 block text-xs text-muted-foreground">仅释放支持休眠的插件进程。下次使用时自动唤醒，首次响应可能稍慢。已停用的插件不会被唤醒。</span>
             </span>
-            <input id="hibernation-enabled" type="checkbox" role="switch" class="size-4 accent-primary" v-model="draft.enabled" />
+            <input id="hibernation-enabled" type="checkbox" role="switch" class="size-4 accent-primary" v-model="draft.enabled" :disabled="saving" />
           </label>
           <label class="flex items-center justify-between gap-3">
             <span>
               <span class="block font-medium">闲置时间（分钟）</span>
               <span class="mt-1 block text-xs text-muted-foreground">可填 1–1440 的整数，默认 5 分钟。</span>
             </span>
-            <Input id="hibernation-idle-minutes" v-model="draft.idleMinutes" type="number" min="1" max="1440" step="1" class="w-28" />
+            <Input id="hibernation-idle-minutes" v-model="draft.idleMinutes" type="number" min="1" max="1440" step="1" class="w-28" :disabled="saving" />
           </label>
           <div>
             <h3 class="font-medium">保持常驻</h3>
             <p class="mt-1 text-xs text-muted-foreground">勾选后，即使开启自动休眠，这些插件也会保持运行。</p>
             <div class="mt-2 flex flex-col gap-1.5">
               <label v-for="p in eligiblePlugins" :key="p.id" class="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs">
-                <input type="checkbox" class="accent-primary" :checked="draft.alwaysOn.has(p.id)" @change="toggleAlwaysOn(p.id, ($event.target as HTMLInputElement).checked)" />
+                <input type="checkbox" class="accent-primary" :checked="draft.alwaysOn.has(p.id)" :disabled="saving" @change="toggleAlwaysOn(p.id, ($event.target as HTMLInputElement).checked)" />
                 <span class="font-medium">{{ names.get(p.id) || p.id }}</span>
                 <code class="text-muted-foreground">{{ p.id }}</code>
               </label>

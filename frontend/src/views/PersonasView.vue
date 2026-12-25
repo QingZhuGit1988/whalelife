@@ -50,12 +50,11 @@ import {
   sharedPersonaDrafts,
   sharedPersonaNotice,
   sharedPersonaSaveOutcomes,
-  sharedPersonaSaveIntents,
+  planPersonaSave,
   sharedPersonaSelection,
-  sharedPersonaSubmitInFlight,
-  type SharedPersonaSaveIntent,
+  type PersonaSaveSubmission,
   type PersonaCreatePending,
-  type PersonaDraftState,
+  type PersonaFormFields,
   type PersonaSaveOutcomeState,
 } from '@/lib/persona-drafts'
 import {
@@ -116,43 +115,46 @@ const targetDeleting = computed(() => deleting.value || (!!selectedId.value && d
 const error = ref('')
 const notice = ref('')
 
-// 新建人格表单与“创建中”状态共用模块级响应式对象：站内切页重建后仍保留输入，并能识别进行中的创建，避免重复提交。
-// 换版（整页跳转）前用 sessionStorage 备份新建草稿，返回新版点「新建人格」仍能恢复；创建成功后清除备份。
+// 模块级草稿只在整页加载后恢复一次。离开人格页后，异步回执仍要同步清理本标签页的备份。
 const CREATE_DRAFT_STORAGE_KEY = 'whalelife.personaCreateDraft'
-function readCreateDraftStorage() {
+const createDraft = reactive(sharedPersonaCreateDraft)
+function restoreCreateDraft() {
+  if (createDraft.restored) return
+  createDraft.restored = true
   try {
     const raw = window.sessionStorage.getItem(CREATE_DRAFT_STORAGE_KEY)
     if (!raw) return
     const data = JSON.parse(raw)
-    if (!data || typeof data !== 'object') return
-    const hasValue = String(data.name ?? '').trim() || String(data.model ?? '') || String(data.prompt ?? '').trim()
-    if (!hasValue) return
-    if (!sharedPersonaCreateDraft.name && !sharedPersonaCreateDraft.model && !sharedPersonaCreateDraft.prompt) {
-      sharedPersonaCreateDraft.name = String(data.name ?? '')
-      sharedPersonaCreateDraft.model = String(data.model ?? '')
-      sharedPersonaCreateDraft.prompt = String(data.prompt ?? '')
+    const { name, model, prompt, pending } = data
+    if (typeof name !== 'string' || typeof model !== 'string' || typeof prompt !== 'string') return
+    if (pending) {
+      // 只有完整的提交前版本和 ID 列表才能用于核对；缓存不具备写入授权。
+      if (typeof pending.revision !== 'string' || !pending.revision ||
+          !Array.isArray(pending.knownIds) || !pending.knownIds.every((id: unknown) => typeof id === 'string') ||
+          typeof pending.name !== 'string' || typeof pending.prompt !== 'string' ||
+          (pending.model !== null && typeof pending.model !== 'string')) return
+      createDraft.pending = pending
     }
+    Object.assign(createDraft, { name, model, prompt })
   } catch {
-    // 存储不可用时退回模块级内存草稿
+    // 存储不可用时仍可使用内存草稿。
   }
 }
-readCreateDraftStorage()
-const createDraft = reactive(sharedPersonaCreateDraft)
-watch(
-  () => [createDraft.name, createDraft.model, createDraft.prompt, createDraft.open] as const,
-  ([name, model, prompt]) => {
-    try {
-      if (String(name).trim() || String(model) || String(prompt).trim()) {
-        window.sessionStorage.setItem(CREATE_DRAFT_STORAGE_KEY, JSON.stringify({ name, model, prompt }))
-      } else {
-        window.sessionStorage.removeItem(CREATE_DRAFT_STORAGE_KEY)
-      }
-    } catch {
-      // sessionStorage 配额不足时内存草稿仍在，换版前也会提示
+function storeCreateDraft() {
+  const { name, model, prompt, pending } = createDraft
+  try {
+    if (name.trim() || model || prompt.trim() || pending) {
+      window.sessionStorage.setItem(CREATE_DRAFT_STORAGE_KEY, JSON.stringify({ name, model, prompt, pending }))
+    } else {
+      window.sessionStorage.removeItem(CREATE_DRAFT_STORAGE_KEY)
     }
-  },
-  { deep: true },
-)
+  } catch {
+    // 不保留一份缺少待核对状态、下次会被误当作新建的旧备份。
+    try { window.sessionStorage.removeItem(CREATE_DRAFT_STORAGE_KEY) } catch { /* 仅保留内存草稿 */ }
+  }
+}
+restoreCreateDraft()
+watch(() => [createDraft.name, createDraft.model, createDraft.prompt, createDraft.pending], storeCreateDraft)
 // 创建成功的结果也放模块级共享：请求在切页后完成时，当前重新挂载的页面仍能同步列表、配置版本与选中项。
 const createOutcome = reactive(sharedPersonaCreateOutcome)
 let appliedOutcomeVersion = createOutcome.version
@@ -256,7 +258,11 @@ function formIsDirty() {
 function syncLoadedDraft() {
   const id = loadedPersonaId.value
   if (!id) return
-  if (formIsDirty()) {
+  const pending = saveOutcomes[id]?.inflightSubmit
+  // 等待期间即使改回了旧基线，也属于相对点击快照的新输入。
+  if (formIsDirty() || (pending && !sameCreateSubmission(pending, {
+    name: editName.value, model: editModel.value || null, prompt: prompt.value,
+  }))) {
     const existing = personaDrafts.get(id)
     personaDrafts.set(id, {
       name: editName.value,
@@ -440,6 +446,12 @@ const reloadConfirm = ref(false)
 
 async function performReload() {
   reloadConfirm.value = false
+  const current = saveOutcomes[selectedId.value]
+  if (current?.inflightSubmit) return
+  if (current) {
+    current.failure = ''
+    current.interrupted = null
+  }
   discardDraft(selectedId.value)
   // 明确放弃后立刻清空旧表单：若先切页、后收到列表响应，卸载时的 syncLoadedDraft 不能把已放弃的输入写回草稿表。
   clearPromptForm()
@@ -453,130 +465,54 @@ async function performReload() {
 
 // 保存回执按人格分开：保存甲只更新甲的回执，乙尚未完成的核对、锁与回执保持不动（P9/P10）。
 const saveOutcomes = reactive(sharedPersonaSaveOutcomes)
-// 在途保存（POST 已发出、响应未返回）跨组件卸载保留；用版本号触发按钮锁定状态刷新。
-const submitInflightTick = ref(0)
-function bumpSubmitInflightTick() {
-  submitInflightTick.value += 1
-}
-let globalSubmitToken = 0
-// 当前选中人格有未收到响应的在途保存时，锁住保存提交按钮（正文仍可正常补写，不丢草稿）。
-const saveSubmitInFlightLocked = computed(() => {
-  void submitInflightTick.value
-  return !!saveOutcomes[selectedId.value]?.inflightSubmit || sharedPersonaSubmitInFlight.has(selectedId.value)
-})
+const saveSubmitInFlightLocked = computed(() => !!saveOutcomes[selectedId.value]?.inflightSubmit)
+const saveFailure = computed(() => saveOutcomes[selectedId.value]?.failure ?? '')
 
-/**
- * 把某人格的表单/草稿名称与模型对齐到最新服务端列表（防止在途/迟到旧值覆盖另一窗口确认的值），
- * 只保留用户补写的正文 prompt。
- */
-function syncDraftMetaFromServer(id: string, meta: { name: string; model: string }) {
-  const draft = personaDrafts.get(id)
-  if (draft) {
-    draft.name = meta.name
-    draft.model = meta.model
-    draft.originalName = meta.name
-    draft.originalModel = meta.model
-    refreshDraftIds()
-  }
-  if (loadedPersonaId.value === id && selectedId.value === id) {
-    editName.value = meta.name
-    editModel.value = meta.model
-    originalName.value = meta.name
-    originalModel.value = meta.model
-  }
-}
 function saveOutcomeFor(id: string): PersonaSaveOutcomeState {
-  let outcome = saveOutcomes[id]
-  if (!outcome) {
-    outcome = createPersonaSaveOutcome()
-    outcome.id = id
-    saveOutcomes[id] = outcome
-  }
-  return outcome
+  if (!saveOutcomes[id]) saveOutcomes[id] = { ...createPersonaSaveOutcome(), id }
+  return saveOutcomes[id]
 }
 // 保存回执正在向服务端核对最新配置：该人格暂时不能保存，避免拿写入前的名称/模型覆盖别处的修改。
 const saveVerifyPending = computed(() => personaVerifyBlocked(saveOutcomes[selectedId.value]))
 // 自动核对重试已耗尽：保存按钮恢复可点，但保存前会先重试核对，保留草稿。
 const saveVerifyExhausted = computed(() => personaVerifyExhausted(saveOutcomes[selectedId.value]))
 
-/**
- * 应用保存成功结果：列表快照、当前聊天人格标记、提示与草稿基线都以服务端结果为准。
- * 用户在保存等待期间（或切页重建后的表单里）补写的新输入保留，并以本次结果为新的基线。
- * skipConfig：结果在页面卸载期间到达、挂载时已重新读取列表时为 true，不再用旧回执的快照覆盖较新的读取结果。
- */
-/**
- * 把本次保存结果当作该人格的草稿/表单新基线（不触碰列表、当前标记与提示）。
- * 旧回执被判定过期而整段跳过时也要执行：这次保存确实写入了磁盘，
- * 补写必须能基于保存后的正文版本继续提交，否则会出现已保存却被 409 拒绝的情况。
- * 若期间有别的窗口真实改过正文，磁盘版本已不同，保存仍会按冲突被拒绝。
- */
+// 界面和跨页草稿只按本次点击清账。名称、模型随已核对的列表，正文版本只取实际写入的回执。
 function reconcileSavedBaseline(outcome: PersonaSaveOutcomeState) {
-  const id = outcome.id
-  const submitted = outcome.submitted
-  const saved = outcome.persona
-  if (!id || !submitted) return
-  const savedName = saved ? String(saved.name ?? submitted.name) : submitted.name
-  const savedModel = saved
-    ? (typeof saved.model === 'string' ? saved.model : '')
-    : (submitted.model ?? '')
-  const savedPrompt = saved ? String(saved.prompt ?? submitted.prompt) : submitted.prompt
-  const savedRevision = saved ? String(saved.revision ?? '') : ''
-  // 旧回执的名称/模型可能已过期：名称/模型基线以当前列表最新值为准，
-  // 避免下一次只补写正文时把旧回执的名称/模型写回磁盘。
+  const { id, submitted, persona } = outcome
+  if (!submitted || !persona) return
+  const saved = { name: persona.name, model: persona.model ?? '', prompt: persona.prompt }
   const meta = personas.value.find((item: any) => item.id === id)
-  // 人格存在但未指定专属模型（列表不带 model）时按跟随默认（空串）处理，不能沿用旧回执的模型值。
-  const latestMeta = personaListMeta(meta, { name: savedName, model: savedModel })
-  const currentName = latestMeta.name
-  const currentModel = latestMeta.model
+  const latest = { ...personaListMeta(meta, saved), prompt: saved.prompt }
+  const merge = (fields: PersonaFormFields) => mergePersonaSavedFields(fields, submitted, saved, latest, true)
+  const baseline = {
+    originalName: latest.name,
+    originalModel: latest.model,
+    originalPrompt: saved.prompt,
+    promptRevision: String(persona.revision),
+    configRevision: String((meta ? config.value : outcome.config).revision),
+  }
   const draft = personaDrafts.get(id)
-  const draftIsNewer =
-    !!draft &&
-    (draft.name.trim() !== submitted.name ||
-      (draft.model || null) !== submitted.model ||
-      draft.prompt !== submitted.prompt)
-  if (draftIsNewer) {
-    // 草稿同样按字段合并：未再编辑的名称/模型跟随最新列表，保留真正补写的正文。
-    const mergedDraft = mergePersonaSavedFields(
-      { name: draft.name, model: draft.model, prompt: draft.prompt },
-      submitted,
-      { name: savedName, model: savedModel, prompt: savedPrompt },
-      { name: currentName, model: currentModel, prompt: savedPrompt },
-      !!meta,
-    )
-    draft.name = mergedDraft.name
-    draft.model = mergedDraft.model
-    draft.prompt = mergedDraft.prompt
-    draft.originalPrompt = savedPrompt
-    if (savedRevision) draft.promptRevision = savedRevision
-    if (meta) {
-      draft.originalName = currentName
-      draft.originalModel = currentModel
+  if (draft) {
+    const next = merge(draft)
+    if (next.name.trim() === latest.name && next.model === latest.model && next.prompt === saved.prompt) {
+      discardDraft(id)
+    } else {
+      Object.assign(draft, next, baseline)
+      refreshDraftIds()
     }
-    // 不把本次旧回执对应的配置版本套到当前基线：配置可能已被别的窗口推进，
-    // 留着原版本让保存前的核对按最新名称/模型/正文决定能否只合并正文，否则返回 409 保留草稿。
-    refreshDraftIds()
-  } else if (draft) {
-    discardDraft(id)
   }
   if (selectedId.value !== id || loadedPersonaId.value !== id) return
-  if (meta) {
-    const merged = mergePersonaSavedFields(
-      { name: editName.value, model: editModel.value, prompt: prompt.value },
-      submitted,
-      { name: savedName, model: savedModel, prompt: savedPrompt },
-      { name: currentName, model: currentModel, prompt: savedPrompt },
-      true,
-    )
-    editName.value = merged.name
-    editModel.value = merged.model
-    prompt.value = merged.prompt
-    originalName.value = currentName
-    originalModel.value = currentModel
-  }
-  originalPrompt.value = savedPrompt
-  if (savedRevision) promptRevision.value = savedRevision
-  // configRevision 保持原值，不能把旧回执的字段配上较新的配置版本。
-  if (formIsDirty()) syncLoadedDraft()
+  const next = merge({ name: editName.value, model: editModel.value, prompt: prompt.value })
+  editName.value = next.name
+  editModel.value = next.model
+  prompt.value = next.prompt
+  originalName.value = baseline.originalName
+  originalModel.value = baseline.originalModel
+  originalPrompt.value = baseline.originalPrompt
+  promptRevision.value = baseline.promptRevision
+  configRevision.value = baseline.configRevision
+  syncLoadedDraft()
 }
 
 /** 保存/启用成功后按「当前真正的聊天人格」给出提示：别处已切换时不能还说已启用本次提交的人格。 */
@@ -618,7 +554,7 @@ function scheduleVerifyRetry(outcome: PersonaSaveOutcomeState, version: number) 
     // 自动重试耗尽：解除保存锁定但保留草稿；核对仍需完成（保存前会先重试，或手动点「重试核对」）。
     outcome.exhausted = true
     outcome.verifying = 0
-    setNotice('人格已保存，但未能核对最新配置。未保存的补写仍保留：可点击「重试核对」或直接「保存」先核对再提交；整页刷新会丢失未保存的补写。')
+    setNotice('上一笔已写入，但未能核对最新配置。请点击「重试核对」或直接「保存」先核对再提交。整页刷新会丢失未保存的补写。')
     return
   }
   entry.timer = setTimeout(() => {
@@ -650,6 +586,7 @@ async function runSaveOutcomeApply(outcome: PersonaSaveOutcomeState, version: nu
   // 结果晚于后续成功操作才到达（如启用回执之后又保存/启用/删除了别人格）：旧回执不再覆盖较新的列表与当前标记，
   // 只按最新列表推进该人格的名称/模型基线（把真正补写的正文与最新名称、模型合并）。
   if (
+    (skipConfig || personaConfigReadSeq() !== outcome.configReadAtSubmit) &&
     personaOutcomeOutdated(
       outcome.configRevisionBefore,
       String(outcome.config?.revision ?? ''),
@@ -688,14 +625,14 @@ async function runSaveOutcomeApply(outcome: PersonaSaveOutcomeState, version: nu
       } catch (caught: any) {
         if (!applyAlive || outcome.version !== version || outcome.applied === version) return
         outcome.verifyError = String(caught?.message ?? '无法读取最新配置')
-        setNotice('人格已保存，但暂时无法核对最新配置，正在重试…')
+        setNotice('上一笔已写入，正在重试核对最新配置…')
         scheduleVerifyRetry(outcome, version)
         return
       }
       if (!applyAlive || outcome.version !== version || outcome.applied === version) return
-      if (!latest || typeof latest !== 'object') {
+      if (!latest?.revision || !Array.isArray(latest.personas)) {
         outcome.verifyError = '无法读取最新配置'
-        setNotice('人格已保存，但暂时无法核对最新配置，正在重试…')
+        setNotice('上一笔已写入，正在重试核对最新配置…')
         scheduleVerifyRetry(outcome, version)
         return
       }
@@ -705,7 +642,7 @@ async function runSaveOutcomeApply(outcome: PersonaSaveOutcomeState, version: nu
     }
     if (!latest) {
       outcome.verifyError = '配置在核对期间多次更新'
-      setNotice('人格已保存，但暂时无法核对最新配置，正在重试…')
+      setNotice('上一笔已写入，正在重试核对最新配置…')
       scheduleVerifyRetry(outcome, version)
       return
     }
@@ -724,83 +661,14 @@ async function runSaveOutcomeApply(outcome: PersonaSaveOutcomeState, version: nu
       void loadConfig()
     }
   }
-  const savedRevision = saved ? String(saved.revision ?? '') : ''
-  const savedName = saved ? String(saved.name ?? submitted?.name ?? '') : (submitted?.name ?? '')
-  const savedModel = saved ? (typeof saved.model === 'string' ? saved.model : '') : (submitted?.model ?? '')
-  const savedPrompt = saved ? String(saved.prompt ?? submitted?.prompt ?? '') : (submitted?.prompt ?? '')
   notePersonaTargetApplied(id, outcome.seq)
-  const freshRevision = String(config.value?.revision ?? '')
-  if (keptList) {
-    // 列表已是最新（含重读确认）：按实际当前聊天人格给出提示，不再重复确认读取。
-    setSaveNotice(outcome, savedName)
+  reconcileSavedBaseline(outcome)
+  if (personaDrafts.has(id)) {
+    setNotice('已核对上一笔保存，后续修改尚未保存。请点击「保存」提交草稿。')
+  } else if (keptList) {
+    setSaveNotice(outcome, String(saved?.name ?? submitted?.name ?? ''))
   } else if (outcome.notice) {
     setNotice(outcome.notice)
-  }
-  // 最新列表里读到的人格：旧回执的名称/模型可能已被别处恢复或改名，不能拿来回填表单。
-  const freshMeta = keptList ? personas.value.find((item: any) => item.id === id) : null
-  const fresh = personaListMeta(freshMeta, { name: savedName, model: savedModel })
-  const targetName = fresh.name
-  const targetModel = fresh.model
-  // 已读到较新列表且该人格仍在其中：配置版本以最新读取为准；未改动的名称/模型也用最新列表值作基线。
-  const formConfigRevision = keptList ? (freshMeta ? freshRevision : '') : nextConfigRevision
-  if (submitted) {
-    const draft = personaDrafts.get(id)
-    const draftIsNewer =
-      !!draft &&
-      (draft.name.trim() !== submitted.name ||
-        (draft.model || null) !== submitted.model ||
-        draft.prompt !== submitted.prompt)
-    if (draftIsNewer) {
-      // 保存后又补写了：草稿按字段与最新列表合并（未再编辑的名称/模型跟随服务端，保留补写正文），
-      // 不能把提交时的旧名称/模型留在草稿里，否则下一次保存会把它们写回磁盘。
-      const mergedDraft = mergePersonaSavedFields(
-        { name: draft.name, model: draft.model, prompt: draft.prompt },
-        submitted,
-        { name: savedName, model: savedModel, prompt: savedPrompt },
-        { name: targetName, model: targetModel, prompt: savedPrompt },
-        keptList,
-      )
-      draft.name = mergedDraft.name
-      draft.model = mergedDraft.model
-      draft.prompt = mergedDraft.prompt
-      draft.originalName = targetName
-      draft.originalModel = targetModel
-      draft.originalPrompt = savedPrompt
-      if (savedRevision) draft.promptRevision = savedRevision
-      if (formConfigRevision) draft.configRevision = formConfigRevision
-      refreshDraftIds()
-    } else if (draft) {
-      discardDraft(id)
-    }
-    const editingSaved = selectedId.value === id && loadedPersonaId.value === id
-    if (editingSaved) {
-      const merged = mergePersonaSavedFields(
-        { name: editName.value, model: editModel.value, prompt: prompt.value },
-        submitted,
-        { name: savedName, model: savedModel, prompt: savedPrompt },
-        { name: targetName, model: targetModel, prompt: savedPrompt },
-        keptList,
-      )
-      const formNewer =
-        merged.name.trim() !== targetName ||
-        (merged.model || null) !== (targetModel || null) ||
-        merged.prompt !== savedPrompt
-      editName.value = merged.name
-      editModel.value = merged.model
-      prompt.value = merged.prompt
-      originalName.value = targetName
-      originalModel.value = targetModel
-      originalPrompt.value = savedPrompt
-      if (savedRevision) promptRevision.value = savedRevision
-      if (formConfigRevision) configRevision.value = formConfigRevision
-      if (formNewer) {
-        // 保存等待期间（或切页重建后）又补写/改名：保留输入，基线推进到最新服务端值。
-        syncLoadedDraft()
-      } else if (personaDrafts.has(id) && !formIsDirty()) {
-        // 重建后恢复的旧草稿就是已提交值：回执到达后按最新列表落定并清掉，避免下次保存带回旧名称/模型。
-        discardDraft(id)
-      }
-    }
   }
   outcome.applied = version
   outcome.verifying = 0
@@ -812,7 +680,7 @@ async function applySaveOutcomeFor(outcome: PersonaSaveOutcomeState, skipConfig 
   if (!applyAlive) return
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const version = outcome.version
-    if (!version || version === outcome.applied) return
+    if (!version || version === outcome.applied || outcome.inflightSubmit) return
     // 列表正在重新读取：等这次读取落地后再应用，避免把旧回执或旧列表写进表单/草稿。
     if (!skipConfig && loading.value) {
       waitingSaveOutcomes.add(outcome.id)
@@ -841,116 +709,13 @@ async function applySaveOutcomeFor(outcome: PersonaSaveOutcomeState, skipConfig 
   }
 }
 
-/**
- * 本次点「保存」产生的核对+提交意图：完全在模块级执行（不依赖任何组件实例是否挂载），
- * 核对请求成功后才发出这一次原目标 POST（共 1 次写入），并使用核对读取到的最新服务端名称/模型；
- * 核对失败则保留草稿并明确提示本次尚未提交。单独点「重试核对」不走此函数。
- */
-async function executeIntentAfterVerify(id: string, intent: SharedPersonaSaveIntent, outcome: PersonaSaveOutcomeState) {
-  let latest: any = null
-  try {
-    latest = await api<any>('/api/model-config')
-  } catch {
-    latest = null
-  }
-  // 若用户期间又点了新的保存/重试，以最新意图为准，丢弃旧意图的后续动作
-  if (sharedPersonaSaveIntents.get(id) !== intent) return
-  if (!latest || typeof latest !== 'object') {
-    sharedPersonaSaveIntents.delete(id)
-    outcome.verifying = 0
-    outcome.exhausted = true
-    outcome.verifyError = '无法读取最新配置'
-    sharedPersonaNotice.text = '本次修改尚未提交：暂时无法核对最新配置，已保留补写内容；请恢复网络后再次点击「保存」。'
-    notifyPersonasRefresh()
-    return
-  }
-  sharedPersonaSaveIntents.delete(id)
-  // 核对到的最新列表已确认：推进该人格的核对状态（不触发旧回执的旧提示）
-  outcome.applied = outcome.version || outcome.applied
-  outcome.verifying = 0
-  outcome.exhausted = false
-  outcome.verifyError = ''
-  clearVerifyRetry(id)
-  await runIntentPost(id, intent, latest)
-}
-
-function notifyPersonasRefresh() {
-  saveIntentVersion.value += 1
-}
-const saveIntentVersion = ref(0)
-
-async function runIntentPost(id: string, intent: SharedPersonaSaveIntent, latestConfig: any) {
-  try {
-    const meta = (Array.isArray(latestConfig?.personas) ? latestConfig.personas : []).find(
-      (item: any) => item?.id === id,
-    )
-    if (!meta || !latestConfig?.revision) throw new Error('未能在最新配置中找到该人格')
-    const detail = await api<any>('/api/persona?id=' + encodeURIComponent(id))
-    const seq = startPersonaMutation()
-    const result = await post<any>('/api/persona/config', {
-      id,
-      name: String(meta.name ?? ''),
-      model: typeof meta.model === 'string' && meta.model ? meta.model : null,
-      prompt: intent.prompt,
-      revision: String(detail?.revision ?? ''),
-      configRevision: String(latestConfig.revision),
-      activate: intent.activate,
-    })
-    notePersonaTargetApplied(id, seq)
-    const savedName = String(result?.persona?.name ?? meta.name ?? '')
-    const activeId = String(result?.config?.activePersona ?? latestConfig.activePersona ?? '')
-    const activeName = activeId === id ? savedName : String(
-      (result?.config?.personas || latestConfig.personas || []).find((p: any) => p.id === activeId)?.name ?? '',
-    )
-    const text = intent.activate && activeId === id
-      ? '已保存并启用「' + savedName + '」，继续使用当前会话。'
-      : activeName
-        ? '人格已保存，当前聊天人格为「' + activeName + '」'
-        : '人格配置已保存。'
-    sharedPersonaNotice.text = text
-    // 已提交的正文与草稿合并：若用户期间没有继续补写新正文，清掉已落盘草稿，保留最新名称/模型基线。
-    const draft = sharedPersonaDrafts.get(id)
-    if (draft && draft.prompt === intent.prompt) sharedPersonaDrafts.delete(id)
-    const outcome = saveOutcomeFor(id)
-    clearVerifyRetry(id)
-    outcome.seq = seq
-    outcome.id = id
-    outcome.config = result?.config ?? null
-    outcome.persona = result?.persona ?? null
-    outcome.submitted = { name: String(meta.name ?? ''), model: meta.model || null, prompt: intent.prompt }
-    outcome.configRevisionBefore = String(latestConfig.revision)
-    outcome.configReadAtSubmit = personaConfigReadSeq()
-    outcome.activate = intent.activate
-    outcome.notice = text
-    outcome.verifyError = ''
-    outcome.exhausted = false
-    outcome.verifying = 0
-    outcome.version += 1
-    outcome.applied = outcome.version
-    bumpSubmitInflightTick()
-    notifyPersonasRefresh()
-  } catch (err: any) {
-    sharedPersonaNotice.text = '本次修改尚未提交：' + String(err?.message ?? '保存失败') + '。已保留当前补写内容，请再次点击「保存」。'
-    notifyPersonasRefresh()
-  }
-}
-
-watch(saveIntentVersion, () => {
-  // 切页重建的页面收到模块级意图提交结果时，同步提示并刷新列表
-  if (sharedPersonaNotice.text) notice.value = sharedPersonaNotice.text
-  void loadConfig()
-  for (const outcome of Object.values(saveOutcomes)) {
-    if (outcome.version && outcome.version !== outcome.applied) void applySaveOutcomeFor(outcome)
-  }
-})
-
 /** 重试核对已保存但尚未核对完的回执：保留草稿与表单输入，不要求放弃修改。 */
 function retryVerifySave() {
   const outcome = saveOutcomes[selectedId.value]
   if (!outcome || saving.value) return
   if (!outcome.version || outcome.version === outcome.applied) return
-  // 单独点「重试核对」只核对不自动保存；若之前存在未完成的保存意图，也先取消意图只核对（S6）
-  sharedPersonaSaveIntents.delete(outcome.id)
+  if (outcome.inflightSubmit) return
+  outcome.failure = ''
   clearVerifyRetry(outcome.id)
   outcome.exhausted = false
   outcome.verifyError = ''
@@ -972,225 +737,134 @@ watch(
   },
 )
 
+// 保存与恢复保存共用同一条路径。先固定目标、三个字段和版本，再做任何异步读取。
 async function saveSelected(activate: boolean) {
   if (!selected.value || !config.value || saving.value || !promptReady.value || targetDeleting.value) return
-  const targetId = selectedId.value
-  const pendingOutcome = saveOutcomes[targetId]
-  if (saveSubmitInFlightLocked.value || sharedPersonaSubmitInFlight.has(targetId)) {
-    setNotice('上一笔保存结果尚未确认，已保留当前输入；收到回执核对完成后可继续保存。')
-    return
-  }
-  if (personaVerifyBlocked(pendingOutcome)) {
-    error.value = '正在核对刚保存的人格配置，请稍候再保存。'
-    return
-  }
-  if (personaVerifyExhausted(pendingOutcome) && pendingOutcome) {
-    // 必修 2（S1–S5）：把「先核对再提交」绑定为这一次操作的意图（模块级保存）。
-    // 用户随后切人格或切去设置页时，核对完成仍会完成这一次原目标提交（POST 1 次）；
-    // 若核对最终未能完成，明确提示「本次尚未提交」并保留草稿，不用上一次成功回执报成功。
-    const intent: SharedPersonaSaveIntent = {
-      token: ++globalSubmitToken,
-      prompt: prompt.value,
-      activate,
-      draftName: editName.value,
-      draftModel: editModel.value,
-    }
-    sharedPersonaSaveIntents.set(targetId, intent)
-    error.value = ''
-    clearVerifyRetry(targetId)
-    pendingOutcome.exhausted = false
-    pendingOutcome.verifyError = ''
-    pendingOutcome.verifying = pendingOutcome.version
-    setNotice('正在核对最新配置后保存…')
-    void executeIntentAfterVerify(targetId, intent, pendingOutcome)
-    return
-  }
-  // 网络中断/迟到保存恢复后兜底：若当前选中项服务端列表的 name/model 已与表单草稿快照不同，
-  // 且当前表单名称/模型等于刚提交的在途快照（说明只补写了正文，没有重新改名称模型），提交时以最新列表名称为准。
-  let submitNameOverride: string | undefined
-  let submitModelOverride: string | null | undefined
-  const lastInflight = saveOutcomes[targetId]?.lastInflightSnapshot
-  const listMetaNow = personas.value.find((item: any) => item.id === targetId)
-  if (lastInflight && listMetaNow) {
-    const formMatchesSnapshot =
-      editName.value.trim() === lastInflight.name && (editModel.value || '') === (lastInflight.model ?? '')
-    const serverDiffersFromSnapshot =
-      String(listMetaNow.name ?? '') !== lastInflight.name ||
-      (typeof listMetaNow.model === 'string' ? listMetaNow.model : '') !== (lastInflight.model ?? '')
-    if (formMatchesSnapshot && serverDiffersFromSnapshot) {
-      submitNameOverride = String(listMetaNow.name ?? editName.value)
-      submitModelOverride = typeof listMetaNow.model === 'string' && listMetaNow.model ? listMetaNow.model : null
-      editName.value = submitNameOverride
-      editModel.value = submitModelOverride ?? ''
-    }
-  }
-  const trimmedName = (submitNameOverride ?? editName.value).trim()
-  if (!trimmedName) {
-    error.value = '请填写人格名称。'
-    return
-  }
-  const seq = startPersonaMutation()
-  saving.value = true
-  error.value = ''
-  setNotice('')
-  const configRevisionBefore = configRevision.value
-  // 记下提交时的模块级配置读取代号：切页重建后局部计数会复位，等待期间若重新读过列表，回执里的旧快照不能直接拿来用。
-  const configReadAtSubmit = personaConfigReadSeq()
-  // 记下这次真正提交的内容：回执到达时用它判断表单/草稿是否又被补写。
-  const submitted = {
-    name: trimmedName,
+  const id = selectedId.value
+  const outcome = saveOutcomeFor(id)
+  if (outcome.inflightSubmit || personaVerifyBlocked(outcome)) return
+  const clicked: PersonaSaveSubmission = {
+    name: editName.value.trim(),
     model: editModel.value || null,
     prompt: prompt.value,
   }
-  submitted.name = trimmedName
-  submitted.model = submitModelOverride !== undefined ? submitModelOverride : (editModel.value || null)
-  const submittedModel = submitted.model
-  const submittedPrompt = submitted.prompt
-  // 冲突核对基线：编辑前载入的正文/名称/模型。磁盘仍与基线一致，说明只是整份配置版本被别处推进。
-  const baselineName = originalName.value.trim()
-  const baselineModel = originalModel.value || null
-  const baselinePrompt = originalPrompt.value
-  let promptRev = promptRevision.value
-  let cfgRev = configRevision.value
-  const inflightToken = ++globalSubmitToken
-  const inflightRecord = { token: inflightToken, name: trimmedName, model: submittedModel, prompt: submittedPrompt, activate, startedAt: Date.now() }
-  sharedPersonaSubmitInFlight.set(targetId, inflightRecord)
-  const outRef = saveOutcomeFor(targetId)
-  outRef.inflightSubmit = { ...inflightRecord, seq, configRevision: cfgRev }
-  ;(outRef as any).lastInflightSnapshot = { name: trimmedName, model: submittedModel }
-  bumpSubmitInflightTick()
-  const send = () =>
-    post<any>('/api/persona/config', {
-      id: targetId,
-      name: trimmedName,
-      model: submittedModel,
-      prompt: submittedPrompt,
-      revision: promptRev,
-      configRevision: cfgRev,
-      activate,
+  if (!clicked.name) {
+    error.value = '请填写人格名称。'
+    return
+  }
+  const original = { name: originalName.value.trim(), model: originalModel.value || null }
+  const recovering = personaVerifyExhausted(outcome)
+  const interrupted = outcome.interrupted
+  // 同一笔原样重试仍需提交所有输入。中断后继续编辑，未再改过的元数据跟随最新配置。
+  const previous = recovering ? outcome.submitted
+    : interrupted && !sameCreateSubmission(clicked, interrupted) ? interrupted : null
+  const revision = recovering ? String(outcome.persona?.revision ?? '') : promptRevision.value
+  const initialConfigRevision = configRevision.value
+  const seq = startPersonaMutation()
+  const readAtSubmit = personaConfigReadSeq()
+  outcome.inflightSubmit = clicked
+  outcome.failure = ''
+  error.value = ''
+  setNotice('')
+  clearVerifyRetry(id)
+
+  // 配置版本可能仅因其他人格的修改而变化。只有目标字段核对通过，才能改用较新配置版本。
+  // 正文版本独立校验，绝不将最新详情的版本配给旧草稿，即使配置版本没变。
+  const conflict = () => Object.assign(new Error('人格已变化'), { status: 409 })
+  let sent: PersonaSaveSubmission | null = null
+  let cfgRevision = initialConfigRevision
+  async function send(retry: boolean) {
+    let latest: any
+    try {
+      latest = await api<any>('/api/model-config')
+    } catch (reason) {
+      if (recovering || previous || retry) throw reason
+      // 普通保存仍可让主干按原来的两个版本校验。
+    }
+    let fields = clicked
+    if (latest?.revision) {
+      const meta = latest.personas?.find((item: any) => item.id === id)
+      if (!meta) throw conflict()
+      const plan = planPersonaSave(clicked, original, previous, {
+        name: String(meta.name ?? ''), model: meta.model || null,
+      })
+      if (plan) {
+        fields = plan
+        cfgRevision = String(latest.revision)
+      } else if (previous || retry || latest.revision === initialConfigRevision) {
+        throw conflict()
+      }
+      // 普通编辑仍按原配置和正文版本交由主干拒绝过期写入，不能用最新版本掩盖冲突。
+    } else if (recovering || previous || retry) {
+      throw new Error('暂时无法核对最新配置')
+    }
+    if (!revision || !cfgRevision) throw conflict()
+    sent = fields
+    return post<any>('/api/persona/config', {
+      id, ...fields, revision, configRevision: cfgRevision, activate,
     })
-  try {
-    // 提交前核对一次配置版本：整份配置可能被别处推进（如另一窗口启用别人格），而该人格的正文/名称/模型
-    // 仍是编辑前的基线。此时直接带上最新版本，避免正常补写被误判成 409；磁盘内容已被改过则保持旧版本触发冲突。
-    try {
-      const latestConfig = await api<any>('/api/model-config')
-      if (latestConfig?.revision && latestConfig.revision !== cfgRev) {
-        const meta = (Array.isArray(latestConfig.personas) ? latestConfig.personas : []).find(
-          (item: any) => item?.id === targetId,
-        )
-        const metaSame =
-          !!meta &&
-          String(meta.name ?? '') === baselineName &&
-          (typeof meta.model === 'string' ? meta.model : '') === (baselineModel ?? '')
-        if (metaSame) {
-          const latestPersona = await api<any>('/api/persona?id=' + encodeURIComponent(targetId))
-          if (String(latestPersona?.prompt ?? '') === baselinePrompt && latestPersona?.revision) {
-            cfgRev = String(latestConfig.revision)
-            promptRev = String(latestPersona.revision)
-            if (selectedId.value === targetId && loadedPersonaId.value === targetId) {
-              configRevision.value = cfgRev
-              promptRevision.value = promptRev
-            }
-          }
-        }
-      }
-    } catch {
-      // 核对失败不影响正常提交，仍按原版本发送，由主干决定是否冲突。
+  }
+
+  function recordResult(result: any, verified = false) {
+    const saved = result?.persona
+    if (!sent || saved?.id !== id || !saved.revision || !result?.config?.revision ||
+        saved.name !== sent.name || (saved.model ?? null) !== sent.model || saved.prompt !== sent.prompt ||
+        (activate && result.config.activePersona !== id)) {
+      throw new Error('回执与提交内容不一致，请核对最新配置')
     }
-    let result: any
-    try {
-      result = await send()
-    } catch (first: any) {
-      if (first?.status !== 409) throw first
-      // 409 可能只是整份配置的版本被别处推进（例如另一窗口启用了别人格），而该人格的正文与名称/模型
-      // 仍是我们编辑前的基线：这不是真正的正文冲突，用最新版本重试一次；若磁盘内容已被改过则保持 409。
-      const latestConfig = await api<any>('/api/model-config')
-      const latestPersona = await api<any>('/api/persona?id=' + encodeURIComponent(targetId))
-      const meta = (Array.isArray(latestConfig?.personas) ? latestConfig.personas : []).find(
-        (item: any) => item?.id === targetId,
-      )
-      const sameContent =
-        String(latestPersona?.prompt ?? '') === baselinePrompt &&
-        !!meta &&
-        String(meta.name ?? '') === baselineName &&
-        (typeof meta.model === 'string' ? meta.model : '') === (baselineModel ?? '')
-      if (!sameContent || !latestConfig?.revision || !latestPersona?.revision) throw first
-      cfgRev = String(latestConfig.revision)
-      promptRev = String(latestPersona.revision)
-      if (selectedId.value === targetId && loadedPersonaId.value === targetId) {
-        configRevision.value = cfgRev
-        promptRevision.value = promptRev
-      }
-      result = await send()
-    }
-    const savedName = String(result?.persona?.name ?? trimmedName)
-    const notice = activate
-      ? '已保存并启用「' + savedName + '」，继续使用当前会话。'
-      : '人格配置已保存。'
-    // 结果写入该人格自己的共享状态：发起页可能已经卸载，当前挂载的页面据此同步配置版本、当前标记与基线。
-    // 保存甲只更新甲的状态，乙尚未完成的核对、锁与回执保持不动。
-    const outcome = saveOutcomeFor(targetId)
-    clearVerifyRetry(targetId)
     outcome.seq = seq
-    outcome.id = targetId
-    outcome.config = result?.config ?? null
-    outcome.persona = result?.persona ?? null
-    outcome.submitted = submitted
-    outcome.configRevisionBefore = configRevisionBefore
-    outcome.configReadAtSubmit = configReadAtSubmit
+    outcome.config = result.config
+    outcome.persona = saved
+    // 比对等待期间的补写要用点击时的表单，不能用合并过服务端字段的请求。
+    outcome.submitted = clicked
+    outcome.configRevisionBefore = cfgRevision
+    outcome.configReadAtSubmit = readAtSubmit
     outcome.activate = activate
-    outcome.notice = notice
+    outcome.notice = verified ? '已核对，服务端内容与本次提交一致。'
+      : activate ? '已保存并启用「' + saved.name + '」，继续使用当前会话。' : '人格配置已保存。'
     outcome.verifyError = ''
     outcome.exhausted = false
     outcome.verifying = 0
+    outcome.interrupted = null
+    outcome.inflightSubmit = null
     outcome.version += 1
     void applySaveOutcomeFor(outcome)
+  }
+
+  try {
+    let result: any
+    try {
+      result = await send(false)
+    } catch (first: any) {
+      if (first?.status !== 409 || !sent) throw first
+      // 仅在正文仍与编辑时相同的情况下重试配置冲突，使用相同的正文版本和点击快照。
+      const detail = await api<any>('/api/persona?id=' + encodeURIComponent(id))
+      if (detail?.id !== id || detail.revision !== revision) throw first
+      result = await send(true)
+    }
+    recordResult(result)
   } catch (caught: any) {
-    error.value = caught?.status === 409 ? '人格或配置已变化，当前输入尚未丢弃；请确认后在「重新读取」中放弃修改并载入最新内容。' : String(caught?.message ?? '保存失败')
-    // R24C：第一笔响应在途中中断（结果未知），立即读取服务端当前配置核对名称/模型并保留补写正文，恢复可保存。
-    if (caught?.status !== 409) {
+    if (sent && (!caught?.status || caught.status >= 500)) {
+      // 请求可能已写入。仅在三项及启用状态都确认后推进基线，核对不重发请求。
       try {
-        const fresh = await api<any>('/api/model-config')
-        const meta = (Array.isArray(fresh?.personas) ? fresh.personas : []).find((item: any) => item?.id === targetId)
+        const latest = await api<any>('/api/model-config')
+        const meta = latest.personas?.find((item: any) => item.id === id)
         if (meta) {
-          const model = typeof meta.model === 'string' ? meta.model : ''
-          const name = String(meta.name ?? '')
-          syncDraftMetaFromServer(targetId, { name, model })
-          if (config.value) config.value = { ...fresh, personas: fresh.personas }
-          // 同步草稿正文与版本基线，确保用户补写正文仍在草稿中且下一次保存使用最新配置版本
-          const existingDraft = personaDrafts.get(targetId)
-          personaDrafts.set(targetId, {
-            name,
-            model,
-            prompt: existingDraft?.prompt ?? (loadedPersonaId.value === targetId ? prompt.value : submittedPrompt),
-            originalName: name,
-            originalModel: model,
-            originalPrompt: existingDraft?.originalPrompt ?? originalPrompt.value,
-            promptRevision: existingDraft?.promptRevision ?? promptRevision.value,
-            configRevision: String(fresh.revision ?? configRevision.value),
-            dirty: true,
-          })
-          refreshDraftIds()
-          markPersonaEditing(targetId, true)
-          if (selectedId.value === targetId && loadedPersonaId.value === targetId) {
-            configRevision.value = String(fresh.revision ?? configRevision.value)
-          }
-          error.value = ''
-          setNotice('上一笔保存未收到确认响应，已按最新配置同步名称和模型；补写的正文已保留，可继续点击「保存」。')
+          const detail = await api<any>('/api/persona?id=' + encodeURIComponent(id))
+          recordResult({ config: latest, persona: { ...detail, name: meta.name, model: meta.model } }, true)
+          return
         }
       } catch {
-        // 核对也失败时保留草稿并锁定到下一次手动核对
-        if (selectedId.value === targetId) setNotice('上一笔保存结果未知且暂时无法核对，补写已保留，请稍后重试。')
+        // 无法确认时仍保留原草稿、基线和重试能力。
       }
+      // 切页后已读到另一份列表，回执又中断：下次补写不应把旧表单中未动的字段写回。
+      if (!caught?.status && readAtSubmit !== personaConfigReadSeq()) outcome.interrupted = sent
     }
+    outcome.failure = caught?.status === 409
+      ? '人格或配置已变化，当前输入尚未丢弃。请先保留需要的修改，再点「重新读取」核对最新内容。'
+      : '本次修改尚未提交成功或未能确认。已保留输入，请核对后重试。' + String(caught?.message ?? '')
   } finally {
-    if (sharedPersonaSubmitInFlight.get(targetId)?.token === inflightToken) {
-      sharedPersonaSubmitInFlight.delete(targetId)
-    }
-    const curOutcome = saveOutcomes[targetId]
-    if (curOutcome?.inflightSubmit?.token === inflightToken) curOutcome.inflightSubmit = null
-    bumpSubmitInflightTick()
-    saving.value = false
+    outcome.inflightSubmit = null
   }
 }
 
@@ -1200,6 +874,7 @@ function canDeleteSelected(ignoreDeleting = false) {
     selected.value.id !== activePersona.value &&
     personas.value.length > 1 &&
     !dirty.value &&
+    !saveSubmitInFlightLocked.value &&
     !saving.value &&
     (ignoreDeleting || !deleting.value) &&
     promptReady.value
@@ -1361,7 +1036,8 @@ async function verifyPendingCreate(
   } catch {
     return 'unavailable'
   }
-  const latestRevision = String(latest?.revision ?? '')
+  if (createDraft.pending !== pending || !latest?.revision || !Array.isArray(latest.personas)) return 'unavailable'
+  const latestRevision = String(latest.revision)
   // 配置版本未变：上次请求没有写入主干，保留输入与待核对提交，允许按原版本重试。
   if (latestRevision === pending.revision) return 'not-created'
   const known = new Set(pending.knownIds ?? [])
@@ -1384,7 +1060,7 @@ async function verifyPendingCreate(
       detailFailed = true
     }
   }
-  if (!matchedId && detailFailed) return 'unavailable'
+  if (createDraft.pending !== pending || (!matchedId && detailFailed)) return 'unavailable'
   // 更新列表快照；其他未保存草稿的配置基线不随此前移，保存时仍按旧版本触发 409 冲突保护。
   applyConfigSnapshot(latest)
   if (matchedId) {
@@ -1411,19 +1087,20 @@ async function verifyPendingCreate(
   return 'changed'
 }
 
-let verifyingPending = false
 async function runPendingVerification() {
   const pending = createDraft.pending
-  if (!pending || createDraft.submitting || verifyingPending) return
-  verifyingPending = true
+  if (!pending || createDraft.submitting || createDraft.verifying) return
+  createDraft.verifying = true
   try {
     const verified = await verifyPendingCreate(pending)
     if (verified === 'created') setCreateError('')
     else if (verified === 'not-created') setCreateError('上次创建未写入，已保留输入，可重新创建。')
     else if (verified === 'changed') setCreateError('配置已变化，已载入最新内容；请确认后再次创建。')
     else setCreateError('暂时无法核实上次创建是否成功，已保留当前输入；请稍后再试。')
+    return verified
   } finally {
-    verifyingPending = false
+    storeCreateDraft()
+    createDraft.verifying = false
   }
 }
 
@@ -1434,22 +1111,18 @@ watch(
   },
 )
 
-// 创建失败的原因写在共享状态里：请求由已卸载的旧页面发起时，返回后的表单也要显示这次失败。
-watch(
-  () => createDraft.error,
-  (text) => {
-    error.value = text
-  },
-)
-
-/** 新建表单的错误同时写共享状态：切页重建后的表单仍能看到这次失败的真实原因。 */
+// 新建失败独立展示，其他人格的详情加载不能抹掉这条提示。
 function setCreateError(text: string) {
   createDraft.error = text
-  error.value = text
 }
 
 async function createPersona() {
-  if (!config.value || !createDraft.name.trim() || saving.value || createDraft.submitting) return
+  if (!config.value || !createDraft.name.trim() || saving.value || createDraft.submitting || createDraft.verifying) return
+  if (createDraft.pending && draftMatchesPending(createDraft.pending)) {
+    const pending = createDraft.pending
+    const verified = await runPendingVerification()
+    if (!applyAlive || verified !== 'not-created' || !draftMatchesPending(pending)) return
+  }
   saving.value = true
   createDraft.submitting = true
   setCreateError('')
@@ -1469,6 +1142,7 @@ async function createPersona() {
     knownIds: personas.value.map((item: any) => String(item.id)),
   })
   const pending = createDraft.pending
+  storeCreateDraft()
   try {
     const result = await post<any>('/api/persona/config', {
       name: submitted.name,
@@ -1489,6 +1163,7 @@ async function createPersona() {
       createDraft.prompt = ''
     }
     createDraft.pending = null
+    storeCreateDraft()
     createDraft.submitting = false
     if (result?.config) {
       // 只更新列表快照；不把新配置版本赋给其他未保存草稿（其基线版本保持不变，保存时由主干判 409）。
@@ -1515,6 +1190,7 @@ async function createPersona() {
     }
     // 明确未写入（4xx）才清掉待核对记录；5xx 与网络中断可能是主干已写入而回执丢失，保留记录等核实。
     if (action === 'clear') createDraft.pending = null
+    storeCreateDraft()
     if (action === 'verify') setCreateError('配置已变化，请刷新后重试。')
     else if (action === 'keep')
       setCreateError(
@@ -1988,7 +1664,9 @@ onMounted(async () => {
   </PageHeader>
 
   <Alert v-if="error" tone="danger" role="alert" class="mb-4">{{ error }}</Alert>
-  <Alert v-if="notice" tone="success" role="status" class="mb-4">{{ notice }}</Alert>
+  <Alert v-if="createDraft.error" tone="danger" role="alert" class="mb-4">{{ createDraft.error }}</Alert>
+  <Alert v-if="saveFailure" tone="danger" role="alert" class="mb-4">{{ saveFailure }}</Alert>
+  <Alert v-else-if="notice" tone="success" role="status" class="mb-4">{{ notice }}</Alert>
 
   <Card v-if="createDraft.open" class="mb-6">
     <CardHeader>
@@ -2016,7 +1694,7 @@ onMounted(async () => {
     </CardContent>
     <CardFooter class="justify-end">
       <Button variant="ghost" size="sm" :disabled="saving || createDraft.submitting" @click="createDraft.open = false">取消</Button>
-      <Button size="sm" :disabled="saving || createDraft.submitting || !createDraft.name.trim()" @click="createPersona">
+      <Button size="sm" :disabled="saving || createDraft.submitting || createDraft.verifying || !createDraft.name.trim()" @click="createPersona">
         <Icon name="check" />{{ createDraft.submitting ? '创建中…' : '创建' }}
       </Button>
     </CardFooter>
@@ -2061,7 +1739,7 @@ onMounted(async () => {
             <CardTitle>{{ selected ? (selected.name || selected.id) : '选择人格' }}</CardTitle>
             <div class="flex items-center gap-2">
               <Badge v-if="selected && selected.id === activePersona" variant="success">当前聊天人格</Badge>
-              <Button v-if="selected" variant="ghost" size="sm" :disabled="saving || loadingPrompt" @click="reloadSelected">
+              <Button v-if="selected" variant="ghost" size="sm" :disabled="saving || loadingPrompt || saveSubmitInFlightLocked" @click="reloadSelected">
                 <Icon name="refresh" />重新读取
               </Button>
             </div>
@@ -2094,8 +1772,8 @@ onMounted(async () => {
             v-if="saveVerifyExhausted"
             class="flex flex-wrap items-center gap-2 rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-xs leading-relaxed text-warning"
           >
-            <span role="status" class="min-w-0 flex-1">人格已保存，但暂时无法核对最新配置；未保存的补写仍保留。整页刷新会丢失补写，可先点击「重试核对」。</span>
-            <Button id="persona-verify-retry" variant="outline" size="sm" :disabled="saving" @click="retryVerifySave">重试核对</Button>
+            <span role="status" class="min-w-0 flex-1">上一笔已写入，但暂时无法核对最新配置。整页刷新会丢失未保存的补写，可先点击「重试核对」。</span>
+            <Button id="persona-verify-retry" variant="outline" size="sm" :disabled="saving || saveSubmitInFlightLocked" @click="retryVerifySave">重试核对</Button>
           </div>
           <p v-if="targetDeleting && !deleteConfirm" class="text-xs text-muted-foreground">正在删除人格「{{ selected?.name || selected?.id || '' }}」…</p>
           <p v-if="loadingPrompt" class="text-xs text-muted-foreground">正在读取人格正文…</p>

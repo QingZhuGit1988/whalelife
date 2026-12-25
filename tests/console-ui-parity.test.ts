@@ -1098,3 +1098,30 @@ test("第24轮：休眠内存标签、保存载荷与下载进度格式化对齐
   assert.equal(prog.packageProgressView(null), null);
 });
 
+test("人格保存按字段核对上笔提交、当前编辑和其他窗口的修改", async () => {
+  const { planPersonaSave } = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  const original = { name: "乙", model: null };
+  const previous = { name: "曾用名", model: "chat", prompt: "原稿" };
+  const draft = { ...previous, prompt: "补写" };
+  const current = { name: "新名称", model: "alternate", prompt: "补写" };
+  // 普通失败后的重试没有成功基线，三项都必须保留。
+  assert.deepEqual(planPersonaSave(current, original, null, original), current);
+  assert.equal(planPersonaSave(current, original, null, { ...original, name: "另存" }), null);
+  // 回执中断或核对耗尽，不能将旧名称和模型作为一组覆盖。
+  assert.deepEqual(planPersonaSave(draft, original, previous, original), { ...original, prompt: "补写" });
+  assert.deepEqual(planPersonaSave({ ...draft, name: "新名称" }, original, previous, original), { ...current, model: null });
+  assert.deepEqual(planPersonaSave({ ...draft, model: "alternate" }, original, previous, original), { ...current, name: "乙" });
+  assert.deepEqual(planPersonaSave(current, original, previous, original), current);
+  assert.equal(planPersonaSave(current, original, previous, { ...original, name: "另存" }), null);
+  assert.equal(planPersonaSave(current, original, previous, { ...original, model: "other" }), null);
+});
+
+test("人格回执只核销点击时的字段，等待期间新增的输入能继续编辑", async () => {
+  const { mergePersonaSavedFields } = await import(new URL("../frontend/src/lib/persona-drafts.ts", import.meta.url).href);
+  const clicked = { name: "曾用名", model: "chat", prompt: "第一笔" };
+  const written = { name: "乙", model: "", prompt: "第一笔" };
+  const current = { ...clicked, model: "alternate", prompt: "第二笔" };
+  assert.deepEqual(mergePersonaSavedFields(current, clicked, written, written, true), { ...current, name: "乙" });
+  assert.deepEqual(mergePersonaSavedFields(clicked, clicked, written, written, true), written);
+});
+

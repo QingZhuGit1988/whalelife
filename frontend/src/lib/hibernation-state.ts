@@ -4,7 +4,7 @@
  */
 import { reactive } from 'vue'
 import { api } from '@/lib/api'
-import type { HibernationPluginState, HibernationSnapshot } from '@/lib/plugin-hibernation'
+import { validIdleMinutes, type HibernationPluginState, type HibernationSnapshot } from '@/lib/plugin-hibernation'
 
 // 插件页与休眠弹窗共享的进程内存/休眠状态快照：
 export const sharedHibernation = reactive<{ data: HibernationSnapshot | null; loaded: boolean; supported: boolean }>({
@@ -18,11 +18,11 @@ export async function refreshHibernationState(): Promise<HibernationSnapshot | n
   const seq = ++readSeq
   try {
     const data = await api<HibernationSnapshot>('/api/plugin-hibernation')
-    if (seq === readSeq) {
-      sharedHibernation.data = data
-      sharedHibernation.loaded = true
-      sharedHibernation.supported = true
-    }
+    if (seq !== readSeq || !data?.revision || typeof data.enabled !== 'boolean' ||
+        validIdleMinutes(data.idleMinutes) === null || !Array.isArray(data.alwaysOn) || !Array.isArray(data.plugins)) return null
+    sharedHibernation.data = data
+    sharedHibernation.loaded = true
+    sharedHibernation.supported = true
     return data
   } catch (err: any) {
     if (seq === readSeq && err?.status === 404) {

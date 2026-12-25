@@ -1513,7 +1513,7 @@ class ConsoleApp {
   composerImages() {
     return [...(this.state.pendingImages || [])];
   }
-  // 换版（整页跳转）会丢什么：未发送的配文/图片（含纯图）、只在本页面的待确认附件、未保存的人格修改。
+  // 换版会整页跳转。待确认的附件、补充消息和后来写的草稿可能同时丢失，逐项提示。
   switchLoss() {
     const items = [];
     const box = $("chat-input");
@@ -1523,13 +1523,9 @@ class ConsoleApp {
       items.push("未发送的配文或图片");
     }
     if (this.pendingAttachmentsAtRisk()) items.push("只在当前页面可恢复的待确认附件");
-    // 建议 1：只有待确认补充消息未落盘时，明确提示补充消息而不是「配文或图片」。
-    if (this.pendingNudgesAtRisk()) {
-      if (items.length === 1 && items[0] === "未发送的配文或图片") items.pop();
-      items.push("待确认的补充消息");
-    }
+    if (this.pendingNudgesAtRisk()) items.push("待确认的补充消息");
     const drafts = this.state.personaDrafts || {};
-    // 建议 2：只有实际输入了内容的新建草稿才提示；空白新建不误报。
+    // 只有实际输入了内容的新建草稿才提示，空白新建不误报。
     const hasDirtyDraft = Object.entries(drafts).some(([key, draft]) => {
       if (!draft?.dirty) return false;
       if (key === "new" && !String(draft.name || "").trim() && !draft.model && !String(draft.prompt || "").trim()) return false;

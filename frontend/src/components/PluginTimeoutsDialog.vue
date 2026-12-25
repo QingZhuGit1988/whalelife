@@ -57,6 +57,7 @@ function say(text: string, isError = false) {
 }
 
 function resetFields(next: PluginTimeoutView) {
+  lastBadInputBySelector.clear()
   globalField.draft = timeoutFieldValue(next.callTimeoutMs)
   globalField.base = globalField.draft
   for (const key of Object.keys(fields)) delete fields[key]

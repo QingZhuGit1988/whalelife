@@ -55,9 +55,9 @@ function switchLegacy(event: MouseEvent) {
 
 <template>
   <header
-    class="sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b border-border bg-card/85 px-4 backdrop-blur-md lg:h-16 lg:px-6"
+    class="sticky top-0 z-20 flex h-14 items-center justify-between gap-2 border-b border-border bg-card/85 px-3 backdrop-blur-md sm:gap-3 sm:px-4 lg:h-16 lg:px-6"
   >
-    <div class="flex min-w-0 items-center gap-3">
+    <div class="flex min-w-0 items-center gap-2 sm:gap-3">
       <button
         type="button"
         data-hit="compact"
@@ -70,7 +70,7 @@ function switchLegacy(event: MouseEvent) {
       <nav class="flex min-w-0 items-center gap-2 text-xs text-muted-foreground" aria-label="面包屑">
         <span class="hidden shrink-0 sm:inline">工作空间</span>
         <span class="hidden shrink-0 text-border sm:inline">/</span>
-        <strong class="min-w-0 truncate font-medium text-foreground">{{ route.label }}</strong>
+        <strong class="min-w-0 truncate font-medium text-foreground" :title="route.label">{{ route.label }}</strong>
       </nav>
     </div>
 
@@ -98,10 +98,10 @@ function switchLegacy(event: MouseEvent) {
         <Icon name="refresh" />
       </button>
       <div class="lg:hidden">
-        <ThemeToggle />
+        <ThemeToggle compact />
       </div>
       <span
-        class="grid size-8 shrink-0 place-items-center rounded-full bg-primary-soft text-[12px] font-medium text-accent-foreground"
+        class="hidden size-8 shrink-0 place-items-center rounded-full bg-primary-soft text-[12px] font-medium text-accent-foreground sm:grid"
         aria-hidden="true"
       >鲸</span>
     </div>

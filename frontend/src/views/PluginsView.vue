@@ -307,6 +307,10 @@ async function act(plugin: any, action: "start" | "stop" | "reload") {
 
 // ---- AI 商店权限：沿用主干 /api/marketplace 的按插件授权与逐次确认流程 ----
 const marketOpen = ref(false)
+const marketPermissionOptions = [
+  { value: 'confirm', label: '每次确认' },
+  { value: 'allow', label: '允许自动执行' },
+]
 const marketLoading = ref(false)
 const marketBusy = ref('')
 const marketError = ref('')
@@ -592,7 +596,7 @@ function pluginMemoryText(id: string) {
           </Button>
         </div>
       </CardHeader>
-      <CardContent v-if="marketOpen" class="grid gap-4">
+      <CardContent v-if="marketOpen" class="grid grid-cols-1 gap-4 [overflow-wrap:anywhere]">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <p class="text-xs text-muted-foreground">申请与授权以主干返回的当前状态为准。</p>
           <Button variant="outline" size="sm" :disabled="marketLoading" @click="loadMarketplace">
@@ -619,7 +623,7 @@ function pluginMemoryText(id: string) {
                 <div class="min-w-0 grid gap-0.5 text-xs">
                   <p class="text-[13px] font-medium text-foreground">
                     {{ marketActionLabels[request.action] || request.action }}「{{ request.name }}」v{{ request.version }}
-                    <span class="font-mono text-[11px] text-muted-foreground">{{ request.id }}</span>
+                    <span v-if="request.id !== request.name" class="font-mono text-[11px] text-muted-foreground">{{ request.id }}</span>
                   </p>
                   <p class="text-muted-foreground">
                     申请方 {{ request.plugin }} v{{ request.pluginVersion }} · {{ request.source === 'official' ? '官方' : '社区' }}
@@ -690,7 +694,7 @@ function pluginMemoryText(id: string) {
                 <div class="min-w-0 grid gap-0.5 text-xs">
                   <p class="text-[13px] font-medium text-foreground">
                     {{ plugin.name || plugin.id }}
-                    <span class="font-mono text-[11px] text-muted-foreground">v{{ plugin.version }} · {{ plugin.id }}</span>
+                    <span class="font-mono text-[11px] text-muted-foreground">v{{ plugin.version }}<template v-if="plugin.name && plugin.name !== plugin.id"> · {{ plugin.id }}</template></span>
                   </p>
                   <p class="text-muted-foreground">
                     未授权时每次操作都需要确认；申请方升级后需重新授权。
@@ -699,30 +703,28 @@ function pluginMemoryText(id: string) {
                     {{ marketConflictFields(plugin.id).join('、') }}已被其他窗口修改，请重新选择后再保存。
                   </p>
                 </div>
-                <div class="flex flex-wrap items-end gap-2">
-                  <label class="grid gap-1 text-[11px] text-muted-foreground">
+                <div class="grid w-full gap-2 @md:flex @md:w-auto @md:flex-wrap @md:items-end">
+                  <label class="flex items-center justify-between gap-1 text-[11px] text-muted-foreground @md:grid">
                     自主安装
                     <Select
+                      :aria-label="'自主安装 · ' + plugin.id"
+                      :options="marketPermissionOptions"
                       :model-value="marketDraftFor(plugin.id).install ? 'allow' : 'confirm'"
                       :disabled="marketBusy !== ''"
                       class="h-8 w-32"
                       @update:model-value="(value: string) => setMarketDraft(plugin.id, 'install', value)"
-                    >
-                      <option value="confirm">每次确认</option>
-                      <option value="allow">允许自动执行</option>
-                    </Select>
+                    />
                   </label>
-                  <label class="grid gap-1 text-[11px] text-muted-foreground">
+                  <label class="flex items-center justify-between gap-1 text-[11px] text-muted-foreground @md:grid">
                     自主更新
                     <Select
+                      :aria-label="'自主更新 · ' + plugin.id"
+                      :options="marketPermissionOptions"
                       :model-value="marketDraftFor(plugin.id).update ? 'allow' : 'confirm'"
                       :disabled="marketBusy !== ''"
                       class="h-8 w-32"
                       @update:model-value="(value: string) => setMarketDraft(plugin.id, 'update', value)"
-                    >
-                      <option value="confirm">每次确认</option>
-                      <option value="allow">允许自动执行</option>
-                    </Select>
+                    />
                   </label>
                   <Button
                     size="sm"
@@ -756,13 +758,13 @@ function pluginMemoryText(id: string) {
                 />
                 <Icon v-else name="puzzle" class="size-4" />
               </span>
-              <CardTitle class="min-w-0 truncate">{{ group.plugin.name || group.plugin.id }}</CardTitle>
+              <CardTitle class="min-w-0 [overflow-wrap:anywhere]">{{ group.plugin.name || group.plugin.id }}</CardTitle>
             </div>
             <Badge :variant="pluginBadgeTone(group.plugin)" class="shrink-0">{{ pluginBadgeLabel(group.plugin) }}</Badge>
           </div>
           <CardDescription class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <span class="break-all font-mono">{{ group.plugin.id }}</span>
-            <span v-if="group.plugin.version" class="font-mono tabular-nums">v{{ group.plugin.version }}</span>
+            <span v-if="group.plugin.name && group.plugin.name !== group.plugin.id" class="break-all font-mono">{{ group.plugin.id }}</span>
+            <span v-if="group.plugin.version" class="font-mono tabular-nums [overflow-wrap:anywhere]">v{{ group.plugin.version }}</span>
             <span v-if="canManage(group.plugin)" :data-plugin-rss="group.plugin.id" class="text-[11px] tabular-nums text-muted-foreground">{{ pluginMemoryText(group.plugin.id) }}</span>
             <Badge v-if="group.plugin.builtin" variant="outline">内置</Badge>
             <Badge v-if="group.children.length" variant="secondary">
@@ -816,7 +818,7 @@ function pluginMemoryText(id: string) {
                         @error="markIconBroken(installedIconUrl(child))"
                       />
                     </span>
-                    <span class="min-w-0 truncate text-xs font-medium text-foreground">{{ child.name || child.id }}</span>
+                    <span class="min-w-0 text-xs font-medium text-foreground [overflow-wrap:anywhere]">{{ child.name || child.id }}</span>
                   </div>
                   <Badge :variant="tone(child)" class="shrink-0">{{ label(child) }}</Badge>
                 </div>
@@ -926,7 +928,7 @@ function pluginMemoryText(id: string) {
               @click.prevent="openPage(page.path)"
             >
               <div class="min-w-0">
-                <p class="truncate text-[13px] font-medium text-foreground">{{ page.title || page.name || page.path }}</p>
+                <p class="text-[13px] font-medium text-foreground [overflow-wrap:anywhere]">{{ page.title || page.name || page.path }}</p>
                 <p class="break-all font-mono text-[11px] text-muted-foreground">{{ page.path }}</p>
               </div>
               <div class="flex shrink-0 items-center gap-1.5">

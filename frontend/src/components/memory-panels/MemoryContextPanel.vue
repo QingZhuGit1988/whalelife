@@ -44,6 +44,15 @@ const props = withDefaults(
 const emit = defineEmits<{ (event: 'updated', value: ContextStatus): void; (event: 'reload'): void }>()
 
 const historyScope = ref<'persona' | 'session'>('persona')
+const historyScopeOptions = [
+  { value: 'persona', label: '仅当前人格版本' },
+  { value: 'session', label: '此会话全部历史（含旧人格）' },
+]
+const diaryBudgetOptions = [
+  { value: 'default', label: '默认 · 每天最多 50 万 token' },
+  { value: 'limited', label: '自定义限额' },
+  { value: 'unlimited', label: '不限额' },
+]
 const historyEnabled = ref(true)
 const includeFacts = ref(true)
 const diaryEnabled = ref(false)
@@ -257,7 +266,7 @@ async function retryDiary() {
             <span class="font-medium text-foreground">
               {{ meter.headline }} · {{ meter.sourceLabel }}
             </span>
-            <span class="tabular-nums text-muted-foreground">
+            <span class="min-w-0 tabular-nums text-muted-foreground [overflow-wrap:anywhere]">
               {{ meter.modelName }} · {{ meter.limitText }}
             </span>
           </div>
@@ -309,10 +318,7 @@ async function retryDiary() {
           <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
             <div class="flex flex-col gap-1.5">
               <label for="ctx-history-scope" class="text-[13px] font-medium">历史范围</label>
-              <Select id="ctx-history-scope" v-model="historyScope" :disabled="saving">
-                <option value="persona">仅当前人格版本</option>
-                <option value="session">此会话全部历史（含旧人格）</option>
-              </Select>
+              <Select id="ctx-history-scope" v-model="historyScope" :options="historyScopeOptions" :disabled="saving" />
             </div>
             <div class="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2">
               <span class="text-[13px] font-medium">带入历史消息</span>
@@ -339,11 +345,7 @@ async function retryDiary() {
               <div v-if="showBudgetControls" class="grid grid-cols-1 gap-3 md:grid-cols-2">
                 <div class="flex flex-col gap-1.5">
                   <label for="ctx-diary-budget" class="text-xs font-medium">本会话的每日整理额度</label>
-                  <Select id="ctx-diary-budget" v-model="diaryBudgetMode" :disabled="saving">
-                    <option value="default">默认 · 每天最多 50 万 token</option>
-                    <option value="limited">自定义限额</option>
-                    <option value="unlimited">不限额</option>
-                  </Select>
+                  <Select id="ctx-diary-budget" v-model="diaryBudgetMode" :options="diaryBudgetOptions" :disabled="saving" />
                 </div>
                 <div v-if="diaryBudgetMode === 'limited'" class="flex flex-col gap-1.5">
                   <label for="ctx-diary-limit" class="text-xs font-medium">每日上限（token）</label>

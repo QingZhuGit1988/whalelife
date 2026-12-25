@@ -165,8 +165,8 @@ function pluginTone(plugin: any) {
               :key="model.id + model.model"
               class="flex min-w-0 items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
             >
-              <span class="min-w-0 break-all text-[13px] font-medium">{{ model.id }}</span>
-              <span class="min-w-0 shrink-0 truncate font-mono text-[11px] text-muted-foreground">
+              <span class="min-w-0 truncate text-[13px] font-medium" :title="model.id">{{ model.id }}</span>
+              <span v-if="model.model && model.model !== model.id" class="min-w-0 max-w-1/2 truncate font-mono text-[11px] text-muted-foreground" :title="model.model">
                 {{ model.model }}
               </span>
             </li>

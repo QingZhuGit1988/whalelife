@@ -928,8 +928,8 @@ onBeforeUnmount(() => { directoryRevision++ })
             <Badge :variant="badgeTone(row)" class="shrink-0">{{ badgeLabel(row) }}</Badge>
           </div>
           <CardDescription class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <span class="break-all font-mono">{{ row.runtimeId }}</span>
-            <span class="tabular-nums">{{ versionText(row) }}</span>
+            <span v-if="row.runtimeId !== row.name" class="break-all font-mono">{{ row.runtimeId }}</span>
+            <span class="tabular-nums [overflow-wrap:anywhere]">{{ versionText(row) }}</span>
             <Badge v-if="row.officialBuild" variant="outline">官方</Badge>
             <Badge v-else-if="row.source === 'community'" variant="outline">社区</Badge>
           </CardDescription>
@@ -959,28 +959,28 @@ onBeforeUnmount(() => { directoryRevision++ })
               <Icon name="chevron-down" class="size-4 shrink-0 transition-transform" :class="expanded[row.key] ? 'rotate-180' : ''" />
               {{ expanded[row.key] ? "收起安装计划" : "查看安装计划" }}
             </button>
-            <ul v-if="expanded[row.key]" class="mt-2 divide-y divide-border rounded-lg border border-border">
+            <ul v-if="expanded[row.key]" class="mt-2 divide-y divide-border rounded-lg border border-border [overflow-wrap:anywhere]">
               <li
                 v-for="(step, index) in row.steps"
                 :key="'step-' + index + '-' + step.id"
-                class="flex min-w-0 items-center justify-between gap-2 px-2.5 py-1.5"
+                class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2.5 py-1.5"
               >
-                <span class="min-w-0 truncate text-[11px]">
+                <span class="min-w-0 text-[11px]">
                   <Badge variant="outline">{{ verb(step.action) }}</Badge>
                   <span class="ml-1">{{ step.name || step.id }}</span>
                 </span>
-                <span class="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">v{{ step.version }}</span>
+                <span class="font-mono text-[11px] tabular-nums text-muted-foreground">v{{ step.version }}</span>
               </li>
               <li
                 v-for="(part, index) in row.components"
                 :key="'component-' + index + '-' + part.name"
-                class="flex min-w-0 items-center justify-between gap-2 px-2.5 py-1.5"
+                class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2.5 py-1.5"
               >
-                <span class="min-w-0 truncate text-[11px]">
+                <span class="min-w-0 text-[11px]">
                   <Badge variant="secondary">上游下载</Badge>
                   <span class="ml-1">{{ part.name }}</span>
                 </span>
-                <span class="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">v{{ part.version }}</span>
+                <span class="font-mono text-[11px] tabular-nums text-muted-foreground">v{{ part.version }}</span>
               </li>
             </ul>
           </div>

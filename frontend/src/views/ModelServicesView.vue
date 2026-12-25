@@ -333,16 +333,32 @@ function providerLabel(id: string) {
   return provider ? provider.name || provider.id : id || '未选择连接'
 }
 
+const providerOptions = computed(() => providers.value.map((provider) => {
+  const name = provider.name.trim() || provider.id
+  return {
+    value: provider.id,
+    label: (name || '未命名连接') + (provider.enabled ? '' : '（已停用）'),
+    detail: name !== provider.id ? provider.id : '',
+  }
+}))
+const filterOptions = computed(() => [{ value: '', label: '全部连接' }, ...providerOptions.value])
+
+function modelProviderOptions(model: ModelDraft) {
+  if (providerForModel(model)) return providerOptions.value
+  const label = model.provider ? model.provider + '（连接不存在）' : '请选择连接'
+  return [{ value: model.provider, label }, ...providerOptions.value]
+}
+
 function protocolOptions(current: string) {
   const list: string[] = [...PROTOCOLS]
   if (current && !list.includes(current)) list.push(current)
-  return list
+  return list.map((value) => ({ value, label: value }))
 }
 
 function modelTypeOptions(current: string) {
   const list: string[] = [...MODEL_TYPES]
   if (current && !list.includes(current)) list.push(current)
-  return list
+  return list.map((value) => ({ value, label: typeLabels[value] ?? value }))
 }
 
 function isModelType(value: string) {
@@ -706,6 +722,26 @@ function presetLabel(preset: PluginModelPreset) {
   )
 }
 
+function presetOptions(fill: boolean) {
+  const items = presets.value.map((preset) => ({ preset, label: presetLabel(preset) }))
+  const labels = new Set<string>()
+  const duplicateLabels = new Set<string>()
+  for (const { label } of items) {
+    if (labels.has(label)) duplicateLabels.add(label)
+    labels.add(label)
+  }
+  return [
+    { value: '', label: fill ? '选择插件预设快速填入…' : '从插件预设新建连接…' },
+    ...items.map(({ preset, label }) => ({
+      value: presetKey(preset),
+      label,
+      detail: [duplicateLabels.has(label) && preset.id, fill && preset.baseUrl].filter(Boolean).join(' · '),
+    })),
+  ]
+}
+const newPresetOptions = computed(() => presetOptions(false))
+const fillPresetOptions = computed(() => presetOptions(true))
+
 function fillProviderFromPreset(provider: ProviderRow, key: string) {
   providerPresetSelectKey.value = key
   if (!key || saving.value) return
@@ -800,6 +836,11 @@ function templateLabel(template: ProviderTemplate) {
   const typesText = template.types.map((type) => typeLabels[type] ?? type).join('/')
   return template.label + (typesText ? '（' + typesText + '）' : '')
 }
+
+const templateOptions = [
+  { value: '', label: '从模板新建连接…' },
+  ...PROVIDER_TEMPLATES.map((template) => ({ value: template.id, label: templateLabel(template) })),
+]
 
 function applyTemplateAsNewDraft(id: string) {
   selectedTemplateId.value = id
@@ -1099,6 +1140,17 @@ function reasoningEffortValue(model: ModelRow): string {
   return 'custom'
 }
 
+function effortOptions(model: ModelRow) {
+  const options = [
+    { value: '', label: '默认（不指定）' },
+    ...reasoningEffortLevels(model).map(({ value, label }) => ({ value, label: label + '（' + value + '）' })),
+  ]
+  if (reasoningEffortValue(model) === 'custom') {
+    options.push({ value: 'custom', label: '自定义（保留现有 JSON 参数）' })
+  }
+  return options
+}
+
 function reasoningEffortNote(model: ModelRow): string {
   if (editingModelKey.value === model.uiKey && modelParamsError.value)
     return '下方模型参数 JSON 存在语法错误，请先修正后再调整思考等级。'
@@ -1132,6 +1184,16 @@ function setModelReasoningEffort(model: ModelRow, value: string) {
 
 function modelReasoningLanguageValue(model: ModelRow): string {
   return typeof model.reasoning_language === 'string' ? model.reasoning_language : ''
+}
+
+function languageOptions(model: ModelRow) {
+  const options = [
+    { value: '', label: '跟随模型（不设）' },
+    { value: 'zh', label: '优先中文（zh）' },
+  ]
+  const value = modelReasoningLanguageValue(model)
+  if (value && value !== 'zh') options.push({ value, label: '自定义（' + value + '）' })
+  return options
 }
 
 function setModelReasoningLanguage(model: ModelRow, value: string) {
@@ -1515,19 +1577,15 @@ onMounted(load)
             连接描述服务地址、协议与密钥；删除连接前需先移除引用它的模型。
           </p>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
           <div class="w-full sm:w-56">
             <Select
               aria-label="从模板新建连接"
               :model-value="selectedTemplateId"
               :disabled="saving || loading"
               @update:model-value="applyTemplateAsNewDraft"
-            >
-              <option value="">从模板新建连接…</option>
-              <option v-for="template in PROVIDER_TEMPLATES" :key="template.id" :value="template.id">
-                {{ templateLabel(template) }}
-              </option>
-            </Select>
+              :options="templateOptions"
+            />
           </div>
           <div v-if="presets.length" class="w-full sm:w-64">
             <Select
@@ -1535,12 +1593,8 @@ onMounted(load)
               :model-value="selectedPresetKey"
               :disabled="saving || loading"
               @update:model-value="applyPresetAsNewDraft($event)"
-            >
-              <option value="">从插件预设新建连接…</option>
-              <option v-for="preset in presets" :key="presetKey(preset)" :value="presetKey(preset)">
-                {{ presetLabel(preset) }}
-              </option>
-            </Select>
+              :options="newPresetOptions"
+            />
           </div>
           <Button size="sm" variant="outline" :disabled="saving || loading" @click="addProvider">
             <Icon name="plus" />新增连接
@@ -1604,16 +1658,8 @@ onMounted(load)
                     :model-value="providerPresetSelectKey"
                     :disabled="saving"
                     @update:model-value="fillProviderFromPreset(provider, $event)"
-                  >
-                    <option value="">选择插件预设快速填入…</option>
-                    <option
-                      v-for="preset in presets"
-                      :key="presetKey(preset)"
-                      :value="presetKey(preset)"
-                    >
-                      {{ presetLabel(preset) }} · {{ preset.baseUrl }}
-                    </option>
-                  </Select>
+                    :options="fillPresetOptions"
+                  />
                 </Field>
               </div>
               <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -1655,15 +1701,8 @@ onMounted(load)
                     :model-value="provider.protocol"
                     :disabled="saving"
                     @update:model-value="setProviderProtocol(provider, $event)"
-                  >
-                    <option
-                      v-for="protocol in protocolOptions(provider.protocol)"
-                      :key="protocol"
-                      :value="protocol"
-                    >
-                      {{ protocol }}
-                    </option>
-                  </Select>
+                    :options="protocolOptions(provider.protocol)"
+                  />
                 </Field>
                 <Field
                   label="API 地址"
@@ -1843,14 +1882,14 @@ onMounted(load)
             每条模型引用一个连接；删除模型会同步清空用途绑定与人格覆盖中的引用。
           </p>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
           <div class="w-full sm:w-60">
-            <Select v-model="modelFilter" aria-label="按连接筛选" :disabled="saving || loading">
-              <option value="">全部连接</option>
-              <option v-for="provider in providers" :key="provider.uiKey" :value="provider.id">
-                {{ provider.name || provider.id }}（{{ provider.id }}）
-              </option>
-            </Select>
+            <Select
+              v-model="modelFilter"
+              aria-label="按连接筛选"
+              :disabled="saving || loading"
+              :options="filterOptions"
+            />
           </div>
           <Button
             size="sm"
@@ -1938,18 +1977,8 @@ onMounted(load)
                     :model-value="model.provider"
                     :disabled="saving || !providers.length"
                     @update:model-value="setModelProvider(model, $event)"
-                  >
-                    <option v-if="!providerForModel(model)" :value="model.provider">
-                      {{ model.provider ? model.provider + "（连接不存在）" : "请选择连接" }}
-                    </option>
-                    <option
-                      v-for="provider in providers"
-                      :key="provider.uiKey"
-                      :value="provider.id"
-                    >
-                      {{ provider.name || provider.id }} · {{ provider.id }}
-                    </option>
-                  </Select>
+                    :options="modelProviderOptions(model)"
+                  />
                 </Field>
                 <Field
                   label="用途"
@@ -1962,15 +1991,8 @@ onMounted(load)
                     :model-value="model.type"
                     :disabled="saving"
                     @update:model-value="setModelType(model, $event)"
-                  >
-                    <option
-                      v-for="type in modelTypeOptions(model.type)"
-                      :key="type"
-                      :value="type"
-                    >
-                      {{ typeLabels[type] ?? type }}
-                    </option>
-                  </Select>
+                    :options="modelTypeOptions(model.type)"
+                  />
                 </Field>
                 <div class="md:col-span-2">
                   <Field
@@ -2082,16 +2104,8 @@ onMounted(load)
                     :model-value="modelReasoningLanguageValue(model)"
                     :disabled="saving || providerForModel(model)?.protocol !== 'openai-compatible'"
                     @update:model-value="setModelReasoningLanguage(model, $event)"
-                  >
-                    <option value="">跟随模型（不设）</option>
-                    <option value="zh">优先中文（zh）</option>
-                    <option
-                      v-if="modelReasoningLanguageValue(model) && modelReasoningLanguageValue(model) !== 'zh'"
-                      :value="modelReasoningLanguageValue(model)"
-                    >
-                      自定义（{{ modelReasoningLanguageValue(model) }}）
-                    </option>
-                  </Select>
+                    :options="languageOptions(model)"
+                  />
                 </Field>
                 <Field
                   v-if="model.type === 'chat'"
@@ -2104,19 +2118,8 @@ onMounted(load)
                     :model-value="reasoningEffortValue(model)"
                     :disabled="saving || !!modelParamsError || providerForModel(model)?.protocol !== 'openai-compatible'"
                     @update:model-value="setModelReasoningEffort(model, $event)"
-                  >
-                    <option value="">默认（不指定）</option>
-                    <option
-                      v-for="item in reasoningEffortLevels(model)"
-                      :key="item.value"
-                      :value="item.value"
-                    >
-                      {{ item.label }}（{{ item.value }}）
-                    </option>
-                    <option v-if="reasoningEffortValue(model) === 'custom'" value="custom">
-                      自定义（保留现有 JSON 参数）
-                    </option>
-                  </Select>
+                    :options="effortOptions(model)"
+                  />
                 </Field>
                 <div
                   v-if="canProbeCompatibility(model)"

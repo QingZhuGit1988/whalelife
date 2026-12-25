@@ -29,7 +29,7 @@ const valueClass = computed(() =>
       <Icon v-if="icon" :name="icon" class="size-3.5" />
       <span class="min-w-0 truncate">{{ label }}</span>
     </div>
-    <p :class="valueClass">{{ value }}</p>
+    <p :class="cn(valueClass, 'truncate')" :title="String(value)">{{ value }}</p>
     <p v-if="hint" class="min-w-0 text-[11px] leading-normal text-muted-foreground">{{ hint }}</p>
   </div>
 </template>

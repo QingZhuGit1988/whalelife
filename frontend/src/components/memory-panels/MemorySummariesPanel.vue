@@ -135,8 +135,8 @@ onMounted(loadList)
               :class="item.id === selectedId ? 'border-primary/40 bg-primary-soft' : 'border-border bg-card hover:bg-accent/60'"
               @click="openDetail(item.id)"
             >
-              <div class="flex min-w-0 items-center justify-between gap-2">
-                <span class="truncate text-[13px] font-medium text-foreground">
+              <div class="flex w-full min-w-0 items-center justify-between gap-2">
+                <span class="min-w-0 truncate text-[13px] font-medium text-foreground" :title="item.session_name || undefined">
                   {{ summaryTitle(item) }}{{ item.session_name ? ' · ' + item.session_name : '' }}
                 </span>
                 <Badge :variant="item.status === 'ready' ? 'success' : item.status === 'failed' ? 'destructive' : 'outline'">
@@ -159,7 +159,7 @@ onMounted(loadList)
     <Card class="min-w-0">
       <CardHeader>
         <CardTitle>{{ detail ? summaryTitle(detail) : '摘要详情' }}</CardTitle>
-        <CardDescription v-if="detail">
+        <CardDescription v-if="detail" class="[overflow-wrap:anywhere]">
           {{ detail.session_name ? detail.session_name + ' · ' : '' }}{{ detail.id }}
         </CardDescription>
         <CardDescription v-else>从左侧选择一篇日记或摘要查看状态与正文。</CardDescription>

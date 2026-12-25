@@ -10,6 +10,7 @@ import Button from '@/components/ui/Button.vue'
 import Icon from '@/components/ui/Icon.vue'
 import Input from '@/components/ui/Input.vue'
 import Select from '@/components/ui/Select.vue'
+import { namedOptions } from '@/lib/select-options'
 import Textarea from '@/components/ui/Textarea.vue'
 import { api, post } from '@/lib/api'
 import {
@@ -408,6 +409,10 @@ const sessionOptions = computed<SessionItem[]>(() => {
   if (!current || items.some((item) => item.id === current)) return items
   return [{ id: current, name: current, updatedAt: "" }, ...items]
 })
+const sessionSelectOptions = computed(() => sessionOptions.value.length
+  ? namedOptions(sessionOptions.value)
+  : [{ value: "", label: "暂无会话", disabled: true }],
+)
 const composerPlaceholder = computed(() => {
   if (connection.value !== "open") return "正在连接对话服务…"
   if (appendMode.value) return "本轮进行中：输入补充内容，Enter 并入本轮…"
@@ -1735,18 +1740,16 @@ onUnmounted(() => {
     <PageHeader eyebrow="工作空间" title="对话" description="选择会话查看历史，或直接发送消息开始新的对话。">
       <template #actions>
         <Badge variant="secondary" class="hidden tabular-nums sm:inline-flex">{{ sessions.length }} 个会话</Badge>
-        <div class="flex min-w-0 items-center gap-2">
+        <div class="flex min-w-0 max-w-full items-center gap-2">
           <label for="whalelife-chat-session" class="sr-only">选择会话</label>
           <Select
             id="whalelife-chat-session"
+            :options="sessionSelectOptions"
             :modelValue="sessionId"
             :disabled="busy || switching || loadingHistory || !sessionOptions.length"
             class="h-8 w-40 text-xs sm:w-56"
             @update:model-value="selectSession"
-          >
-            <option v-if="!sessionOptions.length" value="">暂无会话</option>
-            <option v-for="item in sessionOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
-          </Select>
+          />
           <Button
             variant="outline"
             size="sm"
@@ -1813,7 +1816,7 @@ onUnmounted(() => {
         <span class="text-muted-foreground">正在读取上下文占用…</span>
       </template>
       <template v-else>
-        <div class="flex min-w-0 items-center gap-2">
+        <div class="flex min-w-0 flex-wrap items-center gap-2">
           <span class="shrink-0 font-medium text-foreground">上下文</span>
           <span
             class="shrink-0 tabular-nums font-medium"
@@ -1835,7 +1838,7 @@ onUnmounted(() => {
           <Badge v-if="contextMeter.settingsChanged" variant="warning" class="shrink-0">设置已变更</Badge>
         </div>
 
-        <span class="min-w-0 truncate text-muted-foreground tabular-nums">
+        <span class="min-w-0 flex-1 basis-36 truncate text-muted-foreground tabular-nums">
           {{ contextMeter.modelName }} · {{ contextMeter.metrics.compact }}
         </span>
 

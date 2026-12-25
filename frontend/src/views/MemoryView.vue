@@ -333,7 +333,11 @@ const sessionChoices = computed(() => {
   if (currentSessionId.value && !list.some((item) => item.id === currentSessionId.value)) {
     list.unshift({ id: currentSessionId.value, name: currentSessionId.value, last_persona: null, bytes: 0, updated_at: '' })
   }
-  return list
+  return list.map(({ id, name }) => ({
+    value: id,
+    label: (name || id) + (id === currentSessionId.value ? '（当前）' : ''),
+    detail: name && name !== id ? id : undefined,
+  }))
 })
 
 async function loadCurrentSession() {
@@ -786,14 +790,11 @@ onMounted(() => {
       <label for="memory-active-session" class="shrink-0 text-xs text-muted-foreground">查看档案</label>
       <Select
         id="memory-active-session"
+        :options="sessionChoices"
         :model-value="activeSessionId"
         class="h-8 w-[210px] text-xs"
         @update:model-value="onTargetSessionSelect"
-      >
-        <option v-for="item in sessionChoices" :key="item.id" :value="item.id">
-          {{ item.name || item.id }}{{ item.id === currentSessionId ? '（当前）' : '' }}
-        </option>
-      </Select>
+      />
     </div>
   </div>
 
@@ -890,16 +891,16 @@ onMounted(() => {
                   :class="selectedId === item.id ? 'bg-primary-soft text-accent-foreground' : 'hover:bg-accent hover:text-accent-foreground'"
                   @click="selectSession(item.id)"
                 >
-                  <span class="flex min-w-0 items-center justify-between gap-2">
-                    <span class="min-w-0 truncate text-[13px] font-medium">{{ item.name || item.id }}</span>
+                  <span class="flex w-full min-w-0 items-center justify-between gap-2">
+                    <span class="min-w-0 truncate text-[13px] font-medium" :title="item.name || item.id">{{ item.name || item.id }}</span>
                     <span class="shrink-0 text-[11px] tabular-nums text-muted-foreground">
                       {{ formatTime(item.updated_at) }}
                     </span>
                   </span>
                   <span v-if="item.name" class="break-all font-mono text-[11px] text-muted-foreground">{{ item.id }}</span>
-                  <span class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
-                    <span v-if="personaLabel(item)" class="min-w-0 truncate">人格：{{ personaLabel(item) }}</span>
-                    <span class="tabular-nums">{{ formatBytes(item.bytes) }}</span>
+                  <span class="flex w-full min-w-0 items-center gap-2 text-[11px] text-muted-foreground">
+                    <span v-if="personaLabel(item)" class="min-w-0 truncate" :title="personaLabel(item)">人格：{{ personaLabel(item) }}</span>
+                    <span class="shrink-0 tabular-nums">{{ formatBytes(item.bytes) }}</span>
                   </span>
                 </button>
               </li>

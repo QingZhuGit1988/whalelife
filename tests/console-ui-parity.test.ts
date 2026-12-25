@@ -14,6 +14,29 @@ const templates = await import(new URL("../frontend/src/lib/provider-templates.t
 const settingsSync = await import(new URL("../frontend/src/lib/settings-sync.ts", import.meta.url).href);
 const sessionInit = await import(new URL("../frontend/src/lib/legacy-session.ts", import.meta.url).href);
 
+test("新版下拉菜单去除重复名称，保留同名选项的 ID、停用标识和真实空值", async () => {
+  const { namedOptions, modelSelectOptions } = await import(new URL("../frontend/src/lib/select-options.ts", import.meta.url).href);
+  assert.deepEqual(namedOptions([{ id: "id", name: "id" }, { id: "two", name: "会话" }]), [
+    { value: "id", label: "id", detail: "" },
+    { value: "two", label: "会话", detail: "two" },
+  ]);
+  const models = [
+    { id: "a", name: "模型", model: "模型" },
+    { id: "b", name: "模型", model: "b" },
+    { id: "raw", name: "raw", model: "raw" },
+  ];
+  const allowed = (model: { id: string }) => model.id !== "b";
+  assert.deepEqual(modelSelectOptions(models, allowed, "未绑定"), [
+    { value: "", label: "未绑定" },
+    { value: "a", label: "模型", detail: "a" },
+    { value: "b", label: "模型（当前不可用）", detail: "b" },
+    { value: "raw", label: "raw", detail: "" },
+  ]);
+  const diagnostic = modelSelectOptions(models, allowed, undefined, "已停用");
+  assert.equal(diagnostic.length, 3);
+  assert.equal(diagnostic[1].label, "模型（已停用）");
+});
+
 const image = (id: string) => ({ id, name: id + ".png", mimeType: "image/png", size: 4, dataUrl: "data:image/png;base64,AA==", base64: "AA==" });
 
 test("聊天草稿按会话隔离，切换会话不会把 A 的文字和图片带进 B", () => {

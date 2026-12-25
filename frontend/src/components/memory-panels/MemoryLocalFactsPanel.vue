@@ -52,6 +52,12 @@ function previewText(value?: string) {
   return chars.length > 36 ? chars.slice(0, 36).join('') + '…' : chars.join('')
 }
 
+const historyOptions = computed(() => history.value.map((item, index) => ({
+  value: String(index),
+  label: previewText(item.text),
+  detail: formatTime(item.at),
+})))
+
 function resetForSession() {
   text.value = ''
   original.value = ''
@@ -153,11 +159,13 @@ async function save() {
         </div>
         <div v-if="history.length" class="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/35 p-3">
           <span class="text-xs font-medium text-foreground">历史版本</span>
-          <Select v-model="selectedHistory" class="h-8 min-w-[200px] flex-1 text-xs" :disabled="saving">
-            <option v-for="(item, idx) in history" :key="idx" :value="String(idx)">
-              {{ formatTime(item.at) }} · {{ previewText(item.text) }}
-            </option>
-          </Select>
+          <Select
+            v-model="selectedHistory"
+            :options="historyOptions"
+            aria-label="独立事实历史版本"
+            class="h-8 min-w-[200px] max-w-full flex-1 text-xs"
+            :disabled="saving"
+          />
           <Button variant="outline" size="sm" :disabled="saving" @click="loadHistoryItem">载入编辑框</Button>
         </div>
       </template>

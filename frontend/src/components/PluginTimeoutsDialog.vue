@@ -285,7 +285,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
       aria-label="插件调用超时（高级设置）"
       @click.self="close"
     >
-      <div class="max-h-[90vh] w-[min(780px,96vw)] overflow-auto rounded-xl border border-border bg-card p-4 text-sm shadow-2xl">
+      <div class="max-h-[90vh] w-[min(780px,96vw)] overflow-auto rounded-xl border border-border bg-card p-4 text-sm shadow-2xl [overflow-wrap:anywhere]">
         <div class="mb-2 flex items-center justify-between gap-3">
           <h2 class="text-base font-semibold">插件调用超时（高级设置）</h2>
           <button
@@ -344,15 +344,15 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
             留空跟随当前全局值。运行中的插件保存后会重载，子插件和依赖它的插件可能短暂中断。未运行的插件下次启动时生效。
           </p>
 
-          <ul class="grid gap-2">
+          <ul class="grid grid-cols-1 gap-2">
             <li
               v-for="plugin in filtered"
               :key="plugin.id"
               class="plugin-timeout-item flex flex-wrap items-center gap-2 rounded-lg border border-border px-3 py-2"
             >
               <div class="plugin-timeout-name min-w-0 w-full text-[13px] sm:w-auto sm:flex-1">
-                <strong class="mr-2 break-words">{{ plugin.name || plugin.id }}</strong>
-                <code class="text-[11px] break-all text-muted-foreground">{{ plugin.id }}</code>
+                <strong v-if="plugin.name && plugin.name !== plugin.id" class="mr-2">{{ plugin.name }}</strong>
+                <code :class="plugin.name && plugin.name !== plugin.id ? 'text-[11px] text-muted-foreground' : 'font-semibold'">{{ plugin.id }}</code>
                 <small class="plugin-timeout-live ml-2 block text-[11px] text-warning">
                   {{ pluginTimeoutInfo(data, plugin.id).pending ? '运行中 ' + pluginTimeoutInfo(data, plugin.id).live + ' 毫秒，待重载' : '' }}
                 </small>

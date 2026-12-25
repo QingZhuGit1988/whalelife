@@ -13,7 +13,7 @@ const props = withDefaults(defineProps<{ title: string; description?: string; ey
 
 <template>
   <div class="mb-5 flex flex-wrap items-start justify-between gap-3 md:mb-6">
-    <div class="flex min-w-0 flex-col gap-2">
+    <div class="flex min-w-0 max-w-full flex-col gap-2 [overflow-wrap:anywhere]">
       <p
         v-if="eyebrow"
         class="text-[11px] font-semibold uppercase leading-4 tracking-wider text-muted-foreground"
@@ -23,7 +23,7 @@ const props = withDefaults(defineProps<{ title: string; description?: string; ey
         {{ description }}
       </p>
     </div>
-    <div class="flex shrink-0 flex-wrap items-center gap-2">
+    <div class="flex min-w-0 max-w-full flex-wrap items-center gap-2">
       <slot name="actions" />
     </div>
   </div>

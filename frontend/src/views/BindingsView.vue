@@ -16,7 +16,8 @@ import CardFooter from '@/components/ui/CardFooter.vue'
 import CardHeader from '@/components/ui/CardHeader.vue'
 import CardTitle from '@/components/ui/CardTitle.vue'
 import Icon from '@/components/ui/Icon.vue'
-import BindingSelect from '@/components/BindingSelect.vue'
+import Select from '@/components/ui/Select.vue'
+import { modelSelectOptions, namedOptions } from '@/lib/select-options'
 import Switch from '@/components/ui/Switch.vue'
 import { api, post } from '@/lib/api'
 import { MODEL_ROLES, typeLabel } from '@/lib/model-config'
@@ -97,36 +98,8 @@ function modelsFor(type: string, selectedId?: string) {
   return list
 }
 
-function namedOptions(items: { id: string; name?: string }[]) {
-  return items.map(({ id, name }) => ({
-    value: id,
-    label: name || id,
-    detail: name && name !== id ? id : '',
-  }))
-}
-
 function modelOptions(type: string, current: string, fallback = '未绑定') {
-  const available = modelsFor(type, current)
-  const names = new Set<string>()
-  const repeated = new Set<string>()
-  for (const model of available) {
-    const name = model.name || model.id
-    if (names.has(name)) repeated.add(name)
-    names.add(name)
-  }
-  const options = available.map((model) => {
-    const name = model.name || model.id
-    // 显示名常常就是实际模型名。只有同名选项才额外显示配置 ID。
-    const details = new Set<string>([model.model])
-    if (repeated.has(name)) details.add(model.id)
-    details.delete(name)
-    return {
-      value: model.id,
-      label: name + (isEligibleModel(model, type) ? '' : '（当前不可用）'),
-      detail: [...details].filter(Boolean).join(' · '),
-    }
-  })
-  return [{ value: '', label: fallback }, ...options]
+  return modelSelectOptions(modelsFor(type, current), (model) => isEligibleModel(model, type), fallback)
 }
 
 const selectedPersonaInfo = computed(() => personas.value.find((p) => p.id === activePersona.value) ?? null)
@@ -356,7 +329,7 @@ onMounted(loadAll)
         </CardHeader>
         <CardContent class="grid content-start gap-2.5">
           <label for="active-persona-select" class="text-[13px] font-medium">选择人格</label>
-          <BindingSelect id="active-persona-select" v-model="activePersona" :options="namedOptions(personas)" :disabled="loading || saving || !personas.length" />
+          <Select id="active-persona-select" v-model="activePersona" :options="namedOptions(personas)" :disabled="loading || saving || !personas.length" />
           <p class="text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{{ activePersonaRoutingText }}</p>
           <p class="border-t border-border pt-2.5 text-[11px] tabular-nums text-muted-foreground">
             主干当前时间（读取时）：{{ clockText }}
@@ -378,7 +351,7 @@ onMounted(loadAll)
           <Alert v-if="sessionError" tone="danger" role="alert">{{ sessionError }}</Alert>
           <Alert v-if="sessionNotice" tone="success" role="status">{{ sessionNotice }}</Alert>
           <label for="current-session-select" class="text-[13px] font-medium">活跃会话</label>
-          <BindingSelect id="current-session-select" v-model="selectedSessionId" :options="namedOptions(sessions)" :disabled="sessionBusy || !sessions.length" />
+          <Select id="current-session-select" v-model="selectedSessionId" :options="namedOptions(sessions)" :disabled="sessionBusy || !sessions.length" />
         </CardContent>
         <CardFooter class="flex-wrap justify-between gap-2">
           <Button variant="ghost" size="sm" @click="navigate('chat')">
@@ -411,7 +384,7 @@ onMounted(loadAll)
                 <span class="text-[13px] font-medium">{{ slot.label }}</span>
                 <span class="font-mono text-[11px] text-muted-foreground">{{ slot.key }}</span>
               </label>
-              <BindingSelect
+              <Select
                 :id="'binding-' + slot.key"
                 v-model="bindings[slot.key]"
                 :options="modelOptions(slot.key, bindings[slot.key])"
@@ -437,7 +410,7 @@ onMounted(loadAll)
                   <span class="min-w-0 truncate text-[13px] font-medium">{{ persona.name || persona.id }}</span>
                   <span v-if="persona.name && persona.name !== persona.id" class="min-w-0 max-w-2/3 truncate font-mono text-[11px] text-muted-foreground" :title="persona.id">{{ persona.id }}</span>
                 </label>
-                <BindingSelect
+                <Select
                   :id="'persona-model-' + persona.id"
                   v-model="personaModels[persona.id]"
                   :options="modelOptions('chat', personaModels[persona.id], '沿用对话模型')"

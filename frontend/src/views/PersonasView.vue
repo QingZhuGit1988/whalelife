@@ -19,6 +19,7 @@ import CardTitle from '@/components/ui/CardTitle.vue'
 import Icon from '@/components/ui/Icon.vue'
 import Input from '@/components/ui/Input.vue'
 import Select from '@/components/ui/Select.vue'
+import { modelSelectOptions, namedOptions } from '@/lib/select-options'
 import Textarea from '@/components/ui/Textarea.vue'
 import { api, post } from '@/lib/api'
 import { navigate } from '@/lib/router'
@@ -232,6 +233,13 @@ function selectableChatModels(currentId: string) {
   }
   return list
 }
+
+const createModelOptions = computed(() =>
+  modelSelectOptions(eligibleChatModels.value, isEligibleChatModel, '跟随默认对话模型'),
+)
+const editModelOptions = computed(() =>
+  modelSelectOptions(selectableChatModels(editModel.value), isEligibleChatModel, '跟随默认对话模型'),
+)
 
 const dirty = computed(
   () =>
@@ -1769,10 +1777,7 @@ onMounted(async () => {
         </div>
         <div class="grid gap-1.5">
           <label for="new-persona-model" class="text-[13px] font-medium">专属对话模型（可选）</label>
-          <Select id="new-persona-model" v-model="createDraft.model" :disabled="saving || createDraft.submitting">
-            <option value="">跟随默认对话模型</option>
-            <option v-for="model in eligibleChatModels" :key="model.id" :value="model.id">{{ model.name || model.id }}</option>
-          </Select>
+          <Select id="new-persona-model" v-model="createDraft.model" :disabled="saving || createDraft.submitting" :options="createModelOptions" />
         </div>
       </div>
       <div class="grid gap-1.5">
@@ -1798,8 +1803,8 @@ onMounted(async () => {
         <CardContent>
           <p v-if="loading" class="text-xs text-muted-foreground">正在读取…</p>
           <p v-else-if="!personas.length" class="text-xs text-muted-foreground">尚未配置人格。</p>
-          <ul v-else class="grid gap-1">
-            <li v-for="persona in personas" :key="persona.id">
+          <ul v-else class="grid grid-cols-1 gap-1">
+            <li v-for="persona in personas" :key="persona.id" class="min-w-0">
               <button
                 type="button"
                 :class="[
@@ -1810,7 +1815,7 @@ onMounted(async () => {
                 ]"
                 @click="selectPersona(persona.id)"
               >
-                <span class="min-w-0 truncate">{{ persona.name || persona.id }}</span>
+                <span class="min-w-0 truncate" :title="persona.name || persona.id">{{ persona.name || persona.id }}</span>
                 <span class="flex shrink-0 items-center gap-1">
                   <Badge v-if="hasDraft(persona.id)" variant="warning">有草稿</Badge>
                   <Badge v-if="persona.id === activePersona" variant="success">当前</Badge>
@@ -1824,7 +1829,7 @@ onMounted(async () => {
       <Card>
         <CardHeader>
           <div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
-            <CardTitle>{{ selected ? (selected.name || selected.id) : '选择人格' }}</CardTitle>
+            <CardTitle class="min-w-0 [overflow-wrap:anywhere]">{{ selected ? (selected.name || selected.id) : '选择人格' }}</CardTitle>
             <div class="flex items-center gap-2">
               <Badge v-if="selected && selected.id === activePersona" variant="success">当前聊天人格</Badge>
               <Button v-if="selected" variant="ghost" size="sm" :disabled="saving || loadingPrompt || saveSubmitInFlightLocked" @click="reloadSelected">
@@ -1881,12 +1886,7 @@ onMounted(async () => {
               </div>
               <div class="grid gap-1.5">
                 <label for="edit-persona-model" class="text-[13px] font-medium">专属对话模型</label>
-                <Select id="edit-persona-model" v-model="editModel" :disabled="saving || targetDeleting">
-                  <option value="">跟随默认对话模型</option>
-                  <option v-for="model in selectableChatModels(editModel)" :key="model.id" :value="model.id">
-                    {{ model.name || model.id }}{{ isEligibleChatModel(model) ? '' : '（当前不可用）' }}
-                  </option>
-                </Select>
+                <Select id="edit-persona-model" v-model="editModel" :disabled="saving || targetDeleting" :options="editModelOptions" />
               </div>
             </div>
             <div class="grid gap-1.5">
@@ -1971,7 +1971,7 @@ onMounted(async () => {
           <Icon name="plus" class="rotate-45" />
         </Button>
       </div>
-      <div class="flex-1 overflow-y-auto px-5 py-4 text-sm leading-relaxed">
+      <div class="flex-1 overflow-y-auto px-5 py-4 text-sm leading-relaxed [overflow-wrap:anywhere]">
         <Alert v-if="transferError" tone="danger" role="alert" class="mb-3">{{ transferError }}</Alert>
         <p v-if="transferLoading" class="text-xs text-muted-foreground">正在读取可用插件…</p>
         <template v-else-if="transferStep === 'choose'">
@@ -2001,21 +2001,12 @@ onMounted(async () => {
               <label for="transfer-plugin" class="text-[13px] font-medium">
                 {{ transferDirection === 'export' ? '接收插件' : '解析插件' }}
               </label>
-              <Select id="transfer-plugin" v-model="transferPluginId" :disabled="transferBusy || transferConfirming">
-                <option v-for="plugin in transferPluginsForView" :key="plugin.id" :value="plugin.id">
-                  {{ plugin.name || plugin.id }} · {{ plugin.id }}
-                </option>
-              </Select>
-              <p class="text-[11px] leading-normal text-muted-foreground">{{ transferSelectedPlugin?.id }}</p>
+              <Select id="transfer-plugin" v-model="transferPluginId" :disabled="transferBusy || transferConfirming" :options="namedOptions(transferPluginsForView)" />
             </div>
             <template v-if="transferDirection === 'export'">
               <div class="grid gap-1.5">
                 <label for="transfer-persona" class="text-[13px] font-medium">已保存的人格</label>
-                <Select id="transfer-persona" v-model="transferPersonaId" :disabled="transferBusy || transferConfirming">
-                  <option v-for="persona in personas" :key="persona.id" :value="persona.id">
-                    {{ persona.name || persona.id }} · {{ persona.id }}
-                  </option>
-                </Select>
+                <Select id="transfer-persona" v-model="transferPersonaId" :disabled="transferBusy || transferConfirming" :options="namedOptions(personas)" />
               </div>
               <fieldset class="flex flex-col gap-1.5">
                 <legend class="text-[13px] font-medium">本次导出的内容</legend>
@@ -2076,7 +2067,7 @@ onMounted(async () => {
           <div class="flex flex-col gap-3">
             <p class="text-xs text-muted-foreground">
               来源插件
-              <strong class="text-foreground">{{ transferSelectedPlugin?.name }} · {{ transferSelectedPlugin?.id }}</strong>
+              <strong class="text-foreground">{{ transferSelectedPlugin?.name || transferSelectedPlugin?.id }}<span v-if="transferSelectedPlugin?.name && transferSelectedPlugin.name !== transferSelectedPlugin.id"> · {{ transferSelectedPlugin.id }}</span></strong>
             </p>
             <div class="grid gap-1.5">
               <label for="transfer-import-name" class="text-[13px] font-medium">人格名称</label>
@@ -2106,7 +2097,7 @@ onMounted(async () => {
           <div class="flex flex-col gap-3">
             <p class="text-xs text-muted-foreground">
               {{ transferReviewExporting ? '接收插件' : '来源插件' }}
-              <strong class="text-foreground">{{ transferSelectedPlugin?.name }} · {{ transferSelectedPlugin?.id }}</strong>
+              <strong class="text-foreground">{{ transferSelectedPlugin?.name || transferSelectedPlugin?.id }}<span v-if="transferSelectedPlugin?.name && transferSelectedPlugin.name !== transferSelectedPlugin.id"> · {{ transferSelectedPlugin.id }}</span></strong>
             </p>
             <div class="flex flex-col gap-1 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs">
               <span class="text-muted-foreground">{{ transferReviewNameMode }}</span>

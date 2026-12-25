@@ -19,6 +19,7 @@ import Field from '@/components/ui/Field.vue'
 import Icon from '@/components/ui/Icon.vue'
 import Input from '@/components/ui/Input.vue'
 import Select from '@/components/ui/Select.vue'
+import { modelSelectOptions } from '@/lib/select-options'
 import Switch from '@/components/ui/Switch.vue'
 import { api, post } from '@/lib/api'
 import { accessSettingsState, networkDraftFrom, sameAccessSettings, sameNetworkDraft } from '@/lib/settings-sync'
@@ -71,7 +72,7 @@ const activeTab = ref<SettingsTab>('update')
 
 function tabClass(id: SettingsTab) {
   return cn(
-    'inline-flex min-h-9 items-center gap-2 rounded-lg px-3 py-1.5 text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+    'inline-flex min-h-9 [@media(pointer:coarse)]:min-h-11 items-center gap-2 rounded-lg px-3 py-1.5 text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
     activeTab.value === id
       ? 'bg-primary-soft font-medium text-accent-foreground'
       : 'text-muted-foreground hover:bg-accent hover:text-accent-foreground',
@@ -308,6 +309,14 @@ function applyAccessDraft(data: ConsoleAccessView) {
 }
 
 const accessInterfaces = computed(() => accessInterfaceList(access.value))
+const addressOptions = computed(() => [
+  { value: '', label: '请选择网卡', disabled: true },
+  ...accessInterfaces.value.map(({ name, address }) => ({
+    value: address,
+    label: name || address,
+    detail: name && name !== address ? address : '',
+  })),
+])
 const accessBaselineAddress = computed(() => {
   const current = access.value
   if (!current) return ''
@@ -792,6 +801,9 @@ function formatCost(cost: CacheCost | null | undefined) {
 }
 
 const chatModels = ref<ChatModelOption[]>([])
+const cacheModelOptions = computed(() =>
+  modelSelectOptions(chatModels.value, (model) => model.enabled, undefined, '已停用'),
+)
 const selectedModel = ref('')
 const modelsLoading = ref(false)
 const modelsError = ref('')
@@ -1339,12 +1351,12 @@ onUnmounted(() => {
               for="console-access-address"
               :hint="accessInterfaces.length ? '选择用于局域网监听的本机网卡地址；仅在本机使用时可不选。' : '未检测到可用的非回环网卡地址。'"
             >
-              <Select id="console-access-address" v-model="accessDraft.address" :disabled="accessSaving || !accessInterfaces.length">
-                <option value="" disabled>请选择网卡</option>
-                <option v-for="item in accessInterfaces" :key="item.name + ':' + item.address" :value="item.address">
-                  {{ item.name }} · {{ item.address }}
-                </option>
-              </Select>
+              <Select
+                id="console-access-address"
+                v-model="accessDraft.address"
+                :disabled="accessSaving || !accessInterfaces.length"
+                :options="addressOptions"
+              />
             </Field>
             <Field
               label="访问密码"
@@ -1532,11 +1544,8 @@ onUnmounted(() => {
                   id="network-download-mode"
                   v-model="netDraft.download_mode"
                   :disabled="networkSaving || proxyTesting"
-                >
-                  <option v-for="opt in downloadModeOptions" :key="opt.value" :value="opt.value">
-                    {{ opt.label }}
-                  </option>
-                </Select>
+                  :options="downloadModeOptions"
+                />
               </Field>
               <Field
                 v-if="mirrorRequired"
@@ -1607,11 +1616,8 @@ onUnmounted(() => {
                     :model-value="selectedModel"
                     :disabled="diagLoading || diagTesting || diagApplying"
                     @update:model-value="onModelChange"
-                  >
-                    <option v-for="model in chatModels" :key="model.id" :value="model.id">
-                      {{ model.name }} · {{ model.model }}{{ model.enabled ? '' : '（已停用）' }}
-                    </option>
-                  </Select>
+                    :options="cacheModelOptions"
+                  />
                 </Field>
               </div>
               <Button

@@ -398,7 +398,7 @@ onUnmounted(() => {
   <nav
     v-if="groupRootPlugin && familyChildren.length"
     aria-label="父子插件"
-    class="mb-3 flex flex-wrap items-center gap-1.5 rounded-xl border border-border bg-card px-2.5 py-2"
+    class="mb-3 flex flex-wrap items-center gap-1.5 rounded-xl border border-border bg-card px-2.5 py-2 [overflow-wrap:anywhere]"
   >
     <a
       :href="'#plugin:' + encodeURIComponent(groupRootPlugin.id)"
@@ -422,7 +422,7 @@ onUnmounted(() => {
       <span>{{ familyMemberLabel(child) }}</span>
     </a>
   </nav>
-  <p v-else-if="parentPlugin" class="mb-3 text-xs text-muted-foreground">
+  <p v-else-if="parentPlugin" class="mb-3 text-xs text-muted-foreground [overflow-wrap:anywhere]">
     属于父插件「{{ parentPlugin.name || parentPlugin.id }}」<a :href="'#plugin:' + encodeURIComponent(parentPlugin.id)" class="ml-1 text-accent-foreground underline-offset-4 hover:underline">打开父插件设置</a>
   </p>
 
@@ -430,7 +430,7 @@ onUnmounted(() => {
   <nav
     v-if="ownerPages.length > 1 && !pageBlocked"
     aria-label="插件页面"
-    class="mb-3 flex flex-wrap items-center gap-1.5"
+    class="mb-3 flex flex-wrap items-center gap-1.5 [overflow-wrap:anywhere]"
   >
     <a
       v-for="page in ownerPages"
@@ -457,7 +457,7 @@ onUnmounted(() => {
       <span class="grid size-11 place-items-center rounded-lg bg-muted text-muted-foreground">
         <Icon name="puzzle" class="size-5" />
       </span>
-      <p class="text-sm font-semibold">{{ ownerPlugin.name || ownerPlugin.id }} 当前{{ ownerStatusLabel }}</p>
+      <p class="text-sm font-semibold [overflow-wrap:anywhere]">{{ ownerPlugin.name || ownerPlugin.id }} 当前{{ ownerStatusLabel }}</p>
       <p class="max-w-[46ch] text-xs leading-relaxed text-muted-foreground">
         插件页面需要插件运行后才能打开。启用或重载插件后，已有设置会保留。
       </p>

@@ -17,6 +17,7 @@ import CardTitle from '@/components/ui/CardTitle.vue'
 import Icon from '@/components/ui/Icon.vue'
 import Input from '@/components/ui/Input.vue'
 import Select from '@/components/ui/Select.vue'
+import { namedOptions } from '@/lib/select-options'
 import Switch from '@/components/ui/Switch.vue'
 import { api, post } from '@/lib/api'
 import { DEFAULT_DIARY_LIMIT, formatUsageBucket, type UsageBucket } from '@/lib/context-format'
@@ -123,6 +124,7 @@ const joinedSpaceIds = computed(() => {
   return set
 })
 const joinedSpaces = computed(() => spaces.value.filter((space) => joinedSpaceIds.value.has(space.id)))
+const shareSpaceOptions = computed(() => namedOptions(joinedSpaces.value))
 const total = computed(() => {
   const raw = data.value?.total
   return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : offset.value + items.value.length
@@ -484,11 +486,12 @@ async function saveSettings() {
                 v-if="shareRecordId === item.id && joinedSpaces.length"
                 class="mt-1 flex flex-wrap items-center gap-2 rounded-md border border-border bg-muted/40 p-2"
               >
-                <Select v-model="shareSpaceId" class="h-8 max-w-[220px] text-xs">
-                  <option v-for="space in joinedSpaces" :key="space.id" :value="space.id">
-                    {{ space.name || space.id }}
-                  </option>
-                </Select>
+                <Select
+                  v-model="shareSpaceId"
+                  :options="shareSpaceOptions"
+                  aria-label="选择共享记忆空间"
+                  class="h-8 max-w-[220px] text-xs"
+                />
                 <Button size="sm" :disabled="!shareSpaceId || busyRecordId === item.id" @click="recordAction(item.id, 'share', shareSpaceId)">
                   确认分享
                 </Button>
@@ -497,7 +500,7 @@ async function saveSettings() {
             </article>
           </div>
 
-          <div v-if="data?.trace" class="rounded-lg border border-border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">
+          <div v-if="data?.trace" class="rounded-lg border border-border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
             上次聊天自动检索：查询「{{ data.trace.query || '无' }}」· 选中 {{ data.trace.selected?.length || 0 }} 条 · 估算 {{ Number(data.trace.estimated_tokens || 0).toLocaleString('zh-CN') }} tokens
           </div>
         </CardContent>

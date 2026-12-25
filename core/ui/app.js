@@ -7,6 +7,7 @@ import { icon, whale } from "./icons.js";
 import { renderRich, detailsState, applyDetailsState, hasVisibleText, avatarLabel } from "./rich.js";
 import { renderModels, bindModels } from "./models.js";
 import { renderPersonas, bindPersonas } from "./personas.js";
+import { watchEditors } from "./persona-transfer.js";
 import { renderMemory, bindMemory, loadMemory } from "./memory.js";
 import { renderContextMeter } from "./context.js";
 import { renderStore, bindStore } from "./plugin-store.js";
@@ -415,6 +416,7 @@ class ConsoleApp {
     return this.logWS?.readyState === WebSocket.OPEN;
   }
   async start() {
+    watchEditors(this);
     try {
       await this.load();
       await this.enter();

@@ -611,6 +611,52 @@ test("人格导入导出纯逻辑：方向能力、草稿校验、文件编码�
 });
 
 
+test("刷新标志只保护指定人格，按窗口分别释放，迟到和过期的消息不再阻止操作", async t => {
+  const sent: any[] = [];
+  let channel: EventTarget;
+  class LocalChannel extends EventTarget {
+    constructor() { super(); channel = this; }
+    postMessage(message: unknown) { sent.push(message); }
+  }
+  for (const [key, value] of Object.entries({
+    BroadcastChannel: LocalChannel,
+    navigator: { locks: { request: async (_name: string, _opts: object, cb: (lock: object) => boolean) => cb({}) } },
+  })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else Reflect.deleteProperty(globalThis, key);
+    });
+  }
+  const transfer = await import(new URL("../frontend/src/lib/persona-transfer.ts?reload", import.meta.url).href);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100000 });
+  const first = transfer.startPersonaEditChannel();
+  const second = transfer.startPersonaEditChannel();
+  const receive = (data: unknown) => channel.dispatchEvent(new MessageEvent("message", { data }));
+  transfer.notifyPersonaReload(first, ["one"]);
+  transfer.notifyPersonaReload(second, ["one", "two"]);
+  assert.deepEqual(sent[0], { reload: first, ids: ["one"], until: 115000 });
+  receive(sent[0]);
+  const check = (id: string) => transfer.checkPersonaEditing(id);
+  await assert.rejects(check("one"), /正在刷新/);
+  await check("two");
+  receive(sent[1]);
+  transfer.notifyPersonaReload(second);
+  assert.deepEqual(sent[2], { reload: second, resumed: true });
+  receive(sent[2]);
+  await check("two");
+  await assert.rejects(check("one"), /正在刷新/);
+  t.mock.timers.tick(15001);
+  receive(sent[0]);
+  await check("one");
+  const waiting = check("one");
+  receive({ ...sent[0], until: Date.now() + 500 });
+  await assert.rejects(waiting, /正在刷新/);
+  t.mock.timers.tick(501);
+  await check("one");
+});
+
 test("导入后只有确认没有其他人格被改过，才允许推进草稿的配置版本", async () => {
   const transfer = await import(new URL("../frontend/src/lib/persona-transfer.ts", import.meta.url).href);
   const before = { personas: [{ id: "a", name: "人格甲", model: null }] };
@@ -1342,7 +1388,9 @@ test("人格编辑只恢复有版本的草稿，不缓存服务端配置或重�
   };
   const drafts = new Map([["one", draft], ["two", { ...draft, dirty: false, prompt: "其他正文" }]]);
   const state = { inflightSubmit: { name: "甲", model: "chat" }, activate: true, config: { unrelated: "其他配置" } };
-  const raw = encodeEditDrafts(drafts, { one: state }, "one");
+  const raw = encodeEditDrafts(drafts, { one: state }, "one", "b".repeat(32));
+  assert.equal(decodeEditDrafts(raw).reload, "b".repeat(32));
+  assert.equal(decodeEditDrafts(encodeEditDrafts(drafts, {}, "one")).reload, undefined);
   assert.doesNotMatch(raw, /其他配置|其他正文|activate|inflightSubmit/);
   const { rows, selected } = decodeEditDrafts(raw);
   assert.equal(selected, "one");

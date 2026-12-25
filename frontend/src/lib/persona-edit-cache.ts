@@ -48,7 +48,7 @@ export function resumeDraft(draft: Draft, latest: { name: string; model: string 
   delete draft.follow
 }
 
-export function encodeEditDrafts(drafts: Map<string, Draft>, outcomes: Record<string, Outcome>, selected: string) {
+export function encodeEditDrafts(drafts: Map<string, Draft>, outcomes: Record<string, Outcome>, selected: string, reload?: string) {
   const rows = []
   for (const [id, draft] of drafts) {
     if (!draft.dirty) continue
@@ -64,7 +64,7 @@ export function encodeEditDrafts(drafts: Map<string, Draft>, outcomes: Record<st
       observed: seen && { name: seen.name, model: seen.model ?? '' },
     })
   }
-  return rows.length ? JSON.stringify({ rows, selected }) : ''
+  return rows.length ? JSON.stringify({ rows, selected, reload }) : ''
 }
 
 type CachedRow = {
@@ -74,7 +74,7 @@ type CachedRow = {
   observed?: { name: string; model: string }
 }
 
-export function decodeEditDrafts(raw: string | null): { rows: CachedRow[]; selected: string } {
+export function decodeEditDrafts(raw: string | null): { rows: CachedRow[]; selected: string; reload?: string } {
   const empty = { rows: [], selected: '' }
   if (!raw) return empty
   try {
@@ -96,7 +96,8 @@ export function decodeEditDrafts(raw: string | null): { rows: CachedRow[]; selec
         name, model, prompt, originalName, originalModel, originalPrompt, promptRevision, configRevision, follow, dirty: true,
       } })
     }
-    return { rows, selected: typeof data.selected === 'string' ? data.selected : '' }
+    const reload = typeof data.reload === 'string' && /^[a-f0-9]{32}$/.test(data.reload) ? data.reload : undefined
+    return { rows, selected: typeof data.selected === 'string' ? data.selected : '', reload }
   } catch {
     return empty
   }

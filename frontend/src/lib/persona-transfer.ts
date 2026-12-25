@@ -117,12 +117,52 @@ const heldLocks = new Map<string, () => void>()
 let editChannel: BroadcastChannel | null = null
 const LOCK_PREFIX = 'whalelife.persona-edit.'
 
+// 原文档退出后 Web Lock 会释放。只向已打开的控制台通知编辑中的 ID，
+// 不发送草稿、页面 nonce 或授权票据。并发刷新的窗口各自结束自己的通知。
+const RELOAD_MS = 15_000
+const reloads = new Map<string, { ids: string[]; until: number }>()
+
+function trackReload(data: any) {
+  if (typeof data?.reload !== 'string' || !/^[a-f0-9]{32}$/.test(data.reload)) return
+  const token = data.reload
+  if (data.resumed === true) {
+    reloads.delete(token)
+    return
+  }
+  if (!Number.isFinite(data.until) || !Array.isArray(data.ids) || !data.ids.every((id: unknown) => typeof id === 'string')) return
+  const remaining = data.until - Date.now()
+  if (remaining <= 0 || remaining > RELOAD_MS) return
+  const entry = { ids: data.ids, until: data.until }
+  reloads.set(token, entry)
+  setTimeout(() => { if (reloads.get(token) === entry) reloads.delete(token) }, remaining)
+}
+
+function checkReload(id: string) {
+  for (const { ids, until } of reloads.values()) {
+    if (until > Date.now() && ids.includes(id)) throw new Error('编辑此人格的窗口正在刷新，请稍后再试。')
+  }
+}
+
+export function startPersonaEditChannel(): string {
+  ensureEditChannel()
+  return randomCheck()
+}
+
+export function notifyPersonaReload(reload: string, ids?: string[]) {
+  try {
+    editChannel?.postMessage(ids ? { reload, ids, until: Date.now() + RELOAD_MS } : { reload, resumed: true })
+  } catch {
+    // 广播不可用时仍保留本标签的草稿和原有编辑锁。
+  }
+}
+
 function ensureEditChannel(): BroadcastChannel | null {
   if (typeof BroadcastChannel !== 'function') return null
   if (!editChannel) {
-    editChannel = new BroadcastChannel('whalelife.persona-edits')
+    try { editChannel = new BroadcastChannel('whalelife.persona-edits') } catch { return null }
     editChannel.addEventListener('message', (event: MessageEvent) => {
       const data = event?.data
+      trackReload(data)
       if (data && typeof data.id === 'string' && typeof data.check === 'string' && dirtyPersonas.has(data.id)) {
         editChannel?.postMessage({ blocked: data.check })
       }
@@ -167,6 +207,7 @@ export function markPersonaEditing(id: string, editing: boolean): void {
 
 /** 检查其他窗口是否正在编辑该人格（有未保存修改）：导出与删除前都先确认。 */
 export async function checkPersonaEditing(id: string): Promise<void> {
+  checkReload(id)
   const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined
   if (locks) {
     const available = await locks.request(LOCK_PREFIX + id, { ifAvailable: true }, (lock) => !!lock)
@@ -188,6 +229,7 @@ export async function checkPersonaEditing(id: string): Promise<void> {
     }
     if (blocked) throw new Error(PERSONA_TRANSFER_UNSAVED)
   }
+  checkReload(id)
   if (dirtyPersonas.has(id)) throw new Error(PERSONA_TRANSFER_UNSAVED)
 }
 

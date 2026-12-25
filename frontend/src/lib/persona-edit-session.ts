@@ -11,7 +11,7 @@ import {
   sharedPersonaSaveOutcomes as outcomes,
   sharedPersonaSelection as selection,
 } from './persona-drafts'
-import { markPersonaEditing } from './persona-transfer'
+import { markPersonaEditing, notifyPersonaReload, startPersonaEditChannel } from './persona-transfer'
 
 export const draftStorageFailed = ref(false)
 export const canIdentifyReload = 'onpageswap' in window
@@ -26,7 +26,7 @@ function restore() {
   if (!early) sessionStorage.removeItem(EDIT_DRAFT_KEY)
   const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined
   if (navigation?.type !== 'reload') return
-  const { rows, selected } = decodeEditDrafts(raw)
+  const { rows, selected, reload } = decodeEditDrafts(raw)
   for (const { id, draft, review, observed } of rows) {
     drafts.set(id, draft)
     markPersonaEditing(id, true)
@@ -40,13 +40,14 @@ function restore() {
     }
   }
   if (drafts.size) selection.id = selected
+  if (reload) notifyPersonaReload(reload)
 }
 
 // 地址栏跳转和刷新都会触发 beforeunload。这里只用等长占位符测试容量，不写入正文。
 // Chrome 在导航停止、请求中止或返回 204 时不会换页，编辑和下一次刷新仍然有效。
-function checkCapacity() {
+function checkCapacity(reload: string) {
   try {
-    const length = encodeEditDrafts(drafts, outcomes, selection.id).length
+    const length = encodeEditDrafts(drafts, outcomes, selection.id, reload).length
     sessionStorage.setItem(EDIT_DRAFT_KEY, '\u3000'.repeat(length))
     sessionStorage.removeItem(EDIT_DRAFT_KEY)
     draftStorageFailed.value = false
@@ -56,10 +57,11 @@ function checkCapacity() {
 }
 
 export function installPersonaEditSession() {
+  const reload = startPersonaEditChannel()
   try { restore() } catch { draftStorageFailed.value = true }
   window.addEventListener('beforeunload', event => {
     if (!drafts.size) return
-    if (canIdentifyReload) checkCapacity()
+    if (canIdentifyReload) checkCapacity(reload)
     if (!canIdentifyReload || draftStorageFailed.value) {
       event.preventDefault()
       event.returnValue = true
@@ -70,8 +72,10 @@ export function installPersonaEditSession() {
   window.addEventListener('pageswap', event => {
     if (!event.isTrusted || !drafts.size || !isPersonaEditReload(event.activation, location.href)) return
     try {
-      const data = encodeEditDrafts(drafts, outcomes, selection.id)
-      if (data) sessionStorage.setItem(EDIT_DRAFT_KEY, data)
+      const data = encodeEditDrafts(drafts, outcomes, selection.id, reload)
+      if (!data) return
+      sessionStorage.setItem(EDIT_DRAFT_KEY, data)
+      notifyPersonaReload(reload, [...drafts].filter(([, draft]) => draft.dirty).map(([id]) => id))
     } catch {
       draftStorageFailed.value = true
     }

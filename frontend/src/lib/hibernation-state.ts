@@ -13,8 +13,9 @@ export const sharedHibernation = reactive<{ data: HibernationSnapshot | null; lo
   supported: true,
 })
 
-// GET 与 POST 均返回完整快照。请求共用序号，不能让迟到的保存回执盖掉后来读到的状态。
+// 弹窗读取只接收最近一次请求。保存回执只让位给后来已确认的状态，失败的 GET 不算新快照。
 let snapshotSeq = 0
+let appliedSeq = 0
 function acceptSnapshot(data: HibernationSnapshot): HibernationSnapshot | null {
   if (!data?.revision || typeof data.enabled !== 'boolean' ||
       validIdleMinutes(data.idleMinutes) === null || !Array.isArray(data.alwaysOn) || !Array.isArray(data.plugins)) return null
@@ -27,17 +28,23 @@ function acceptSnapshot(data: HibernationSnapshot): HibernationSnapshot | null {
 export async function saveHibernationState(payload: ReturnType<typeof buildHibernationSavePayload>) {
   const seq = ++snapshotSeq
   const saved = await post<HibernationSnapshot>('/api/plugin-hibernation', payload)
+  if (seq <= appliedSeq) return
+  appliedSeq = seq
   // 后续刷新失败时，按钮仍能显示此次落盘结果。缺少有效回执则不再展示保存前的开关值。
-  if (seq === snapshotSeq && !acceptSnapshot(saved)) sharedHibernation.data = null
+  if (!acceptSnapshot(saved)) sharedHibernation.data = null
 }
 
 export async function refreshHibernationState(): Promise<HibernationSnapshot | null> {
   const seq = ++snapshotSeq
   try {
     const data = await api<HibernationSnapshot>('/api/plugin-hibernation')
-    return seq === snapshotSeq ? acceptSnapshot(data) : null
+    if (seq !== snapshotSeq) return null
+    const snapshot = acceptSnapshot(data)
+    if (snapshot) appliedSeq = seq
+    return snapshot
   } catch (err: any) {
     if (seq === snapshotSeq && err?.status === 404) {
+      appliedSeq = seq
       sharedHibernation.supported = false
       sharedHibernation.loaded = true
     }

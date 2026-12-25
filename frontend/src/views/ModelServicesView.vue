@@ -51,6 +51,8 @@ const emit = defineEmits<{ (event: 'refresh'): void }>()
 type ProviderRow = ProviderDraft & {
   uiKey: string
   saved: boolean
+  // 输入中暂时为空、无效或重名的 ID 只属于表单。模型始终引用最后一个有效且唯一的 ID。
+  pendingId?: string
   has_key: boolean
   api_key: string
   clear_key: boolean
@@ -393,11 +395,19 @@ function validId(value: string) {
   return /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/.test(value)
 }
 
-function providerFormProblem(provider: ProviderRow) {
-  if (!validId(provider.id))
+function providerIdProblem(provider: ProviderRow, id: string) {
+  if (!validId(id))
     return '连接 ID 需为 1–80 个字母、数字、点、短横线或下划线，且以字母或数字开头'
-  if (providers.value.some((other) => other.uiKey !== provider.uiKey && other.id === provider.id))
+  if (providers.value.some((other) => other.uiKey !== provider.uiKey && other.id === id))
     return '连接 ID 不能重复'
+  return ''
+}
+
+function providerFormProblem(provider: ProviderRow) {
+  const problem = providerIdProblem(provider, provider.pendingId ?? provider.id)
+  if (problem) return problem
+  // 编辑期间其他草稿可能已改名或移除，完成和保存时再核实一次。
+  if (provider.pendingId !== undefined) setProviderId(provider, provider.pendingId)
   if (!provider.name.trim()) return '请填写连接名称'
   if (!/^[a-z][a-z0-9._-]{0,63}$/.test(provider.protocol))
     return '协议标识需为 1–64 个小写字母、数字、点、短横线或下划线，并以字母开头'
@@ -601,6 +611,7 @@ function cancelProviderEdit(provider: ProviderRow) {
     if (modelFilter.value === provider.id) modelFilter.value = ''
   } else if (editingProviderSnapshot.value) {
     const index = providers.value.findIndex((item) => item.uiKey === key)
+    if (!provider.saved) setProviderId(provider, editingProviderSnapshot.value.id)
     if (index >= 0) providers.value.splice(index, 1, cloneProviderRow(editingProviderSnapshot.value))
   }
   delete providerErrors.value[key]
@@ -654,11 +665,20 @@ function setProviderName(provider: ProviderRow, value: string) {
 }
 
 function setProviderId(provider: ProviderRow, value: string) {
+  if (provider.saved) return
+  const problem = providerIdProblem(provider, value)
+  if (problem) {
+    provider.pendingId = value
+    providerErrors.value[provider.uiKey] = problem
+    return
+  }
+  delete provider.pendingId
   const previous = provider.id
   provider.id = value
   delete providerErrors.value[provider.uiKey]
   if (previous && previous !== value) {
     for (const model of models.value) if (model.provider === previous) model.provider = value
+    if (editingModelSnapshot.value?.provider === previous) editingModelSnapshot.value.provider = value
     if (modelFilter.value === previous) modelFilter.value = value
   }
 }
@@ -1621,7 +1641,7 @@ onMounted(load)
                   }}
                 </CardTitle>
                 <CardDescription class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                  <span class="break-all font-mono">{{ provider.id || "（未填写 ID）" }}</span>
+                  <span class="break-all font-mono">{{ (provider.pendingId ?? provider.id) || "（未填写 ID）" }}</span>
                   <Badge variant="outline">{{ provider.protocol || "未设置协议" }}</Badge>
                   <Badge v-if="provider.clear_key" variant="warning">保存后清除密钥</Badge>
                   <Badge v-else-if="provider.has_key" variant="success">已保存</Badge>
@@ -1684,7 +1704,7 @@ onMounted(load)
                 >
                   <Input
                     :id="'provider-id-' + provider.uiKey"
-                    :model-value="provider.id"
+                    :model-value="provider.pendingId ?? provider.id"
                     :disabled="saving || provider.saved"
                     placeholder="例如：deepseek"
                     @update:model-value="setProviderId(provider, $event)"

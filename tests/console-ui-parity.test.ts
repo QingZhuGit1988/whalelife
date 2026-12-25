@@ -28,13 +28,30 @@ test("新版下拉菜单去除重复名称，保留同名选项的 ID、停用�
   const allowed = (model: { id: string }) => model.id !== "b";
   assert.deepEqual(modelSelectOptions(models, allowed, "未绑定"), [
     { value: "", label: "未绑定" },
-    { value: "a", label: "模型", detail: "a" },
-    { value: "b", label: "模型（当前不可用）", detail: "b" },
+    { value: "a", label: "模型", detail: "配置 ID a" },
+    { value: "b", label: "模型（当前不可用）", detail: "配置 ID b" },
     { value: "raw", label: "raw", detail: "" },
   ]);
   const diagnostic = modelSelectOptions(models, allowed, undefined, "已停用");
   assert.equal(diagnostic.length, 3);
   assert.equal(diagnostic[1].label, "模型（已停用）");
+});
+
+test("模型名与配置 ID 交叉重合或与空选项同名时仍能区分", async () => {
+  const { modelSelectOptions } = await import(new URL("../frontend/src/lib/select-options.ts", import.meta.url).href);
+  for (const fallback of ["未绑定", "沿用对话模型", "跟随默认对话模型"]) {
+    const options = modelSelectOptions([
+      { id: "alpha", name: "beta", model: "alpha" },
+      { id: "beta", name: "beta", model: "alpha" },
+      { id: "literal", name: fallback, model: fallback },
+    ], () => true, fallback);
+    assert.deepEqual(options, [
+      { value: "", label: fallback },
+      { value: "alpha", label: "beta", detail: "配置 ID alpha" },
+      { value: "beta", label: "beta", detail: "配置 ID beta · alpha" },
+      { value: "literal", label: fallback, detail: "配置 ID literal" },
+    ]);
+  }
 });
 
 const image = (id: string) => ({ id, name: id + ".png", mimeType: "image/png", size: 4, dataUrl: "data:image/png;base64,AA==", base64: "AA==" });

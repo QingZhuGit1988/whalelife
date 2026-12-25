@@ -139,7 +139,7 @@ onMounted(loadList)
                 <span class="min-w-0 truncate text-[13px] font-medium text-foreground" :title="item.session_name || undefined">
                   {{ summaryTitle(item) }}{{ item.session_name ? ' · ' + item.session_name : '' }}
                 </span>
-                <Badge :variant="item.status === 'ready' ? 'success' : item.status === 'failed' ? 'destructive' : 'outline'">
+                <Badge class="shrink-0 whitespace-nowrap" :variant="item.status === 'ready' ? 'success' : item.status === 'failed' ? 'destructive' : 'outline'">
                   {{ STATUS_LABELS[item.status || ''] || '旧版摘要' }}
                 </Badge>
               </div>

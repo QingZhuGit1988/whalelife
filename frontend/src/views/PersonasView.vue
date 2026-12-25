@@ -168,28 +168,27 @@ function setNotice(text: string) {
 }
 
 // 只广播一次完成结果。切页后由当前挂载的实例更新列表，旧实例不能再次应用提交时的快照。
-function publishCreateOutcome(data: any, id: string, message: string, readAtSubmit: number) {
-  createOutcome.config = readAtSubmit === personaConfigReadSeq() ? data : null
+function publishCreateOutcome(id: string, message: string, selectionVersion: number) {
+  createOutcome.selectionVersion = selectionVersion
   createOutcome.personaId = id
   createOutcome.notice = message
-  if (id) sharedPersonaSelection.id = id
+  if (id && selectionVersion === createDraft.selectionVersion) sharedPersonaSelection.id = id
   sharedNotice.text = message
   createOutcome.version += 1
 }
 
 async function applyCreateOutcome() {
-  const { version, config: snapshot, personaId: id, notice: message } = createOutcome
-  const listed = () => id && personas.value.some((item: any) => item.id === id)
-  error.value = ''
-  // 列表已有这个新 ID，说明至少读到了创建之后的状态。保留后续改名、模型和启用标记。
-  // 读到了创建前的列表或期间该 ID 已删除时，重新读取才能区分，不能靠旧回执补回条目。
-  if (loading.value || !listed()) {
-    if (snapshot && !loading.value) applyConfigSnapshot(snapshot)
-    else await loadConfig()
-  }
+  const { version, selectionVersion, personaId: id, notice: message } = createOutcome
+  // 200 只确认新 ID。即使一直留在本页，等待回执时名称、模型和当前人格也可能已被别窗修改。
+  const requested = configRequestSeq + 1
+  await loadConfig()
   if (!applyAlive || createOutcome.version !== version) return
-  if (listed()) selectPersona(id)
-  setNotice(id && !listed() ? '创建请求已完成，但当前列表中未找到该人格，请重新读取核对。' : message)
+  const listed = requested === configRequestSeq && !error.value && personas.value.some((item: any) => item.id === id)
+  if (id && listed && selectionVersion === createDraft.selectionVersion) {
+    if (selectedId.value !== id) selectPersona(id)
+    else if (!dirty.value && configRevision.value !== config.value?.revision) void loadPrompt(id)
+  }
+  setNotice(id && !listed ? '创建请求已完成，但未能核对最新人格信息，请重新读取。' : message)
   emit('refresh')
 }
 
@@ -441,7 +440,8 @@ async function loadPrompt(id: string) {
   }
 }
 
-function selectPersona(id: string) {
+function selectPersona(id: string, userSelected = false) {
+  if (userSelected) createDraft.selectionVersion += 1
   // 切换编辑对象时清掉上一条提示；创建结果随后会用 setNotice 重新写上。
   notice.value = ''
   sharedNotice.text = ''
@@ -1102,13 +1102,8 @@ function draftMatchesPending(pending: PersonaCreatePending) {
   )
 }
 
-/**
- * 核实一次结果不明确的创建是否已写入：只认提交后新出现、名称、模型与正文都与本次提交一致的人格。
- * 另一窗口用相同模板新建的其他人格名称不同，不能拿来核销本窗口的草稿。
- */
-async function verifyPendingCreate(
-  pending: PersonaCreatePending,
-): Promise<'created' | 'not-created' | 'changed' | 'ambiguous' | 'unavailable'> {
+// 没有明确的成功回执时，新增 ID 与内容匹配只能作为核对线索，不能代用户进入可写表单。
+async function verifyPendingCreate(pending: PersonaCreatePending) {
   const readAtVerify = personaConfigReadSeq()
   let latest: any
   try {
@@ -1117,65 +1112,89 @@ async function verifyPendingCreate(
     return 'unavailable'
   }
   if (createDraft.pending !== pending || !latest?.revision || !Array.isArray(latest.personas)) return 'unavailable'
-  const latestRevision = String(latest.revision)
-  // 配置版本未变：上次请求没有写入主干，保留输入与待核对提交，允许按原版本重试。
-  if (latestRevision === pending.revision) return 'not-created'
-  const known = new Set(pending.knownIds ?? [])
-  const candidates = (Array.isArray(latest?.personas) ? latest.personas : []).filter(
-    (item: any) => item && !known.has(String(item.id)),
-  )
-  let matchedId = ''
-  let detailFailed = false
-  for (const candidate of candidates) {
-    // 名称或模型与本次提交不一致：不是这次新建写入的人格（例如另一窗口用相同模板新建的），无需读取正文。
-    if (String(candidate?.name ?? '').trim() !== pending.name.trim()) continue
-    if ((typeof candidate.model === 'string' ? candidate.model : null) !== pending.model) continue
-    try {
-      const detail = await api<any>('/api/persona?id=' + encodeURIComponent(String(candidate.id)))
-      if (!matchesPendingCreate(candidate, String(detail?.prompt ?? ''), pending)) continue
-      // 多个相同的新条目无法判定归属，不自动选中其中一个或核销草稿。
-      if (matchedId) {
-        if (applyAlive && !loading.value && readAtVerify === personaConfigReadSeq()) applyConfigSnapshot(latest)
-        return 'ambiguous'
+  const revision = String(latest.revision)
+  // 同一提交仍沿用原配置版本。核对后恰有其他窗口先写入时，主干会返回 409。
+  if (revision === pending.revision) return 'not-created'
+  const known = new Set(pending.knownIds)
+  const candidates: { id: string; name: string; matches: boolean }[] = []
+  for (const item of latest.personas) {
+    if (!item?.id || known.has(item.id)) continue
+    const name = String(item.name ?? '').trim()
+    let matches = false
+    if (name === pending.name.trim() && (item.model ?? null) === pending.model) {
+      try {
+        const detail = await api<any>('/api/persona?id=' + encodeURIComponent(item.id))
+        if (detail?.id !== item.id || typeof detail.prompt !== 'string') return 'unavailable'
+        matches = matchesPendingCreate(item, detail.prompt, pending)
+      } catch {
+        return 'unavailable'
       }
-      matchedId = String(candidate.id)
-    } catch {
-      // 未能读取候选正文时无法确认是否属于本次创建
-      detailFailed = true
     }
+    candidates.push({ id: item.id, name, matches })
   }
-  if (createDraft.pending !== pending || detailFailed) return 'unavailable'
-  if (matchedId) {
-    if (draftMatchesPending(pending)) {
-      createDraft.open = false
-      createDraft.name = ''
-      createDraft.model = ''
-      createDraft.prompt = ''
-    }
-    createDraft.pending = null
-    createDraft.error = ''
-    publishCreateOutcome(latest, matchedId, '上次创建已完成，已载入新人格。', readAtVerify)
-    return 'created'
-  }
-  createDraft.pending = null
+  if (createDraft.pending !== pending) return 'unavailable'
   if (applyAlive && !loading.value && readAtVerify === personaConfigReadSeq()) applyConfigSnapshot(latest)
-  return 'changed'
+  if (!candidates.length) {
+    createDraft.pending = null
+    return 'changed'
+  }
+  // 即便没有完全相同的记录，上次创建的条目也可能已改名或改过正文。
+  createDraft.review = { revision, candidates }
+  createDraft.open = true
+  return 'review'
 }
 
 async function runPendingVerification() {
   const pending = createDraft.pending
   if (!pending || createDraft.submitting || createDraft.verifying) return
   createDraft.verifying = true
+  createDraft.review = null
   try {
     const verified = await verifyPendingCreate(pending)
-    if (verified === 'created') setCreateError('')
-    else if (verified === 'not-created') setCreateError('上次创建未写入，已保留输入，可重新创建。')
-    else if (verified === 'changed') setCreateError('配置已变化，已载入最新内容；请确认后再次创建。')
-    else if (verified === 'ambiguous') setCreateError('多个新人格与上次提交相同，无法确认创建结果。已保留草稿，请核对人格列表。如需另建，请修改名称后再创建。')
-    else setCreateError('暂时无法核实上次创建是否成功，已保留当前输入；请稍后再试。')
+    if (verified === 'not-created') setCreateError('上次创建未写入，已保留输入，可重新创建。')
+    else if (verified === 'changed') setCreateError('配置已变化，未找到新增人格。已保留输入，请核对后再次创建。')
+    else if (verified === 'review') setCreateError('上次创建没有收到成功回执，无法确认新增人格是否属于这次提交。已保留草稿，请核对下方 ID。')
+    else setCreateError('暂时无法核实上次创建是否成功，已保留当前输入，请稍后再试。')
     return verified
   } finally {
     storeCreateDraft()
+    createDraft.verifying = false
+  }
+}
+
+function resolveCreateDraft(pending: PersonaCreatePending) {
+  if (draftMatchesPending(pending)) {
+    createDraft.open = false
+    createDraft.name = ''
+    createDraft.model = ''
+    createDraft.prompt = ''
+  }
+  createDraft.review = null
+  createDraft.pending = null
+  createDraft.error = ''
+  storeCreateDraft()
+}
+
+async function openReviewedPersona(id: string) {
+  const { pending, review } = createDraft
+  if (!pending || !review || createDraft.submitting || createDraft.verifying || saving.value) return
+  if (!review.candidates.some((candidate) => candidate.id === id)) return
+  const selectionVersion = createDraft.selectionVersion
+  createDraft.verifying = true
+  try {
+    const requested = configRequestSeq + 1
+    await loadConfig()
+    if (!applyAlive || pending !== createDraft.pending || selectionVersion !== createDraft.selectionVersion) return
+    if (requested !== configRequestSeq || error.value || config.value?.revision !== review.revision ||
+        !personas.value.some((item: any) => item.id === id)) {
+      createDraft.review = null
+      setCreateError('人格列表已变化或暂时无法读取。已保留草稿，请重新核对。')
+      return
+    }
+    resolveCreateDraft(pending)
+    selectPersona(id, true)
+    setNotice('已按你的选择打开现有人格，没有创建或修改文件。')
+  } finally {
     createDraft.verifying = false
   }
 }
@@ -1192,86 +1211,75 @@ function setCreateError(text: string) {
   createDraft.error = text
 }
 
-async function createPersona() {
+async function createPersona(separate = false) {
   if (!config.value || !createDraft.name.trim() || saving.value || createDraft.submitting || createDraft.verifying) return
   const previous = createDraft.pending
-  if (previous && draftMatchesPending(previous)) {
-    const verified = await runPendingVerification()
-    if (!applyAlive || verified !== 'not-created' || !draftMatchesPending(previous)) return
-  }
-  saving.value = true
-  createDraft.submitting = true
-  setCreateError('')
-  setNotice('')
+  const review = createDraft.review
+  const selectionVersion = createDraft.selectionVersion
   const submitted = {
     name: createDraft.name.trim(),
     model: createDraft.model || null,
     prompt: createDraft.prompt,
   }
-  // 待核对记录跟着实际提交的内容走：内容没变才沿用旧版本，配置被写入后主干返回 409，绝不重复创建；
-  // 用户改了正文再提交，就按这一版内容重新记录，核实与重试都针对真正提交的内容。
-  createDraft.pending = pendingForSubmit(createDraft.pending, {
-    revision: String(config.value.revision ?? ''),
-    name: submitted.name,
-    model: submitted.model,
-    prompt: submitted.prompt,
+  if (separate) {
+    // 明确另建也只能按用户看到的列表版本提交，不能借后续刷新跳过版本冲突。
+    if (!previous || !review) return
+    if (review.revision !== config.value.revision) {
+      await runPendingVerification()
+      return
+    }
+  } else if (previous) {
+    const verified = await runPendingVerification()
+    if (!applyAlive || verified !== 'not-created' || previous !== createDraft.pending) return
+    if (!sameCreateSubmission(submitted, { name: createDraft.name, model: createDraft.model || null, prompt: createDraft.prompt })) return
+  }
+  saving.value = true
+  createDraft.submitting = true
+  createDraft.review = null
+  setCreateError('')
+  setNotice('')
+  // 更改内容后重试也保持已经核对过的配置版本。
+  createDraft.pending = pendingForSubmit(separate ? null : previous, {
+    revision: separate ? review!.revision : previous?.revision ?? String(config.value.revision ?? ''),
+    ...submitted,
     knownIds: personas.value.map((item: any) => String(item.id)),
   })
   const pending = createDraft.pending
-  const readAtSubmit = personaConfigReadSeq()
   storeCreateDraft()
   try {
     const result = await post<any>('/api/persona/config', {
-      name: submitted.name,
-      model: submitted.model,
-      prompt: submitted.prompt,
+      ...submitted,
       configRevision: pending.revision,
       activate: false,
     })
-    // 成功时只清理与本次提交一致的共享草稿；若用户已在别处改了表单，不覆盖新输入。
-    if (
-      createDraft.name.trim() === submitted.name &&
-      (createDraft.model || null) === submitted.model &&
-      createDraft.prompt === submitted.prompt
-    ) {
-      createDraft.open = false
-      createDraft.name = ''
-      createDraft.model = ''
-      createDraft.prompt = ''
-    }
-    createDraft.pending = null
-    storeCreateDraft()
+    const id = String(result?.persona?.id ?? '')
+    if (!id) throw new Error('创建回执缺少人格 ID')
+    resolveCreateDraft(pending)
     createDraft.submitting = false
-    publishCreateOutcome(result?.config ?? null, String(result?.persona?.id ?? ''), '新人格已创建。', readAtSubmit)
+    publishCreateOutcome(id, '新人格已创建。', selectionVersion)
   } catch (caught: any) {
     const status = typeof caught?.status === 'number' ? caught.status : 0
     const action = createFailureAction(status)
-    // 只有同一份旧的未确认提交才可能在这次 409 之前已写入。首次明确拒绝时保留草稿，
-    // 先撤掉本笔临时记录再解锁，防止切页后的观察器把其他窗口创建的同内容人格当作本笔结果。
-    if (action === 'verify' && previous !== pending) {
+    // 首次明确拒绝时清掉本笔临时记录。重试发生冲突时，上次未收到回执的请求仍需用户核对。
+    if (action === 'verify' && !previous) {
       createDraft.pending = null
       storeCreateDraft()
       createDraft.submitting = false
       setCreateError('配置已变化，本次未创建。已保留新建草稿，请核对人格列表后再创建。')
-      publishCreateOutcome(null, '', '', readAtSubmit)
+      publishCreateOutcome('', '', selectionVersion)
       return
     }
-    createDraft.submitting = false
-    if (action === 'verify' && createDraft.pending) {
-      await runPendingVerification()
-      return
-    }
-    // 明确未写入（4xx）才清掉待核对记录；5xx 与网络中断可能是主干已写入而回执丢失，保留记录等核实。
     if (action === 'clear') createDraft.pending = null
+    else if (action === 'verify' && previous) createDraft.pending = previous
     storeCreateDraft()
-    if (action === 'verify') setCreateError('配置已变化，请刷新后重试。')
-    else if (action === 'keep')
-      setCreateError(
-        status > 0
-          ? '创建请求返回 ' + status + '，结果暂时未知；已保留输入，重试或返回本页时会先核实是否已写入。'
-          : '创建请求未收到响应，结果未知；已保留输入，重试或返回本页时会先核实是否已写入。',
-      )
-    else setCreateError(String(caught?.message ?? '创建失败'))
+    createDraft.submitting = false
+    if (action === 'verify') {
+      await runPendingVerification()
+    } else if (action === 'keep') {
+      setCreateError('创建请求未收到有效回执，结果未知。已保留输入，重试或返回本页时会先核对。')
+    } else {
+      setCreateError(String(caught?.message ?? '创建失败'))
+    }
   } finally {
     saving.value = false
   }
@@ -1368,7 +1376,7 @@ function dismissTransfer() {
   transferGeneration += 1
   cancelTransferTicket()
   // 先让浏览器恢复触发按钮的焦点，再卸载弹窗。
-  transferDialog()?.close()
+  transferDialog?.close()
   transferOpen.value = false
   transferStep.value = 'choose'
   transferError.value = ''
@@ -1379,13 +1387,15 @@ function dismissTransfer() {
   window.removeEventListener('pagehide', dismissTransfer)
 }
 
-function transferDialog() {
-  return document.querySelector<HTMLDialogElement>('#persona-transfer-dialog')
+// 浏览器后退再前进会挂载新的页面，旧实例只能控制自己的弹窗。
+let transferDialog: HTMLDialogElement | null = null
+function setTransferDialog(value: unknown) {
+  transferDialog = value instanceof HTMLDialogElement ? value : null
 }
 
 // showModal 让背景不可交互。切到核对页时焦点落在取消，避免继续回车直接授权。
 watch([transferOpen, transferStep, transferBusy, transferConfirming], ([open, step], [, previousStep]) => {
-  const dialog = transferDialog()
+  const dialog = transferDialog
   if (!open || !dialog) return
   if (!dialog.open) dialog.showModal()
   if (step === previousStep && dialog.contains(document.activeElement) && !document.activeElement?.matches(':disabled')) return
@@ -1395,7 +1405,7 @@ watch([transferOpen, transferStep, transferBusy, transferConfirming], ([open, st
 
 function onTransferKeydown(event: KeyboardEvent) {
   if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey) return
-  const dialog = transferDialog()
+  const dialog = transferDialog
   if (!dialog) return
   const controls = dialog.querySelectorAll<HTMLElement>('button:enabled, input:enabled, select:enabled, textarea:enabled')
   const first = controls[0]
@@ -1642,18 +1652,23 @@ function nextTransfer() {
       instance: plugin.instance,
       direction,
     }, generation)
-    transferTicket = ''
-    transferConfirming.value = false
-    dismissTransfer()
+    // 旧页已经确认的导出仍要完成下载，不能据此关闭新页正在编辑的窗口。
+    const current = generation === transferGeneration && transferOpen.value
+    if (current) {
+      transferTicket = ''
+      transferConfirming.value = false
+      dismissTransfer()
+    }
     if (direction === 'export') {
       try {
         const { filename, bytes } = decodeTransferDownload(result)
         triggerDownload(filename, bytes)
       } catch {
-        error.value = '已交付资料，但未能下载文件。请检查浏览器设置。'
+        if (current) error.value = '已交付资料，但未能下载文件。请检查浏览器设置。'
       }
       return
     }
+    if (!current) return
     try {
       const latest = await api<any>('/api/model-config')
       const latestRevision = String(latest?.revision ?? '')
@@ -1704,13 +1719,13 @@ onMounted(async () => {
   const outcomeAtMount = appliedOutcomeVersion
   const deleteVersionAtMount = deleteOutcome.version
   await loadConfig()
-  if (appliedOutcomeVersion !== outcomeAtMount) {
-    // 挂载期间已收到切页后完成的创建结果：保留其选中的新人格，不被离开前的记忆覆盖。
-    if (createOutcome.personaId && selectedId.value !== createOutcome.personaId && personas.value.some((item: any) => item.id === createOutcome.personaId)) {
-      selectPersona(createOutcome.personaId)
-    }
-  } else if (remembered && remembered !== selectedId.value && personas.value.some((item: any) => item.id === remembered)) {
+  // 挂载时收到的创建回执由当前实例核对，不抢先切换到回执内的 ID。
+  if (appliedOutcomeVersion === outcomeAtMount && remembered && remembered !== selectedId.value &&
+      personas.value.some((item: any) => item.id === remembered)) {
     selectedId.value = remembered
+  } else if (!remembered && createDraft.pending && !createDraft.pending.knownIds.includes(selectedId.value)) {
+    const known = createDraft.pending.knownIds
+    selectedId.value = personas.value.find((item: any) => known.includes(item.id))?.id ?? ''
   }
   // 离开前提交的创建若结果不明确，先核实是否已写入，避免同一次新建被原样重复提交；未写入则保留输入可正常重试。
   if (createDraft.pending && !createDraft.submitting) await runPendingVerification()
@@ -1761,6 +1776,33 @@ onMounted(async () => {
 
   <Alert v-if="error" tone="danger" role="alert" class="mb-4">{{ error }}</Alert>
   <Alert v-if="createDraft.error" tone="danger" role="alert" class="mb-4">{{ createDraft.error }}</Alert>
+  <Card v-if="createDraft.review" class="mb-4">
+    <CardHeader>
+      <CardTitle>核对新增人格</CardTitle>
+      <CardDescription>
+        同名或内容相同的人格可能来自其他窗口。打开现有人格不会写入文件，和上次提交一致的草稿会清除，后来修改的输入会保留。
+      </CardDescription>
+    </CardHeader>
+    <CardContent class="flex flex-col gap-3">
+      <div
+        v-for="item in createDraft.review.candidates" :key="item.id"
+        class="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-border p-3"
+      >
+        <div class="min-w-0 flex-1 basis-48 break-all text-xs">
+          <p class="font-medium">{{ item.name || item.id }} · {{ item.matches ? '内容相同' : '内容不同' }}</p>
+          <p class="font-mono text-muted-foreground">{{ item.id }}</p>
+        </div>
+        <Button variant="outline" size="sm" :disabled="saving || createDraft.verifying" @click="openReviewedPersona(item.id)">
+          打开此人格
+        </Button>
+      </div>
+      <p class="text-xs text-muted-foreground">如需保留以上人格并用下方草稿再创建一份，请确认另建。</p>
+      <div class="flex flex-wrap justify-end gap-2">
+        <Button variant="outline" size="sm" :disabled="saving || createDraft.verifying" @click="runPendingVerification()">重新核对</Button>
+        <Button size="sm" :disabled="saving || createDraft.verifying || !createDraft.open || !createDraft.name.trim()" @click="createPersona(true)">确认另建</Button>
+      </div>
+    </CardContent>
+  </Card>
   <Alert v-if="saveFailure" tone="danger" role="alert" class="mb-4">{{ saveFailure }}</Alert>
   <Alert v-else-if="notice" tone="success" role="status" class="mb-4">{{ notice }}</Alert>
 
@@ -1787,7 +1829,7 @@ onMounted(async () => {
     </CardContent>
     <CardFooter class="justify-end">
       <Button variant="ghost" size="sm" :disabled="saving || createDraft.submitting" @click="createDraft.open = false">取消</Button>
-      <Button size="sm" :disabled="saving || createDraft.submitting || createDraft.verifying || !createDraft.name.trim()" @click="createPersona">
+      <Button v-if="!createDraft.review" size="sm" :disabled="saving || createDraft.submitting || createDraft.verifying || !createDraft.name.trim()" @click="createPersona()">
         <Icon name="check" />{{ createDraft.submitting ? '创建中…' : '创建' }}
       </Button>
     </CardFooter>
@@ -1813,7 +1855,7 @@ onMounted(async () => {
                     ? 'bg-primary-soft font-semibold text-accent-foreground'
                     : 'text-foreground hover:bg-accent',
                 ]"
-                @click="selectPersona(persona.id)"
+                @click="selectPersona(persona.id, true)"
               >
                 <span class="min-w-0 truncate" :title="persona.name || persona.id">{{ persona.name || persona.id }}</span>
                 <span class="flex shrink-0 items-center gap-1">
@@ -1947,6 +1989,7 @@ onMounted(async () => {
   <!-- 人格导入 / 导出对话框：每次确认都由主干按次授权，不复用上次授权 -->
   <dialog
     v-if="transferOpen"
+    :ref="setTransferDialog"
     id="persona-transfer-dialog"
     class="fixed inset-0 m-0 h-full max-h-none w-full max-w-none items-center justify-center overflow-y-auto bg-foreground/30 p-4 text-foreground backdrop-blur-[2px] open:flex backdrop:bg-transparent"
     aria-modal="true"

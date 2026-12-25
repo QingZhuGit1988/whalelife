@@ -44,6 +44,13 @@ export interface PersonaCreateDraftState {
   submitting: boolean
   /** 结果不明确（如网络中断）的提交：核实前不重复写入。 */
   pending: PersonaCreatePending | null
+  /** 读取到的新条目只能用于让用户核对，内容相同不代表属于本窗口。 */
+  review: {
+    revision: string
+    candidates: { id: string; name: string; matches: boolean }[]
+  } | null
+  /** 用户主动切换编辑对象时递增。迟到的创建回执不得撤销这个选择。 */
+  selectionVersion: number
   /** 最近一次创建失败的原因：共享保存，切页重建后的表单仍能看到真实错误。 */
   error: string
 }
@@ -56,6 +63,8 @@ export const sharedPersonaCreateDraft: PersonaCreateDraftState = {
   prompt: '',
   submitting: false,
   pending: null,
+  review: null,
+  selectionVersion: 0,
   error: '',
 }
 
@@ -65,12 +74,12 @@ export const sharedPersonaNotice: { text: string } = { text: '' }
 /** 创建成功结果（供在途请求完成后已经重新挂载的人格页同步列表、配置版本与提示）。 */
 export const sharedPersonaCreateOutcome: {
   version: number
-  config: any
+  selectionVersion: number
   personaId: string
   notice: string
 } = {
   version: 0,
-  config: null,
+  selectionVersion: 0,
   personaId: '',
   notice: '',
 }
@@ -438,7 +447,7 @@ export function createFailureAction(status: number): 'verify' | 'keep' | 'clear'
   return 'clear'
 }
 
-/** 候选人格是否就是这次提交写入的那一份：名称、模型与正文都要一致，仅模板相同不足以核销。 */
+/** 只比较内容，无法证明候选由本次请求创建。 */
 export function matchesPendingCreate(
   candidate: { name?: unknown; model?: unknown },
   prompt: string,

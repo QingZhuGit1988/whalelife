@@ -857,8 +857,10 @@ async function saveSelected(activate: boolean) {
       } catch {
         // 无法确认时仍保留原草稿、基线和重试能力。
       }
-      // 切页后已读到另一份列表，回执又中断：下次补写不应把旧表单中未动的字段写回。
-      if (!caught?.status && readAtSubmit !== personaConfigReadSeq()) outcome.interrupted = sent
+      // 切页后回执中断时，新页面可能还未读列表。保留发送快照，让下次补写能区分旧字段与新输入。
+      if (!caught?.status && (!applyAlive || readAtSubmit !== personaConfigReadSeq())) {
+        outcome.interrupted = sent
+      }
     }
     outcome.failure = caught?.status === 409
       ? '人格或配置已变化，当前输入尚未丢弃。请先保留需要的修改，再点「重新读取」核对最新内容。'

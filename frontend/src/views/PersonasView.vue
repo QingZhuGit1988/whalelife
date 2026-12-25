@@ -449,15 +449,23 @@ async function performReload() {
   const current = saveOutcomes[selectedId.value]
   if (current?.inflightSubmit) return
   if (current) {
+    // 用户明确放弃旧稿后，以接下来读到的正文和版本为准。迟到的核对不得再把版本退回旧回执。
+    clearVerifyRetry(current.id)
+    waitingSaveOutcomes.delete(current.id)
+    current.applied = current.version
+    current.verifying = 0
+    current.exhausted = false
+    current.verifyError = ''
     current.failure = ''
     current.interrupted = null
   }
+  setNotice('')
   discardDraft(selectedId.value)
   // 明确放弃后立刻清空旧表单：若先切页、后收到列表响应，卸载时的 syncLoadedDraft 不能把已放弃的输入写回草稿表。
   clearPromptForm()
   await loadConfig()
   await loadPrompt(selectedId.value)
-  // 重新读取后若还有未核对完的保存回执（之前核对失败），顺手再核对一次。
+  // 其他人格仍可继续核对，当前人格的旧回执已结束。
   for (const outcome of Object.values(saveOutcomes)) {
     if (outcome.version && outcome.version !== outcome.applied) await applySaveOutcomeFor(outcome, true)
   }

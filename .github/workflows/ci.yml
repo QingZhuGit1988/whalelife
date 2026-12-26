@@ -113,12 +113,9 @@ jobs:
         working-directory: frontend
         run: pnpm run typecheck
 
-      - name: 构建并核对产物已提交
-        run: |
-          cd frontend
-          pnpm run build
-          cd ..
-          git diff --exit-code -- core/ui || (echo "core/ui 构建产物与源码不一致，请重新 pnpm build 并提交" && exit 1)
+      - name: 独立构建并只读核对新版控制台的六个产物
+        working-directory: frontend
+        run: pnpm run build:check
 
   image:
     name: 镜像冒烟

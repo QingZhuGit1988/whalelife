@@ -45,7 +45,7 @@ The interface and most detailed documentation are currently in Chinese. The menu
 
    On Windows, you can also double-click `start.bat`. Open the [local console](http://127.0.0.1:9270). Keep the terminal open while WhaleLife runs; press `Ctrl+C` to stop it.
 
-   > `frontend/` is only needed when editing the console UI: run `pnpm install` and `pnpm build` in `frontend/` to emit `core/ui/console.js`, `core/ui/style.css`, and `core/ui/theme-init.js`. Running WhaleLife itself does not require pnpm or a startup frontend build.
+   > The classic console uses native JavaScript and remains the default. Running WhaleLife or editing the core or classic UI requires no pnpm or frontend build. Try the optional community-maintained [Vue console (Beta)](frontend/README.md) under **使用配置 → 控制台界面**. Switch back under **系统设置 → 控制台访问**. Both use the same local data. New features may arrive at different times.
 
 4. Open **模型服务** (model services) and add your connection and chat model. In **使用配置** (active configuration), select the model and persona. Open **对话** (chat) to begin.
 

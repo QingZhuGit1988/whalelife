@@ -26,10 +26,12 @@ test("plugin management opens the store drawer and public catalog links still wo
   assert.match(shellHTML, /<script\b[^>]*\bsrc="\/ui\/app\.js"/);
   assert.match(shellHTML, /<dialog id="store-drawer"/);
   assert.doesNotMatch(shellHTML, /switch-new-console|href="\/new"/);
-  assert.doesNotMatch(shellHTML, /\/ui\/console\.js/);
+  assert.doesNotMatch(shellHTML, /\/ui\/(?:console\.(?:html|js)|style\.css|theme-init\.js|plugin-base\.css|plugin-theme\.js)\b/);
   const modern = await fetch(base + "/new");
   assert.equal(modern.status, 200);
   const modernHTML = await modern.text();
+  assert.doesNotMatch(modernHTML, /\/ui\/(?:app\.js|styles\.css|models\.css)\b/);
+  assert.match(modernHTML, /<script\b[^>]*\bsrc="\/ui\/theme-init\.js"/);
   // 新版入口：静态 shell 只挂载 Vue 应用，侧边栏由客户端渲染。
   assert.match(modernHTML, /<script\b[^>]*\bsrc="\/ui\/console\.js"/);
   assert.match(modernHTML, /<link\b[^>]*\bhref="\/ui\/style\.css"/);

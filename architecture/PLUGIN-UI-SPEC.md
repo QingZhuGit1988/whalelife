@@ -243,9 +243,8 @@ ctx.web.page('/plugins/example/settings.js', (_req, res) => {
 | --- | --- | --- |
 | `/ui/plugin-base.css` | 轻量基座：`--wl-*` 变量、`.wl-*` 响应式表单/工作台/分栏/标签/表格类 | 方案 A1、A2（或 B 局部参考） |
 | `/ui/plugin-theme.js` | 主题同步：读取 `localStorage('wl-theme')`、接收宿主消息、监听系统偏好，维护 `html.dark` / `data-theme-mode` / `color-scheme`，派发 `whalelife:theme-change` | 方案 A1、A2、B 通用 |
-| `/ui/theme-init.js` | 首屏初始化经典脚本（仅设置初始模式，后续变化需自行监听） | 方案 B 按需选用 |
 
-这些资源是**可选增强**：旧宿主可能返回 404 或不发主题消息；插件页不能因为它们缺失而白屏或不可用，至少保留 `@media (prefers-color-scheme: dark)` 与基础 HTML 可用性。
+这两项是**可选增强**。没有社区 Vue 控制台的宿主可能返回 404 或不发主题消息，插件页必须保留基础 HTML 可用性和颜色回退。插件页不要加载 `/ui/theme-init.js`，它还负责新版控制台自身的人格草稿刷新保护。
 
 ### 5.2 DOM 约定与同源消息协议
 

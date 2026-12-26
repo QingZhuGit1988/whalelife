@@ -10,7 +10,7 @@ config/*
 # ===== 依赖与构建 =====
 node_modules/
 dist/
-# 前端构建产物直接写进 core/ui 并随主仓跟踪，这里不忽略
+# 仅跟踪从 frontend/dist 校验后复制到 core/ui 的六个新版产物
 
 # ===== 系统杂项 =====
 .DS_Store

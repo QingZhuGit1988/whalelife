@@ -5,7 +5,8 @@
   "description": "WhaleLife 控制台前端（Vue 3.6 Vapor + Tailwind v4 + shadcn-vue 风格组件）",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "vite build && node scripts/console-assets.mjs",
+    "build:check": "vite build && node scripts/console-assets.mjs --check",
     "typecheck": "vue-tsc --noEmit",
     "preview": "vite preview"
   },

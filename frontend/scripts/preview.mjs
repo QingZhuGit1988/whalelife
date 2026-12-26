@@ -8,6 +8,7 @@ import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { consoleAssets } from './console-assets.mjs'
 
 const dist = fileURLToPath(new URL('../../core/ui/', import.meta.url))
 const port = Number(process.env.PORT || 4180)
@@ -275,7 +276,12 @@ const server = createServer(async (request, response) => {
     return
   }
   const relative = url.pathname.replace(/^\/ui\/?/, "") || "console.html"
-  const file = join(dist, relative === "" ? "console.html" : relative)
+  if (!consoleAssets.includes(relative)) {
+    response.writeHead(404)
+    response.end("not found")
+    return
+  }
+  const file = join(dist, relative)
   try {
     const data = await readFile(file)
     response.writeHead(200, {

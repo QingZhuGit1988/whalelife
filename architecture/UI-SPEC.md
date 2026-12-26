@@ -1,14 +1,13 @@
-# WhaleLife 前端 UI 设计规范
+# WhaleLife 社区 Vue 控制台（Beta）UI 设计规范
 
-> 分支：`ui` · 目标技术栈：`pnpm` + `Vue 3.6 (Vapor Interop)` + `Tailwind CSS v4` + `shadcn-vue (reka-ui)`
-> 本文档为后续前端重构与开发（包括 DeepSeek v4.1 Flash 等模型协作编写代码）的唯一 UI/UX、配色、排版、对齐与响应式约束基准。
+> 本文只约束社区维护的 `/new` 界面。默认控制台继续使用零构建的原生 JavaScript。产品定位见[主干现状](STATUS.md)，交付边界见[隔离与下线清单](../frontend/README.md#隔离与下线清单)。
 
 ---
 
 ## 1. 技术栈与工程边界
 
 1. **包管理与构建**：
-   - 前端工程使用 **`pnpm`** 管理依赖，在构建期打包为静态资源（输出至 `core/ui/dist` 或 `core/ui/`），禁止在运行时要求宿主执行 `pnpm` / `npm`。
+   - Vue 工程只在 `frontend/` 内使用 pnpm 管理依赖。先输出到 `frontend/dist/`，按固定清单核验后再交付至 `core/ui/`。运行时不执行前端构建。
    - 遵循 WhaleLife 安全策略（见 `core/web.ts` CSP：`script-src 'self'`）：**禁止运行时 CDN 外链**、禁止内联 `<script>` 与 `eval`，所有图标（`lucide-vue-next`）、字体配置与样式均打包进本地产物。
 2. **Vue 3.6 Vapor 混合模式约定**：
    - 入口（`main.ts`）必须挂载 `vaporInteropPlugin`：`createApp(App).use(vaporInteropPlugin).mount('#app')`。
@@ -26,7 +25,7 @@
 
 ### 2.1 主题切换机制
 - 根元素 `<html>` 通过 `class="dark"` 与 `color-scheme: light dark` 控制主题；支持 **跟随系统（System） / 浅色（Light） / 深色（Dark）** 三态切换，持久化至 `localStorage('wl-theme')`。
-- **防闪烁（FOUC）**：在 `index.html` 挂载首屏前根据 `localStorage` 与 `prefers-color-scheme` 同步设置 `dark` 类名（因 CSP 禁止内联脚本，应作为独立外部小脚本或首屏模块最先同步执行）。
+- **防闪烁（FOUC）**：在 `console.html` 中由 `theme-init.js` 先于样式加载，根据 `localStorage` 与 `prefers-color-scheme` 同步设置 `dark` 类名。
 
 ### 2.2 核心语义 Token 对照表（对接 `shadcn-vue` 与 Tailwind v4 `@theme inline`）
 
@@ -264,9 +263,10 @@ WhaleLife 需同时兼容 **宽屏桌面（>= 1440px）**、**普通笔记本（
 ## 7. 推荐目录结构（前端工程拆分参考）
 
 ```text
-frontend/                 # 或 apps/web（由 pnpm 管理）
+frontend/                 # 社区 Vue 控制台的独立工程
 ├── package.json          # vue@^3.6.0-rc, tailwindcss@^4, @tailwindcss/vite, reka-ui
-├── vite.config.ts        # 输出至 core/ui/dist 或独立静态目录，禁止外部 CDN
+├── vite.config.ts        # 仅输出至 frontend/dist
+├── scripts/console-assets.mjs  # 核对、复制六个产物
 ├── components.json       # shadcn-vue 配置（Tailwind v4 + TypeScript）
 └── src/
     ├── styles/

@@ -20,8 +20,8 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: '../core/ui',
-    emptyOutDir: false,
+    // 先在工程内单独构建，核对文件清单后才允许写入 core/ui。
+    outDir: 'dist',
     target: 'es2022',
     cssCodeSplit: false,
     assetsInlineLimit: 4096,

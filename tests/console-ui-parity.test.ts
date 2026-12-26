@@ -106,6 +106,31 @@ test("聊天草稿按会话隔离，切换会话不会把 A 的文字和图片�
   assert.deepEqual(drafts.readDraft(map, "A"), { text: "", attachments: [] });
 });
 
+test("普通文字独立于图片和补充，跨版暂存时保留原文，只核销本会话网页用户的消息 ID", async () => {
+  const a = { session: "A", clientId: "web_test", text: "  合成\n原文 " };
+  const b = { ...a, session: "B" };
+  const other = { ...a, clientId: "web_other" };
+  assert.equal(drafts.PENDING_TEXT_KEY, "whalelife.pendingTexts");
+  assert.deepEqual(drafts.parsePendingTexts("{"), []);
+  const list = drafts.parsePendingTexts(JSON.stringify([
+    a, b, { ...a, text: "重复" }, other, { ...a, clientId: "nudge_123456789012" }, null,
+    { ...a, session: "" }, { ...a, text: " ", clientId: "web_empty" },
+  ]));
+  assert.deepEqual(list, [a, b, other]);
+  const saved = { type: "message", role: "user", channel: "web", session: "A", external_message_id: a.clientId };
+  const unrelated = drafts.landedExternalIds([
+    { ...saved, type: undefined }, { ...saved, role: "assistant" }, { ...saved, session: "B" },
+    { ...saved, channel: "qq" }, { ...saved, origin: { channel: "qq" } }, { ...saved, channel: null },
+  ], "A", true);
+  assert.equal(drafts.reconcilePendingTexts(list, "A", unrelated), list);
+  for (const row of [saved, { ...saved, session: null, channel: undefined, origin: { channel: "web" } }]) {
+    const landed = drafts.landedExternalIds([row], "A", true);
+    assert.deepEqual(drafts.reconcilePendingTexts(list, "A", landed), [b, other]);
+  }
+  const cs = await import(new URL("../frontend/src/lib/console-switch.ts", import.meta.url).href);
+  assert.match(cs.consoleSwitchLossText({ chat: false, pending: false, persona: false, text: true }), /待确认文字/);
+});
+
 test("待确认轮次按 clientId 去重、限制上限，并在历史落库后自动清理", () => {
   let state = {};
   const entry = (clientId: string, text = "图") => ({ clientId, text, at: 1, images: [image(clientId)] });

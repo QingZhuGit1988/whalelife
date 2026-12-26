@@ -21,6 +21,7 @@ export interface ConsoleSwitchLoss {
   persona: boolean
   /** 只在当前页面可找回的待确认补充消息（未写入会话存储的补充）。 */
   nudge?: boolean
+  text?: boolean
   /** 已填写但未提交创建的新建人格草稿。 */
   create?: boolean
 }
@@ -53,6 +54,7 @@ export function consoleSwitchLossItems(loss: ConsoleSwitchLoss): string[] {
   if (loss.pending) items.push('只在当前页面可恢复的待确认附件')
   if (loss.persona) items.push('未保存的人格修改')
   if (loss.nudge) items.push('只在当前页面可找回的补充消息')
+  if (loss.text) items.push('只在当前页面可找回的待确认文字')
   if (loss.create) items.push('未创建的新建人格草稿')
   return items
 }

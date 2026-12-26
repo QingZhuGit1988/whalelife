@@ -23,26 +23,31 @@ import {
   mergePendingRounds,
   NUDGE_STORAGE_KEY,
   parsePendingNudges,
+  parsePendingTexts,
   parsePendingRounds,
   pendingLimitReached,
   pendingRoundForSend,
   persistPendingRounds,
   PENDING_LEGACY_NEW_KEY,
   PENDING_SHARED_KEY,
+  PENDING_TEXT_KEY,
   readDraft,
   reconcileEchoes,
   reconcilePending,
   reconcilePendingNudges,
+  reconcilePendingTexts,
   recordPendingNudge,
   rememberPendingRound as rememberPendingEntry,
   sessionDrafts,
   sessionPendingMemory,
+  sessionTextMemory,
   stashDraft as stashDraftEntry,
   visiblePendingNudges,
   type Draft,
   type PendingNudge,
   type PendingRound,
   type PendingRounds,
+  type PendingText,
 } from '@/lib/chat-drafts'
 import {
   describeContextMeter,
@@ -87,7 +92,8 @@ const sessions = ref<SessionItem[]>([])
 const sessionId = ref("")
 const messages = ref<ChatMessage[]>([])
 const paging = ref({ start: 0, end: 0, total: 0, hasMore: false })
-const loadingHistory = ref(false)
+// 首次进入先按会话历史核对未确认的文字，再开放取回入口。
+const loadingHistory = ref(true)
 const loadingOlder = ref(false)
 const switching = ref(false)
 const pendingSend = ref<PendingSend | null>(null)
@@ -197,6 +203,44 @@ function updatePendingNudges(next: PendingNudge[]) {
   if (next === pendingNudges.value) return
   pendingNudges.value = next
   saveNudgesStorage(next)
+}
+
+// 普通文字发出后立即暂存。正在等待回复的这一条不显示取回入口，离开页面后按历史核对。
+if (!sessionTextMemory.list) {
+  try { sessionTextMemory.list = parsePendingTexts(window.sessionStorage.getItem(PENDING_TEXT_KEY)) }
+  catch { sessionTextMemory.list = [] }
+}
+const pendingTexts = ref<PendingText[]>(sessionTextMemory.list)
+const textSaveFailed = ref(sessionTextMemory.saveFailed)
+const textWarning = computed(() => textSaveFailed.value && pendingTexts.value.some(item => item.session === sessionId.value))
+const currentPendingTexts = computed(() => pendingTexts.value.filter(item =>
+  item.session === sessionId.value && item.clientId !== pendingSend.value?.clientMessageId))
+
+function savePendingTexts(next: PendingText[]) {
+  if (next === pendingTexts.value) return
+  pendingTexts.value = sessionTextMemory.list = next
+  try {
+    if (next.length) window.sessionStorage.setItem(PENDING_TEXT_KEY, JSON.stringify(next))
+    else window.sessionStorage.removeItem(PENDING_TEXT_KEY)
+    textSaveFailed.value = sessionTextMemory.saveFailed = false
+  } catch { textSaveFailed.value = sessionTextMemory.saveFailed = true }
+}
+
+function forgetPendingText(session: string, clientId: string) {
+  savePendingTexts(reconcilePendingTexts(pendingTexts.value, session, new Set([clientId])))
+}
+
+function handlePendingText(item: PendingText, restore: boolean) {
+  if (switching.value || loadingHistory.value || !currentPendingTexts.value.includes(item)) return
+  if (restore) {
+    if (busy.value || composer.value || attachments.value.length || decodingCurrent.value) {
+      turnError.value = "请等本轮结束，处理完输入框里的草稿或图片后再取回文字。"
+      return
+    }
+    composer.value = item.text
+    turnError.value = ""
+  }
+  forgetPendingText(item.session, item.clientId)
 }
 
 // ---- 按会话隔离的输入草稿 ----
@@ -567,6 +611,8 @@ function applyHistoryPage(page: HistoryPage, older: boolean) {
       savePendingRounds()
     }
     updatePendingNudges(reconcilePendingNudges(pendingNudges.value, sid, landedNudges))
+    if (pendingTexts.value.length)
+      savePendingTexts(reconcilePendingTexts(pendingTexts.value, sid, landedExternalIds(page.items, sid, true)))
   }
   if (older) {
     const existing = new Set(messages.value.map((item) => item.key))
@@ -1105,14 +1151,18 @@ function finishTurn(data: any) {
       })
     }
   }
-  // 本轮确认完成：按 clientMessageId 清掉同一次发送的待确认附件（含发出后立即记入的保护候选）。
-  clearPendingRound(pending.sessionId, pending.clientMessageId)
+  const confirmed = data.type === "done" && data.clientMessageId === pending.clientMessageId &&
+    (data.session == null || data.session === pending.sessionId)
+  if (confirmed) {
+    if (pending.images.length) clearPendingRound(pending.sessionId, pending.clientMessageId)
+    else forgetPendingText(pending.sessionId, pending.clientMessageId)
+  }
   clearTurn()
   scheduleStick()
   void refreshSessions()
   void loadContext()
   // 有补充回显时，用服务端历史按 messageId 核对一次，避免重复或漏显示。
-  if (messages.value.some((item) => item.nudge)) void loadHistory()
+  if (!confirmed || messages.value.some((item) => item.nudge)) void loadHistory()
 }
 
 function failTurn(data: any) {
@@ -1122,11 +1172,13 @@ function failTurn(data: any) {
     turnError.value = message
     return
   }
-  // 只有带图的发送才记入待确认附件（纯文字失败走输入框回填或保留气泡）；历史里出现后自动清掉。
+  // 附件与纯文字分别按原会话和消息 ID 对账。
   rememberPendingRound(pending)
   const current = stream.value
-  if (data.entered === true) {
-    // 服务端确认用户消息已入历史（可能已写入、工具可能已执行）：不能回退到输入框，也不能让用户顺手重发。
+  const rejected = data.entered === false && (data.session == null || data.session === pending.sessionId) &&
+    (data.clientMessageId == null || data.clientMessageId === pending.clientMessageId)
+  if (!rejected) {
+    // 历史可能已写入、工具可能已执行，不能直接回填输入框。
     const thoughts = current ? reasoningText(current.rounds) : ""
     if (current && current.sessionId === sessionId.value && (current.text.trim() || thoughts)) {
       messages.value.push({
@@ -1137,7 +1189,7 @@ function failTurn(data: any) {
         ...(thoughts ? { reasoning: thoughts } : {}),
       })
     }
-    turnError.value = message + " 这条消息已交给会话处理，但尚未确认是否写入会话历史；原文不会退回输入框，请先核对历史，不要重复发送。"
+    turnError.value = message + " 尚未确认是否写入会话历史，请先核对历史，不要重复发送。"
   } else {
     // 确认真没发出去：撤掉乐观上屏的气泡。
     messages.value = messages.value.filter((item) => item.key !== pending.clientMessageId)
@@ -1148,15 +1200,18 @@ function failTurn(data: any) {
       if (!hadDraft) composer.value = pending.text
       turnError.value = message + (hadDraft ? " 图片与配文已留在待确认区，可在上方点「恢复」取回。" : " 原文已放回输入框。")
     } else {
-      // 纯文字失败不进入待确认附件，原文直接放回输入框。
-      if (!hadDraft) composer.value = pending.text
-      else if (composer.value !== pending.text) composer.value = pending.text + "\n" + composer.value
-      turnError.value = message + " 原文已放回输入框。"
+      const original = pendingTexts.value.find(item => item.session === pending.sessionId && item.clientId === pending.clientMessageId)
+      if (original && original.session === sessionId.value && !switching.value && !composer.value && !attachments.value.length && !decodingCurrent.value) {
+        composer.value = original.text
+        forgetPendingText(original.session, original.clientId)
+        turnError.value = message + " 原文已放回输入框。"
+      } else turnError.value = message + " 请核对历史，再取回原文。"
     }
   }
   clearTurn()
   scheduleStick()
   if (data.entered === true) void loadContext()
+  if (!rejected && !pending.images.length) void loadHistory()
 }
 
 function handleSocketClosed() {
@@ -1539,7 +1594,8 @@ async function createSession() {
 }
 
 function send() {
-  const text = composer.value.trim()
+  const original = composer.value
+  const text = original.trim()
   const imgs = attachments.value.slice()
   if ((!text && !imgs.length) || !canSend.value) return
   // 读图还没完成时不提交：否则会先发出文字，图片留在输入区跟到下一轮。
@@ -1596,12 +1652,11 @@ function send() {
     if (activePersona.value) payload.persona = activePersona.value
     if (images.length) payload.images = images
     ws.send(JSON.stringify(payload))
-    // 必修 4：图文发出后立即记入待确认保护候选（仅落盘，不额外发消息、不自动重发）。
-    // 收到 done 或历史对账命中 clientMessageId 时自动核销；未确认期间换版/切页可直接恢复或按落盘状态提示。
-    rememberPendingRound(pendingSend.value)
+    if (imgs.length) rememberPendingRound(pendingSend.value)
+    else savePendingTexts([...pendingTexts.value, { session: sid, clientId: clientMessageId, text: original }])
   } catch (caught: any) {
     messages.value = messages.value.filter((item) => item.key !== clientMessageId)
-    composer.value = text
+    composer.value = original
     restoreAttachments(imgs)
     pendingSend.value = null
     stream.value = null
@@ -2040,6 +2095,24 @@ onUnmounted(() => {
         <p v-if="turnError" role="alert" class="mb-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive break-all">{{ turnError }}</p>
         <p v-if="hint" role="status" class="mb-2 rounded-lg border border-border bg-muted px-3 py-2 text-xs leading-relaxed text-muted-foreground break-all">{{ hint }}</p>
         <p v-if="attachError" role="alert" class="mb-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive break-all">{{ attachError }}</p>
+
+        <div
+          v-if="(currentPendingTexts.length || textWarning) && !loadingHistory && !switching"
+          class="mb-2 flex max-h-32 flex-col gap-1.5 overflow-y-auto rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-xs leading-relaxed text-warning"
+          role="region"
+          aria-label="待确认文字"
+        >
+          <p v-if="textWarning" role="alert">待确认文字仅在当前页面保留，刷新前请处理。</p>
+          <div v-for="item in currentPendingTexts" :key="item.clientId" class="flex shrink-0 flex-wrap items-center justify-between gap-2">
+            <span class="min-w-0 flex-1 break-all" :title="item.text">
+              文字待确认，请先核对记录。{{ item.text.length > 24 ? item.text.slice(0, 24) + '…' : item.text }}
+            </span>
+            <span class="flex shrink-0 items-center gap-2">
+              <Button variant="outline" size="sm" @click="handlePendingText(item, true)">取回</Button>
+              <Button variant="ghost" size="sm" @click="handlePendingText(item, false)">丢弃</Button>
+            </span>
+          </div>
+        </div>
 
         <!-- 未送达或断线待确认的补充：按会话隔离并持久化，不覆盖已有草稿 -->
         <div

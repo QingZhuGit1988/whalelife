@@ -116,7 +116,7 @@ test("「未送达」条和消息容器是同一个节点时不动手", async ()
 });
 
 
-async function chatPage(storage = new Map<string, string>()) {
+async function chatPage(storage = new Map<string, string>(), older?: Promise<unknown>) {
   const source = await appSource();
   const proto = source.slice(source.indexOf("class ConsoleApp {"), source.indexOf("const app = new ConsoleApp();"));
   const nodes: Record<string, any> = {
@@ -137,10 +137,12 @@ async function chatPage(storage = new Map<string, string>()) {
       removeItem: (key: string) => storage.delete(key),
     },
     api: async (url: string) => url === "/api/session/list" ? { items: [] }
+      : older && url.includes("&before=") ? older
       : { items: history, positions: [], start: 0, total: history.length },
     e: String, SESSION_PAGE: 40,
   }));
-  Object.assign(app, { state: { messages: [], page: "chat", session: "s", status: {}, chatBusy: true }, turn: "t",
+  Object.assign(app, { state: { messages: [], page: "chat", session: "s", status: {}, chatBusy: true, pendingAttachmentsBySession: {} }, turn: "t",
+    pendingTexts: app.readPendingTexts(),
     sessionSync: 0, nudges: app.readNudges(), syncCount: 0, syncView() { this.syncCount++; },
     toast() {}, renderMessages() { app.renderUnsentNudges(); }, updateChatControls() {}, updateConnection() {},
     savedView() {}, saveChatView() {}, renderPendingImages() {}, setScrollTop() {} });
@@ -159,6 +161,148 @@ async function chatPage(storage = new Map<string, string>()) {
   } });
   return { app, nodes, send, emit, open, history, bar, click, input: nodes["chat-input"] };
 }
+
+const textKey = "whalelife.pendingTexts";
+
+test("普通文字发送后立即刷新或断线重连，按会话手动取回，既不覆盖新输入也不重发", async () => {
+  for (const disconnect of [false, true]) {
+    const storage = new Map<string, string>();
+    const page = await chatPage(storage);
+    page.app.state.chatBusy = false;
+    const original = "  合成消息\n第二行  ";
+    const sent = page.send(original);
+    assert.equal(sent.text, original.trim());
+    assert.equal(page.bar.hidden, true);
+    assert.deepEqual([...storage.keys()], [textKey]);
+    assert.deepEqual(JSON.parse(storage.get(textKey)!), [{ session: "s", clientId: sent.clientMessageId, text: original }]);
+    if (disconnect) {
+      page.app.chatWS.onclose();
+      page.app.connect("chat", 1);
+      page.app.chatWS.onopen();
+      assert.equal(page.app.syncCount, 1);
+      assert.equal(page.app.chatWS.sent.length, 0);
+      assert.match(page.bar.innerHTML, /合成消息/);
+    }
+    const next = await chatPage(storage);
+    next.app.state.chatBusy = false;
+    await next.open("B");
+    assert.equal(next.bar.hidden, true);
+    await next.open("s");
+    assert.match(next.bar.innerHTML, /待确认/);
+    assert.equal(next.input.value, "");
+    next.input.value = "新草稿";
+    next.click("resend", sent.clientMessageId);
+    assert.equal(next.input.value, "新草稿");
+    next.input.value = "";
+    next.app.state.pendingImages = [{}];
+    next.click("resend", sent.clientMessageId);
+    assert.equal(next.input.value, "");
+    next.app.state.pendingImages = [];
+    next.click("resend", sent.clientMessageId);
+    assert.equal(next.input.value, original);
+    assert.equal(next.app.state.chatDraft, original);
+    assert.equal(next.bar.hidden, true);
+    assert.equal(next.app.chatWS.sent.length, 0);
+    assert.equal(storage.size, 0);
+  }
+});
+
+test("普通文字只认本次完成回执或本会话网页用户行，首次同步和向前翻页规则一致", async () => {
+  for (const older of [false, true]) {
+    const storage = new Map<string, string>();
+    const { app, send, emit, open, history, bar, click, input } = await chatPage(storage);
+    app.state.chatBusy = false;
+    const delivered = send("重复内容");
+    emit({ type: "done", clientMessageId: delivered.clientMessageId });
+    assert.equal(storage.size, 0);
+    const first = send("重复内容");
+    emit({ type: "append", status: "accepted", messageId: first.clientMessageId });
+    emit({ type: "done", clientMessageId: delivered.clientMessageId });
+    const second = send("重复内容");
+    emit({ type: "done", clientMessageId: second.clientMessageId, session: "B" });
+    const third = send("重复内容");
+    emit({ type: "error", entered: true, error: "合成失败" });
+    assert.equal(input.value, "");
+    const row = { type: "message", role: "user", text: "重复内容", session: "s", channel: "web",
+      external_message_id: first.clientMessageId };
+    history.push({ ...row, session: "B" }, { ...row, type: "event" }, { ...row, role: "assistant" },
+      { ...row, channel: "qq" }, { ...row, channel: undefined }, { ...row, origin: { channel: "qq" } },
+      { ...row, external_message_id: delivered.clientMessageId });
+    const sync = async () => {
+      if (!older) return open("s");
+      app.state.paging = { hasMore: true, start: 1 };
+      await app.loadOlder();
+    };
+    await sync();
+    const pendingIds = () => JSON.parse(storage.get(textKey)!).map((item: any) => item.clientId);
+    assert.deepEqual(pendingIds(), [first.clientMessageId, second.clientMessageId, third.clientMessageId]);
+    history.push(row, { ...row, session: undefined, channel: undefined, origin: { channel: "web" }, external_message_id: third.clientMessageId });
+    await sync();
+    assert.deepEqual(pendingIds(), [second.clientMessageId]);
+    assert.equal(bar.innerHTML.includes(first.clientMessageId), false);
+    click("drop", second.clientMessageId);
+    assert.equal(storage.size, 0);
+    assert.equal(input.value, "");
+    assert.equal(app.chatWS.sent.length, 4);
+  }
+});
+
+test("迟到的旧页不核销已切走会话的待确认文字，同 ID 异会话和补充独立处理", async () => {
+  const a = { session: "s", clientId: "web_previous", text: "甲的原文" };
+  const b = { ...a, session: "B", text: "乙的原文" };
+  const storage = new Map([[textKey, JSON.stringify([a, b])]]);
+  let resolvePage!: (page: unknown) => void;
+  const deferred = new Promise(resolve => { resolvePage = resolve; });
+  const { app, open, send, click, bar, input } = await chatPage(storage, deferred);
+  const nudge = send("甲的补充");
+  app.chatWS.onclose();
+  app.state.paging = { hasMore: true, start: 1 };
+  const loading = app.loadOlder();
+  await open("B");
+  resolvePage({ items: [{ type: "message", role: "user", channel: "web", external_message_id: a.clientId }] });
+  await loading;
+  assert.match(bar.innerHTML, /乙的原文/);
+  assert.doesNotMatch(bar.innerHTML, /甲的/);
+  assert.deepEqual(JSON.parse(storage.get(textKey)!), [a, b]);
+  click("drop", b.clientId);
+  assert.deepEqual(JSON.parse(storage.get(textKey)!), [a]);
+  await open("s");
+  assert.match(bar.innerHTML, /甲的补充/);
+  click("resend", a.clientId);
+  assert.equal(input.value, a.text);
+  assert.equal(storage.has(textKey), false);
+  assert.equal(app.unsentNudges[0].messageId, nudge.messageId);
+  assert.equal(app.chatWS.sent.length, 1);
+});
+
+test("普通文字即时发送失败保留原文，明确拒收不覆盖后写内容，禁用存储仍可在本页取回", async () => {
+  const storage = new Map<string, string>();
+  const page = await chatPage(storage);
+  const { app, send, emit, input, bar, click } = page;
+  app.state.chatBusy = false;
+  const original = "  第一行\n第二行  ";
+  app.chatWS.send = () => { throw Error("offline"); };
+  send(original);
+  assert.equal(input.value, original);
+  assert.equal(app.state.chatBusy, false);
+  assert.equal(storage.size, 0);
+  app.connect("chat");
+  send(original);
+  emit({ type: "error", entered: false, error: "拒收" });
+  assert.equal(input.value, original);
+  assert.equal(storage.size, 0);
+  storage.set = () => { throw Error("quota"); };
+  const first = send(original);
+  input.value = "后写";
+  emit({ type: "error", entered: false, error: "拒收" });
+  assert.equal(input.value, "后写");
+  assert.match(bar.innerHTML, /刷新前请处理/);
+  assert.match(app.switchLoss().join(""), /待确认文字/);
+  input.value = "";
+  click("resend", first.clientMessageId);
+  assert.equal(input.value, original);
+  assert.equal(app.chatWS.sent.length, 2);
+});
 
 test("out-of-order or late rejections recover the exact supplement even with a newer draft", async () => {
   const { app, nodes, send, emit } = await chatPage();

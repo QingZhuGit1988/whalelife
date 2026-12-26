@@ -89,6 +89,7 @@ function plainText(text) {
 
 class ConsoleApp {
   nudges = this.readNudges();
+  pendingTexts = this.readPendingTexts();
   content = $("content");
   chatWS = null;
   logWS = null;
@@ -609,6 +610,7 @@ class ConsoleApp {
       if (message.role === "assistant" && reasoningById.has(message.id)) message.reasoning = reasoningById.get(message.id);
     }
     this.reconcilePendingAttachments(id, page.items);
+    this.reconcilePendingTexts(id, this.state.messages);
     this.reconcileNudges(id, this.state.messages);
     this.renderPendingImages();
 
@@ -1345,7 +1347,7 @@ class ConsoleApp {
       if (kind === "logs") this.state.logs = [];
       this.updateConnection();
       if (kind === "chat" && attempt > 0 &&
-          (this.state.pendingAttachmentsBySession?.[this.state.session] || this.unsentNudges.length))
+          (this.state.pendingAttachmentsBySession?.[this.state.session] || this.unsentNudges.length || this.unsentTexts.length))
         this.syncView();
       if (this.state.page === "chat") this.updateChatControls();
       if (this.state.page === "logs") this.render();
@@ -1431,7 +1433,8 @@ class ConsoleApp {
           const sid = sent?.session || this.state.session;
           if (this.state.sessionNotice) delete this.state.sessionNotice[sid];
           // 回执必须对应待确认的那次发送。
-          if (sent?.clientId && data.clientMessageId === sent.clientId) {
+          if (sent?.clientId && data.clientMessageId === sent.clientId && (data.session == null || data.session === sid)) {
+            this.forgetPendingText(sid, sent.clientId);
             const rounds = this.state.pendingAttachmentsBySession[sid] || [];
             if (rounds.some((entry) => entry.clientId === sent.clientId)) {
               this.clearPendingAttachments(sid, sent.clientId);
@@ -1446,20 +1449,22 @@ class ConsoleApp {
           // 已经跑过。这时再撤气泡回填，等于让用户顺手把同一条再发一遍。勘 2026-12-08
           const sid = pending?.session || this.state.session;
           this.rememberPendingAttachments(pending);
-          // 输入框里已经有字的话，"文字请从上面复制"这句就是废话；
-          // 纯图消息根本没有文字可复制，两种情况都不提。勘 2026-12-09
+          // 已经进入会话但历史还可能没写完。重读后本地气泡可能不在，不能只让用户复制气泡。
           const textNote =
             data.entered && (pending?.text || "").trim() && !($("chat-input")?.value || this.state.chatDraft || "").trim()
-              ? "；这条已经送进去了，别急着再发，文字请从上面那条气泡里复制"
+              ? "；这条已经交给会话处理，请先核对历史，不要重复发送"
               : "";
-          if (!data.entered) {
+          if (data.entered === false && sid === this.state.session && (data.session == null || data.session === sid) &&
+              (data.clientMessageId == null || data.clientMessageId === pending?.clientId)) {
             // 确认真没发出去：撤掉乐观上屏的气泡，把原文放回输入框，省得重打一遍
             if (pending && this.state.messages[pending.index]?.role === "user")
               this.state.messages.splice(pending.index, 1);
             const box = $("chat-input");
-            if (pending && !(box?.value || this.state.chatDraft || "").trim()) {
-              if (box) box.value = pending.text;
-              this.state.chatDraft = pending.text;
+            if (pending && !(box?.value || this.state.chatDraft) && !this.hasUnsentImages()) {
+              const original = this.unsentTexts.find(item => item.clientId === pending.clientId)?.text ?? pending.text;
+              if (box) box.value = original;
+              this.state.chatDraft = original;
+              this.forgetPendingText(sid, pending.clientId);
             }
           }
           this.state.messages.push({ role: "error", text: data.error + textNote });
@@ -1518,6 +1523,7 @@ class ConsoleApp {
     this.authenticated = false;
     this.packageMonitor?.dispose();
     this.markUnconfirmedNudges();
+    this.pendingSend = null;
     this.reply = null;
     this.turn = null;
     this.state.chatBusy = false;
@@ -1590,6 +1596,7 @@ class ConsoleApp {
     }
     if (this.pendingAttachmentsAtRisk()) items.push("只在当前页面可恢复的待确认附件");
     if (this.pendingNudgesAtRisk()) items.push("待确认的补充消息");
+    if (this.textSaveFailed && this.pendingTexts?.length) items.push("只在当前页面可找回的待确认文字");
     const drafts = this.state.personaDrafts || {};
     // 只有实际输入了内容的新建草稿才提示，空白新建不误报。
     const hasDirtyDraft = Object.entries(drafts).some(([key, draft]) => {
@@ -1812,7 +1819,8 @@ class ConsoleApp {
     };
   }
   sendMessage() {
-    const text = ($("chat-input")?.value || "").trim();
+    const original = $("chat-input")?.value || "";
+    const text = original.trim();
     const session = this.state.session;
     if (this.sessionFollowPaused)
       return this.toast("其他窗口已切换会话，请先到「使用配置」切回原会话，或移除图片后刷新。", true);
@@ -1844,12 +1852,26 @@ class ConsoleApp {
       return;
     }
     const clientId = "web_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    try {
+      this.chatWS.send(JSON.stringify({
+        session,
+        expectedSession: session,
+        clientMessageId: clientId,
+        text,
+        persona: this.state.status.persona,
+        ...(images.length
+          ? { images: images.map((image) => ({ mimeType: image.mimeType, data: image.dataUrl.slice(image.dataUrl.indexOf(",") + 1) })) }
+          : {}),
+      }));
+    } catch {
+      return this.toast("消息未发出，原文和图片仍在输入区。", true);
+    }
     this.state.messages.push({ role: "user", text, images: images.map((image) => image.dataUrl) });
     // 记下这一条，服务端没接住时好把原文放回输入框
     this.pendingSend = { text, images, index: this.state.messages.length - 1, session: this.state.session, clientId };
-    // 必修 4：图文发出后立即落盘为待确认保护候选（不额外发消息）；收到 done 或历史对账命中 clientId 时自动清除。
-    // 未确认期间换版若存储完整可直接恢复，若存储失败则提示可取消并在待确认栏保留图片。
-    this.rememberPendingAttachments(this.pendingSend);
+    // 不能等到断线才保存，刷新或换版时可能没有关闭回调。
+    if (images.length) this.rememberPendingAttachments(this.pendingSend);
+    else this.savePendingTexts([...(this.pendingTexts || []), { session, clientId, text: original }]);
     this.state.chatBusy = true;
     this.state.chatDraft = "";
     this.state.pendingImages = [];
@@ -1857,18 +1879,6 @@ class ConsoleApp {
     $("chat-input").value = "";
     this.renderPendingImages();
     this.replyPersonaName = this.state.status.personaName;
-    this.chatWS.send(
-      JSON.stringify({
-        session: this.state.session,
-        expectedSession: this.state.session,
-        clientMessageId: clientId,
-        text,
-        persona: this.state.status.persona,
-        ...(images.length
-          ? { images: images.map((image) => ({ mimeType: image.mimeType, data: image.dataUrl.slice(image.dataUrl.indexOf(",") + 1) })) }
-          : {}),
-      }),
-    );
     this.updateChatControls();
     this.renderMessages();
   }
@@ -2142,6 +2152,7 @@ class ConsoleApp {
         hasMore: page.hasMore,
       };
       const rows = messageRows(page.items, page.positions);
+      this.reconcilePendingTexts(id, rows);
       this.reconcileNudges(id, rows);
       if (this.reconcilePendingAttachments(id, page.items)) this.renderPendingAttachments();
       // 只有拉到顶（start 0）才敢说「前面没有更早的了」，这时已加载的轮序就是全会话轮序。
@@ -2188,6 +2199,47 @@ class ConsoleApp {
     else node.append(text);
     if (nearBottom) box.scrollTop = box.scrollHeight;
     this.syncRail();
+  }
+  // 两版只在当前标签页暂存未确认的普通文字，不占附件名额，也不接收补充的回执。
+  readPendingTexts() {
+    try {
+      const items = JSON.parse(sessionStorage.getItem("whalelife.pendingTexts") || "[]");
+      const seen = new Set();
+      const result = [];
+      for (const item of items) {
+        if (typeof item?.session !== "string" || !item.session || typeof item.text !== "string" || !item.text.trim() ||
+            typeof item.clientId !== "string" || !/^web_[A-Za-z0-9_-]{4,40}$/.test(item.clientId)) continue;
+        const key = item.session + ":" + item.clientId;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        result.push({ session: item.session, clientId: item.clientId, text: item.text });
+      }
+      return result;
+    } catch { return []; }
+  }
+  savePendingTexts(list) {
+    this.pendingTexts = list;
+    try {
+      if (list.length) sessionStorage.setItem("whalelife.pendingTexts", JSON.stringify(list));
+      else sessionStorage.removeItem("whalelife.pendingTexts");
+      this.textSaveFailed = false;
+    } catch { this.textSaveFailed = true; }
+  }
+  get unsentTexts() {
+    return (this.pendingTexts || []).filter(item => item.session === this.state.session &&
+      !(item.session === this.pendingSend?.session && item.clientId === this.pendingSend.clientId));
+  }
+  forgetPendingText(session, clientId) {
+    if (!this.pendingTexts?.length) return;
+    const left = this.pendingTexts.filter(item => item.session !== session || item.clientId !== clientId);
+    if (left.length !== this.pendingTexts.length) this.savePendingTexts(left);
+  }
+  reconcilePendingTexts(session, rows) {
+    if (!this.pendingTexts?.length) return;
+    const ids = new Set(rows.filter(row => row.role === "user" && row.originChannel === "web" &&
+      (row.session == null || row.session === session)).map(row => row.external_message_id));
+    const left = this.pendingTexts.filter(item => item.session !== session || !ids.has(item.clientId));
+    if (left.length !== this.pendingTexts.length) this.savePendingTexts(left);
   }
   // 回执只有 messageId。保留每条补充发出时的会话，不能从回执到达时的页面推断。
   readNudges() {
@@ -2278,22 +2330,26 @@ class ConsoleApp {
     // 页面没渲染这一块，或者和消息容器是同一个节点（桩环境里常见），就别碰它，
     // 否则清空自己就等于把正文一起擦了。
     if (!bar || bar === $("messages")) return;
-    const list = this.unsentNudges;
-    if (!list.length) {
+    const texts = this.unsentTexts;
+    const list = [...texts, ...this.unsentNudges];
+    const textWarning = this.textSaveFailed && this.pendingTexts?.some(item => item.session === this.state.session);
+    if (!list.length && !textWarning) {
       bar.hidden = true;
       bar.innerHTML = "";
       return;
     }
     bar.hidden = false;
+    bar.dataset.session = this.state.session;
     bar.innerHTML =
+      (textWarning ? '<span role="alert">待确认文字仅在当前页面保留，刷新前请处理。</span>' : "") +
       (this.nudgeSaveFailed ? '<span role="alert">补充仅在当前页面保留，刷新前请处理。</span>' : "") +
       list
         .map(
           (item) =>
-            `<span class="nudge-unsent-item" title="${e(item.text)}"><span class="nudge-unsent-label">${item.status === "failed" ? "未送达" : "待确认，请先核对记录"}</span>` +
+            `<span class="nudge-unsent-item" title="${e(item.text)}"><span class="nudge-unsent-label">${item.clientId ? "文字待确认，请先核对记录" : item.status === "failed" ? "未送达" : "待确认，请先核对记录"}</span>` +
             e(item.text.length > 24 ? item.text.slice(0, 24) + "…" : item.text) +
-            `<button type="button" class="btn small" data-nudge-resend="${e(item.messageId)}">取回</button>` +
-            `<button type="button" class="btn small" data-nudge-drop="${e(item.messageId)}">丢弃</button></span>`,
+            `<button type="button" class="btn small" data-nudge-resend="${e(item.clientId || item.messageId)}">取回</button>` +
+            `<button type="button" class="btn small" data-nudge-drop="${e(item.clientId || item.messageId)}">丢弃</button></span>`,
         )
         .join("");
     if (bar.dataset.bound) return;
@@ -2303,17 +2359,19 @@ class ConsoleApp {
       const drop = event.target.closest("[data-nudge-drop]");
       if (!resend && !drop) return;
       const id = (resend || drop).dataset[resend ? "nudgeResend" : "nudgeDrop"];
-      const item = this.unsentNudges.find(entry => entry.messageId === id);
-      if (!item || this.sessionChanging) return;
+      const item = this.unsentTexts.find(entry => entry.clientId === id) || this.unsentNudges.find(entry => entry.messageId === id);
+      if (!item || this.sessionChanging || bar !== $("nudge-unsent") || item.session !== bar.dataset.session) return;
       if (resend) {
         const box = $("chat-input");
         if (!box) return;
-        if (box.value || this.composerImages().length) return this.toast("请先处理输入框中的草稿或图片", true);
+        if (item.clientId && this.state.chatBusy) return this.toast("请等本轮结束后再取回文字", true);
+        if (box.value || this.hasUnsentImages()) return this.toast("请先处理输入框中的草稿或图片", true);
         box.value = item.text;
         this.state.chatDraft = item.text;
         box.focus();
       }
-      this.forgetNudge(item);
+      if (item.clientId) this.forgetPendingText(item.session, item.clientId);
+      else this.forgetNudge(item);
       this.renderUnsentNudges();
     });
   }

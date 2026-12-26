@@ -36,6 +36,33 @@ export const PENDING_SHARED_KEY = 'pending-attachments'
 export const PENDING_LEGACY_NEW_KEY = 'whalelife.pending-attachments'
 const PENDING_CLIENT_ID = /^web_[A-Za-z0-9_-]{4,40}$/
 
+// 普通文字单独暂存。两版共用同一格式，不占附件名额，不接受补充回执。
+export const PENDING_TEXT_KEY = 'whalelife.pendingTexts'
+export interface PendingText { session: string; clientId: string; text: string }
+export const sessionTextMemory: { list?: PendingText[]; saveFailed: boolean } = { saveFailed: false }
+
+export function parsePendingTexts(raw: string | null): PendingText[] {
+  try {
+    const rows = JSON.parse(raw || '[]')
+    const seen = new Set<string>()
+    const result: PendingText[] = []
+    for (const row of rows) {
+      if (typeof row?.session !== 'string' || !row.session || typeof row.text !== 'string' || !row.text.trim() ||
+          typeof row.clientId !== 'string' || !PENDING_CLIENT_ID.test(row.clientId)) continue
+      const key = row.session + ':' + row.clientId
+      if (seen.has(key)) continue
+      seen.add(key)
+      result.push({ session: row.session, clientId: row.clientId, text: row.text })
+    }
+    return result
+  } catch { return [] }
+}
+
+export function reconcilePendingTexts(list: PendingText[], session: string, ids: Set<string>): PendingText[] {
+  const remaining = list.filter(item => item.session !== session || !ids.has(item.clientId))
+  return remaining.length === list.length ? list : remaining
+}
+
 export interface StoredPendingImage {
   id?: string
   name?: string
@@ -425,9 +452,9 @@ export function clearPendingRound(state: PendingRounds, session: string, clientI
  * 对齐主干 core/ui/app.js 的 reconcilePendingAttachments：
  * - 必须是 type === 'message' 且 role === 'user' 的完整消息行（缺 type/role 不确认）；
  * - 明确标注的 session 必须与当前会话一致，明确标注的 channel / origin.channel 必须是 'web'；
- * - 缺少 session 或渠道标记的旧历史仍可确认。
+ * - 缺少 session 的旧历史仍可确认。附件允许缺少来源，普通文字要求明确的网页来源。
  */
-export function landedExternalIds(items: unknown, session?: string): Set<string> {
+export function landedExternalIds(items: unknown, session?: string, requireWeb = false): Set<string> {
   const landed = new Set<string>()
   if (!Array.isArray(items)) return landed
   for (const item of items) {
@@ -447,6 +474,7 @@ export function landedExternalIds(items: unknown, session?: string): Set<string>
     const channel = row.channel
     if (channel != null && channel !== 'web') continue
     if (originChannel != null && originChannel !== 'web') continue
+    if (requireWeb && (originChannel ?? channel) !== 'web') continue
     landed.add(row.external_message_id)
   }
   return landed

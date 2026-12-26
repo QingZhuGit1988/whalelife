@@ -19,6 +19,7 @@ import {
   bindOverview,
   renderBindings,
   bindBindings,
+  refreshBindingSession,
   renderPlugins,
   bindPlugins,
   renderChat,
@@ -1150,7 +1151,7 @@ class ConsoleApp {
    * 切回窗口时和服务端对一下当前会话：别的窗口换过了就跟着换，
    * 否则这一窗还在往旧会话里发，服务端只会一直拒。
    */
-  async reconcileSession() {
+  async reconcileSession(imageError) {
     if (!this.state.session || this.state.chatBusy || this.sessionChanging) return;
     const sequence = this.sessionSync;
     let current = null;
@@ -1168,7 +1169,8 @@ class ConsoleApp {
     await this.syncSession({ id: current }, { adopt: true });
     if (this.state.session !== current) return;
     if (this.state.page === "chat") this.render();
-    this.toast("其他窗口已切换会话，这里已跟着换过来");
+    const notice = "其他窗口已切换会话，这里已跟着换过来";
+    this.toast(imageError ? imageError.message + "。 " + notice : notice, !!imageError);
   }
   async reload() {
     const button = $("refresh");
@@ -1530,6 +1532,15 @@ class ConsoleApp {
   hasUnsentImages() {
     return this.composerImages().length > 0 || this.state.decodingBySession?.[this.state.session] > 0;
   }
+  async resumeAfterImages(imageError) {
+    if (!this.sessionFollowPaused || this.hasUnsentImages()) return;
+    try {
+      await this.reconcileSession(imageError);
+      if (!this.sessionFollowPaused && this.state.page === "bindings") refreshBindingSession(this);
+    } catch (error) {
+      this.toast(error.message, true);
+    }
+  }
   // 换版会整页跳转。待确认的附件、补充消息和后来写的草稿可能同时丢失，逐项提示。
   switchLoss() {
     const items = [];
@@ -1865,6 +1876,7 @@ class ConsoleApp {
     if (failed) this.toast(failed.message, true);
     else if (skipped) this.toast("一次最多发送 4 张图片", true);
     this.renderPendingImages();
+    await this.resumeAfterImages(failed);
   }
   renderPendingImages() {
     const strip = $("composer-images");
@@ -1883,8 +1895,7 @@ class ConsoleApp {
       button.onclick = () => {
         this.state.pendingImages.splice(Number(button.dataset.drop), 1);
         this.renderPendingImages();
-        if (this.sessionFollowPaused && !this.hasUnsentImages())
-          this.reconcileSession().catch(error => this.toast(error.message, true));
+        void this.resumeAfterImages();
       };
     });
   }

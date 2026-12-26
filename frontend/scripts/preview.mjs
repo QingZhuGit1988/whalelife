@@ -8,7 +8,7 @@ import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { consoleAssets } from './console-assets.mjs'
+import { consoleAssets } from './console-files.mjs'
 
 const dist = fileURLToPath(new URL('../../core/ui/', import.meta.url))
 const port = Number(process.env.PORT || 4180)

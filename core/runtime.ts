@@ -15,6 +15,7 @@ import { PluginState, validPluginId } from "./plugin-state.ts";
 import { PackageProgress } from "./package-progress.ts";
 import { PluginEvents } from "./plugin-events.ts";
 import { PluginProcess, pluginRuntimeOptions, type PluginRuntimeOptions } from "./plugin-process.ts";
+import { DeferredSyncReply } from "./plugin-rpc.ts";
 import { PluginHibernation, PluginWakeQueue, normalizeHibernation, hibernationFromRuntime, effectiveIdleMinutes, pluginHibernationDeclaration, type HibernationSettings } from "./plugin-hibernation.ts";
 import { assertPluginCompatibility, PLUGIN_API_VERSION } from "./plugin-compatibility.ts";
 import { OptionalServices } from "./optional-services.ts";
@@ -23,6 +24,11 @@ import { normalizeModelPreset } from "./model-config.ts";
 import type { MarketplaceAPI, ModelPreset, ModelPresetsAPI } from "./plugin-api.ts";
 
 type MarketplaceHost = { plugin(id: string, signal: AbortSignal): MarketplaceAPI };
+type ConfigWrites = {
+  tail?: Promise<void>;
+  replacing?: { owner: AbortSignal; readers: Set<() => void> };
+};
+const configKey = (target: string) => process.platform === "win32" ? target.toLowerCase() : target;
 
 export class Runtime {
   readonly personaTransfers = new PersonaTransferRegistry();
@@ -36,7 +42,7 @@ export class Runtime {
   events: PluginEvents;
   private actions: Promise<unknown> = Promise.resolve();
   private readonly loadingPaths = new Map<string, Promise<any>>();
-  private readonly configWrites = new Map<string, Promise<void>>();
+  private readonly configWrites = new Map<string, ConfigWrites>();
   private closing = false;
   private managementLifetime = new AbortController();
   get packageSignal() { return this.managementLifetime.signal; }
@@ -518,9 +524,25 @@ export class Runtime {
         }
         return value;
       };
-      const config: any = (file = manifest.config ?? "config.json") => {
-        alive();
-        const target = configPath(file);
+      // Only an atomic replacement already in progress can outlive its worker.
+      // A queued save from the new worker must not hide that replacement.
+      const pendingConfig = (target: string) => {
+        const active = this.configWrites.get(configKey(target))?.replacing;
+        if (!active || active.owner === (generation?.signal ?? controller.signal)) return;
+        const signal = generation ? AbortSignal.any([controller.signal, generation.signal]) : controller.signal;
+        return new Promise<void>((resolve, reject) => {
+          const done = () => {
+            active.readers.delete(done);
+            signal.removeEventListener("abort", done);
+            if (signal.aborted) reject(signal.reason);
+            else resolve();
+          };
+          signal.throwIfAborted();
+          active.readers.add(done);
+          signal.addEventListener("abort", done, { once: true });
+        });
+      };
+      const readConfigSync = (target: string) => {
         try {
           return JSON.parse(requireRead(target));
         } catch (error: any) {
@@ -528,6 +550,13 @@ export class Runtime {
             this.logger.warn("插件配置损坏，使用默认值", { id, error });
           return {};
         }
+      };
+      const config: any = (file = manifest.config ?? "config.json") => {
+        alive();
+        const target = configPath(file);
+        const pending = isolated && pendingConfig(target);
+        if (pending) return new DeferredSyncReply(pending.then(() => readConfigSync(target)));
+        return readConfigSync(target);
       };
       const configPath = (file: string) => {
         const base = join(dir ?? join(this.root, "config"), "data");
@@ -547,9 +576,15 @@ export class Runtime {
       };
       config.read = async (file = manifest.config ?? "config.json") => {
         alive();
+        const worker = generation?.signal;
         try {
-          return JSON.parse(await readFile(configPath(file), "utf8"));
+          const target = configPath(file);
+          const pending = pendingConfig(target);
+          if (pending) await pending;
+          return JSON.parse(await readFile(target, "utf8"));
         } catch (error: any) {
+          alive();
+          worker?.throwIfAborted();
           if (error.code !== "ENOENT")
             this.logger.warn("插件配置损坏，使用默认值", { id, error });
           return {};
@@ -559,9 +594,10 @@ export class Runtime {
         alive();
         record.hibernator?.startupAction();
         const target = configPath(file);
-        const key = process.platform === "win32" ? target.toLowerCase() : target;
+        const key = configKey(target);
         const data = JSON.stringify(value, null, 2);
         const worker = generation?.signal;
+        const queue: ConfigWrites = this.configWrites.get(key) ?? {};
         // A host-side rename (including its retries) can outlive the worker.
         // Order saves to this file across reloads without holding up stop or other files.
         const save = async () => {
@@ -570,13 +606,20 @@ export class Runtime {
           await mkdir(join(target, ".."), { recursive: true });
           alive();
           worker?.throwIfAborted();
-          await atomic(target, data);
+          const readers = new Set<() => void>();
+          queue.replacing = { owner: worker ?? controller.signal, readers };
+          try { await atomic(target, data); }
+          finally {
+            queue.replacing = undefined;
+            // Success or failure: let the new worker read the actual file.
+            for (const done of readers) done();
+          }
         };
-        const previous = this.configWrites.get(key);
-        const write = previous ? previous.then(save, save) : save();
-        this.configWrites.set(key, write);
+        const write = queue.tail ? queue.tail.then(save, save) : save();
+        queue.tail = write;
+        this.configWrites.set(key, queue);
         try { await write; }
-        finally { if (this.configWrites.get(key) === write) this.configWrites.delete(key); }
+        finally { if (queue.tail === write) this.configWrites.delete(key); }
       };
       // Each instance owns its entries, even across reloads of the same plugin ID.
       const modelPresets: ModelPresetsAPI = {
@@ -668,10 +711,14 @@ export class Runtime {
               }
             }
             if (!target) throw Error("无法确定子插件目录，请导出 id");
+            alive(); // A delayed module must not register on a replacement parent.
             const child = await this.loadPath(id + "/" + target);
             return { id: child.id, status: child.status, error: child.error };
           });
-          record.pending.push(task);
+          // A task can reject before apply returns. Observe it immediately, but
+          // keep the original rejection for the caller and the startup wait.
+          void task.catch(() => {});
+          if (record.status === "loading") record.pending.push(task);
           return task;
         },
       };
@@ -826,6 +873,7 @@ export class Runtime {
         fail(error);
         controller.abort(error);
       } finally {
+        record.pending.length = 0;
         finish();
       }
     });

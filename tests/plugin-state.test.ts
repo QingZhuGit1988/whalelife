@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Runtime } from "../core/runtime.ts";
 import { PluginProcess } from "../core/plugin-process.ts";
+import { PluginRPC } from "../core/plugin-rpc.ts";
 import type { Context } from "../core/context.ts";
 import { boot } from "../core/index.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
@@ -177,6 +178,75 @@ test("starting a child during disabled discovery takes effect on the first reque
   } finally { resume.release(); }
 });
 
+for (const outcome of ["success", "failure", "stop"]) {
+  test(`startup config reads wait for the previous worker's atomic replacement: ${outcome}`, { timeout: 20000 }, async t => {
+    const entered = barrier(), resume = barrier(), reading = barrier(), finished = barrier();
+    t.after(resume.release);
+    const { runtime, plugin, pids } = await childFixture(t, async () => {
+      // The worker has read another file. Its next call is the synchronous
+      // config read. Wait for dispatch without racing a timer or the filesystem.
+      const receive = PluginRPC.prototype.receive;
+      t.mock.method(PluginRPC.prototype, "receive", function (this: PluginRPC, packet: any) {
+        receive.call(this, packet);
+        if (packet.operation === "apply") reading.release();
+      });
+      return true;
+    });
+    const dir = await plugin("writer", `
+      await ctx.config.save("pref.json", { value: "confirmed" });
+      await ctx.config.save("other.json", { value: "other" });
+      ctx.on("memory/updated", () => ctx.config.save("pref.json", { value: "pending" }));
+    `);
+    await runtime.scan();
+    const old = runtime.records.get("writer");
+    const target = join(dir, "data", "pref.json");
+    const { rename } = fs;
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+    t.mock.method(fs, "rename", async (from: string, to: string) => {
+      if (to !== target) return rename(from, to);
+      entered.release();
+      await resume.ready;
+      try {
+        if (outcome === "failure") throw Error("replacement failed");
+        await rename(from, to);
+      } finally { finished.release(); }
+    });
+    syncBuiltinESMExports();
+    runtime.events.emit("memory/updated", { session: "old" });
+    await Promise.race([entered.ready, runtime.events.drain().then(() => assert.fail("expected old save"))]);
+    try {
+      await plugin("writer", `
+        if (${outcome === "stop"}) void ctx.config.save("pref.json", { value: "queued" }).catch(() => {});
+        const pending = ctx.config.read("./pref.json");
+        if (ctx.config("other.json").value !== "other" || (await ctx.config.read("other.json")).value !== "other")
+          throw Error("unrelated file");
+        await probe.gate("reading");
+        const snapshot = ctx.config("pref.json");
+        if (snapshot instanceof Promise) throw Error("sync config returned a promise");
+        note(snapshot.value + ":" + (await pending).value);
+      `);
+      const reloading = runtime.action("writer", "reload");
+      await Promise.race([reading.ready, reloading.then(() => assert.fail("expected startup reads"))]);
+      const fresh = runtime.records.get("writer");
+      assert.equal(old.execution.dead, true);
+      if (outcome === "stop") {
+        // The queued write must not hide the old worker's in-flight rename.
+        const { readers } = (runtime as any).configWrites.values().next().value.replacing;
+        assert.equal(readers.size, 2);
+        await runtime.stop("writer");
+        assert.equal(fresh.execution.dead, true);
+        assert.equal(readers.size, 0, "a cancelled read must detach before the rename finishes");
+      }
+      resume.release();
+      await Promise.all([reloading, finished.ready, runtime.events.drain()]);
+      const expected = outcome === "failure" ? "confirmed" : "pending";
+      assert.deepEqual(JSON.parse(await readFile(target, "utf8")), { value: expected });
+      assert.equal(fresh.status, outcome === "stop" ? "stopped" : "active", fresh.error);
+      assert.deepEqual(pids(expected + ":" + expected), outcome === "stop" ? [] : [fresh.execution.pid]);
+    } finally { resume.release(); }
+  });
+}
+
 test("a config replacement retry from an exited worker cannot overwrite its replacement's save", { timeout: 20000 }, async t => {
   const entered = barrier(), resume = barrier(), independent = barrier(), replaced = barrier();
   t.after(resume.release);
@@ -269,6 +339,9 @@ test("a failed config save leaves queued writes subject to their own instance li
   const failed = assert.rejects(old.save("pref.json", { value: "first" }), /write failed/);
   try {
     await entered.ready;
+    // Reading without awaiting this worker's own save still sees the last disk state.
+    assert.deepEqual(old("pref.json"), {});
+    assert.deepEqual(await old.read("pref.json"), {});
     const cancelled = assert.rejects(old.save("./pref.json", { value: "queued" }), /停用/);
     await runtime.stop("writer");
     const fresh = await writer();
@@ -280,6 +353,63 @@ test("a failed config save leaves queued writes subject to their own instance li
     await fresh.save("pref.json", { value: "normal" });
     assert.deepEqual(fresh("pref.json"), { value: "normal" });
   } finally { resume.release(); }
+});
+
+test("startup waits for unawaited child registration and then releases the task", { timeout: 20000 }, async t => {
+  const entered = barrier(), resume = barrier();
+  t.after(resume.release);
+  const { runtime, plugin } = await childFixture(t, async () => {
+    entered.release();
+    await resume.ready;
+    return true;
+  });
+  await plugin("parent/child", 'await probe.gate("child");');
+  // No parent directory scan to mask a missing wait for ctx.plugin().
+  const starting = runtime.load("parent", {}, (ctx: Context) => {
+    void ctx.plugin({ id: "child", apply() {} });
+  });
+  try {
+    await Promise.race([entered.ready, starting.then(() => assert.fail("parent finished before the child"))]);
+    assert.equal(runtime.records.get("parent/child").status, "loading");
+  } finally { resume.release(); }
+  const parent = await starting;
+  assert.equal(parent.status, "active", parent.error);
+  assert.equal(runtime.records.get("parent/child").status, "active");
+  assert.equal(parent.pending.length, 0);
+});
+
+test("early child registration rejection fails startup and runtime rejection reaches the caller", async t => {
+  const { runtime } = await childFixture(t);
+  const failed = await runtime.load("parent", {}, async (ctx: Context) => {
+    void ctx.plugin(Promise.reject(Error("bad child module")));
+    // Let the rejection occur before apply returns and the host joins startup tasks.
+    await new Promise<void>(resolve => setImmediate(resolve));
+  });
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error, "bad child module");
+  assert.equal(failed.pending.length, 0);
+  let register!: Context["plugin"];
+  const parent = await runtime.load("parent", {}, (ctx: Context) => { register = ctx.plugin; });
+  await assert.rejects(register(Promise.reject(Error("late rejection"))), /late rejection/);
+  assert.equal(parent.status, "active");
+  assert.equal(parent.pending.length, 0);
+});
+
+test("a delayed child module cannot register on a replacement parent", async t => {
+  const { runtime, plugin, processes } = await childFixture(t);
+  await plugin("parent/child", "");
+  const resume = barrier();
+  let register!: Context["plugin"];
+  const old = await runtime.load("parent", {}, (ctx: Context) => { register = ctx.plugin; });
+  const late = register(resume.ready.then(() => ({ id: "child", apply() {} })));
+  await runtime.stop("parent");
+  const fresh = await runtime.load("parent", {}, () => {});
+  resume.release();
+  await assert.rejects(late, /停用/);
+  assert.equal(old.pending.length, 0);
+  assert.equal(fresh.status, "active");
+  assert.equal(runtime.records.has("parent/child"), false);
+  assert.equal(processes.length, 0);
 });
 
 test("concurrent child registration owns one worker and one subscription through stop and reload", async t => {

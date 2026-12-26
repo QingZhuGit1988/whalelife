@@ -447,6 +447,27 @@ test("a parent managing its children stays resident; a child sleeps by its own o
   assert.equal(snapshot("parent/child").state, "running");
 });
 
+test("repeated child registration after startup neither retains tasks nor wakes the sleeping child", async t => {
+  const { runtime, snapshot, idle, tools, trace } = await fixture(t, [
+    { id: "parent", setup: tool("discover_child", `
+      const results = await Promise.all(Array.from({ length: 25 }, () => ctx.plugin({ id: "child" })));
+      return results.filter(row => row.id === "parent/child" && row.status === "active").length;
+    `) },
+    { id: "parent/child", setup: tool("child_ping") },
+  ]);
+  await idle();
+  const parent = runtime.records.get("parent");
+  for (let i = 0; i < 4; i++) {
+    assert.equal((await tools.call("discover_child", {}, full)).result, 25);
+    assert.equal(parent.pending.length, 0);
+    assert.equal(snapshot("parent/child").state, "sleeping");
+  }
+  assert.deepEqual(await trace("parent/child"), ["start"]);
+  assert.ok((await tools.call("child_ping", {}, full)).ok);
+  await runtime.action("parent", "stop");
+  assert.equal(parent.pending.length, 0);
+});
+
 test("a startup config write pins the plugin, and a newly introduced write is refused on wake", async t => {
   const save = 'await ctx.config.save("config.json", { value: "startup" });';
   const { snapshot, runtime, data, idle, tools, trace } = await fixture(t, [

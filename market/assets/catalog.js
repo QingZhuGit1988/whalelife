@@ -1253,16 +1253,46 @@ window.WHALELIFE_CATALOG = {
     {
       "id": "voice-gsv",
       "name": "嗓子 · GSV",
-      "version": "0.8.13",
+      "version": "0.8.22",
       "author": "SSSSmallSlimeSmile",
       "description": "使用 GSV.CPP 合成中文语音，支持本地引擎、参考音和朗读。需按说明安装完整引擎并配置音色。",
       "repository": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-voice-gsv",
-      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-voice-gsv/blob/5f19a166331baf52015da218a9c8352d5cb5a2bb/README.md",
+      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-voice-gsv/blob/1e7c0290f9c479ff1ac5ef7eb810c3dd36456dcc/README.md",
       "feedback": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-voice-gsv/issues",
       "dependencies": [],
       "collected": "2026-12-04",
       "stars": 0,
       "verifiedReleases": [
+        {
+          "version": "0.8.22",
+          "hostRange": "0.1.26",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-voice-gsv/releases/download/v0.8.22/voice-gsv-0.8.22.wlpkg.gz",
+          "sizeBytes": 622808,
+          "sha256": "0f05ee7ba3fd624035c2c5493ebdf4195b635ad9ea25315c16fcf2cb81a38712",
+          "dependencies": {}
+        },
+        {
+          "version": "0.8.22",
+          "hostRange": "0.1.26",
+          "platform": "linux",
+          "arch": "x64",
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-voice-gsv/releases/download/v0.8.22/voice-gsv-0.8.22.wlpkg.gz",
+          "sizeBytes": 622808,
+          "sha256": "0f05ee7ba3fd624035c2c5493ebdf4195b635ad9ea25315c16fcf2cb81a38712",
+          "dependencies": {}
+        },
+        {
+          "version": "0.8.22",
+          "hostRange": "0.1.26",
+          "platform": "linux",
+          "arch": "arm64",
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-voice-gsv/releases/download/v0.8.22/voice-gsv-0.8.22.wlpkg.gz",
+          "sizeBytes": 622808,
+          "sha256": "0f05ee7ba3fd624035c2c5493ebdf4195b635ad9ea25315c16fcf2cb81a38712",
+          "dependencies": {}
+        },
         {
           "version": "0.8.13",
           "hostRange": "0.1.26",
@@ -2855,6 +2885,19 @@ window.WHALELIFE_CATALOG = {
       "stars": 0,
       "verifiedReleases": [
         {
+          "version": "0.3.25",
+          "hostRange": "0.1.26",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-community-voice-cover/releases/download/v0.3.25/voice-gsv-hub-0.3.25.wlpkg.gz",
+          "sizeBytes": 158630,
+          "sha256": "e6af8e296e9aaf6808637195f2f4ca3c397004824d4647ca8f399751c58a5df4",
+          "dependencies": {
+            "voice-gsv": "0.8.11"
+          },
+          "parentCompatibility": "minimum"
+        },
+        {
           "version": "0.3.15",
           "hostRange": "0.1.26",
           "platform": "win32",
@@ -2868,8 +2911,8 @@ window.WHALELIFE_CATALOG = {
           "parentCompatibility": "minimum"
         }
       ],
-      "version": "0.3.15",
-      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-community-voice-cover/blob/dde5248c31b0420f02dace7999c51d41fbb6d245/README.md"
+      "version": "0.3.25",
+      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-community-voice-cover/blob/55e094cffa388e57e59a6cb3c2e111f0fa086485/README.md"
     },
     {
       "id": "adventure",

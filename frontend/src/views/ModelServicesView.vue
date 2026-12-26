@@ -9,11 +9,6 @@ import Alert from '@/components/ui/Alert.vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Card from '@/components/ui/Card.vue'
-import CardContent from '@/components/ui/CardContent.vue'
-import CardDescription from '@/components/ui/CardDescription.vue'
-import CardFooter from '@/components/ui/CardFooter.vue'
-import CardHeader from '@/components/ui/CardHeader.vue'
-import CardTitle from '@/components/ui/CardTitle.vue'
 import Checkbox from '@/components/ui/Checkbox.vue'
 import ConfirmBar from '@/components/ui/ConfirmBar.vue'
 import Field from '@/components/ui/Field.vue'
@@ -32,6 +27,7 @@ import {
   clearReferences,
   emptyModel,
   emptyProvider,
+  groupProviderModels,
   normalizeReasoningCompatibility,
   personaDraft,
   reasoningCompatibilitySummary,
@@ -90,7 +86,7 @@ const loading = ref(true)
 const saving = ref(false)
 const error = ref('')
 const notice = ref('')
-const modelFilter = ref('')
+const selectedProviderKey = ref('')
 const purposeFilter = ref('')
 const refreshBlocked = ref(false)
 
@@ -242,34 +238,94 @@ watch(hasDraft, (pending) => {
   if (!pending) refreshBlocked.value = false
 })
 
-// 用途数只统计所选连接中的模型。正在编辑的卡片保留在界面上，不改变筛选统计。
-const purposeOptions = computed(() => {
-  const counts = new Map<string, number>()
-  let total = 0
-  for (const model of models.value) {
-    if (modelFilter.value && model.provider !== modelFilter.value) continue
-    total++
-    counts.set(model.type, (counts.get(model.type) ?? 0) + 1)
-  }
-  return [
-    { value: '', label: '全部', count: total },
-    ...MODEL_TYPES.map((type) => ({ value: type, label: typeLabels[type], count: counts.get(type) ?? 0 })),
-  ]
+// 选择使用稳定的界面键。模型的连接 ID 仍由原表单维护，切换视图不改草稿。
+const providerModels = computed(() => groupProviderModels(providers.value, models.value))
+// 改属尚未完成时，取消仍会恢复原连接。保留该 ID，避免中途新增连接误领模型。
+const modelReferences = computed(() => editingModelSnapshot.value
+  ? [...models.value, editingModelSnapshot.value]
+  : models.value)
+const activeProvider = computed(() => {
+  if (selectedProviderKey.value === 'unassigned' && providerModels.value.unassigned.length) return undefined
+  return providers.value.find((row) => row.uiKey === selectedProviderKey.value) ?? providers.value[0]
 })
-const filteredModels = computed(() => {
-  const provider = modelFilter.value
-  const purpose = purposeFilter.value
-  if (!provider && !purpose) return models.value
-  return models.value.filter((model) =>
-    model.uiKey === editingModelKey.value ||
-    ((!provider || model.provider === provider) && (!purpose || model.type === purpose))
-  )
+const currentModels = computed(() => {
+  const provider = activeProvider.value
+  return provider ? providerModels.value.groups.get(provider.id) ?? [] : providerModels.value.unassigned
 })
 
-function clearFilters() {
-  modelFilter.value = ''
-  purposeFilter.value = ''
+function selectProvider(key: string) {
+  if (key !== selectedProviderKey.value) {
+    purposeFilter.value = ''
+    deleteProviderKey.value = ''
+    deleteModelKey.value = ''
+  }
+  selectedProviderKey.value = key
 }
+
+function revealModel(model: ModelRow) {
+  selectProvider(providerForModel(model)?.uiKey ?? 'unassigned')
+  if (purposeFilter.value !== model.type) purposeFilter.value = ''
+}
+
+// 模型表单只有一份未解析的文本。换服务商可以原样返回，打开另一份表单前先保护无效输入。
+function canReplaceModelEditor() {
+  const current = models.value.find((model) => model.uiKey === editingModelKey.value)
+  if (!current || !currentModelTextProblem(current)) return true
+  revealModel(current)
+  error.value = '请先修正或取消当前模型表单中的无效输入。'
+  return false
+}
+
+function protocolLabel(protocol: string) {
+  if (protocol === 'openai-compatible') return 'OpenAI 兼容'
+  if (protocol === 'dashscope') return 'DashScope'
+  return protocol || '未设置协议'
+}
+
+function modelTitle(model: ModelRow) {
+  return model.name.trim() || model.model.trim() || '未命名模型'
+}
+
+const originalModels = computed(() => new Map(config.value?.models.map((row) => [row.id, row])))
+function modelChanged(model: ModelRow) {
+  const original = originalModels.value.get(model.id)
+  return !model.saved || !original ||
+    JSON.stringify(canonicalModel(modelForSubmission(model))) !== JSON.stringify(canonicalModel(original))
+}
+
+const pendingProviders = computed(() => {
+  const ids = new Set<string>()
+  for (const row of providers.value) {
+    if (row.pendingId !== undefined || !providerIsSavedUnchanged(row)) ids.add(row.id)
+  }
+  const savedIds = new Set<string>()
+  for (const row of models.value) {
+    if (row.saved) savedIds.add(row.id)
+    if (modelChanged(row) || (row.uiKey === editingModelKey.value && currentModelTextProblem(row))) {
+      ids.add(row.provider)
+      const previous = row.saved && originalModels.value.get(row.id)
+      if (previous) ids.add(previous.provider)
+    }
+  }
+  for (const original of originalModels.value.values()) {
+    if (!savedIds.has(original.id)) ids.add(original.provider)
+  }
+  return ids
+})
+
+// 用途数只统计当前服务商。该服务商正在编辑的模型保留在界面上。
+const purposeOptions = computed(() => {
+  const counts = new Map<string, number>()
+  for (const model of currentModels.value) counts.set(model.type, (counts.get(model.type) ?? 0) + 1)
+  return [
+    { value: '', label: '全部', count: currentModels.value.length },
+    ...MODEL_TYPES.filter((type) => counts.has(type) || type === purposeFilter.value || type === 'chat' || type === 'embedding')
+      .map((type) => ({ value: type, label: typeLabels[type], count: counts.get(type) ?? 0 })),
+  ]
+})
+const filteredModels = computed(() => currentModels.value.filter((model) =>
+  !purposeFilter.value || model.uiKey === editingModelKey.value || model.type === purposeFilter.value
+))
 
 function clearProviderEditorState() {
   editingProviderKey.value = ''
@@ -291,6 +347,7 @@ function clearModelEditorState() {
 }
 
 function applySnapshot(data: ConfigSnapshot) {
+  const selectedId = activeProvider.value?.id
   config.value = data
   providers.value = (Array.isArray(data?.providers) ? data.providers : []).map((provider) =>
     copyProvider(provider, nextKey(), true),
@@ -301,7 +358,8 @@ function applySnapshot(data: ConfigSnapshot) {
   bindings.value = { ...(data?.bindings ?? {}) }
   personaModels.value = personaDraft(data)
   baseline.value = canonicalState()
-  clearFilters()
+  selectProvider(providers.value.find((item) => item.id === selectedId)?.uiKey ?? providers.value[0]?.uiKey ?? 'unassigned')
+  purposeFilter.value = ''
   providerErrors.value = {}
   modelFormErrors.value = {}
   deleteProviderKey.value = ''
@@ -367,11 +425,6 @@ function providerForModel(model: ModelDraft) {
   return providers.value.find((provider) => provider.id === model.provider)
 }
 
-function providerLabel(id: string) {
-  const provider = providers.value.find((item) => item.id === id)
-  return provider ? provider.name || provider.id : id || '未选择连接'
-}
-
 const providerOptions = computed(() => providers.value.map((provider) => {
   const name = provider.name.trim() || provider.id
   return {
@@ -380,7 +433,6 @@ const providerOptions = computed(() => providers.value.map((provider) => {
     detail: name !== provider.id ? provider.id : '',
   }
 }))
-const filterOptions = computed(() => [{ value: '', label: '全部连接' }, ...providerOptions.value])
 
 function modelProviderOptions(model: ModelDraft) {
   if (providerForModel(model)) return providerOptions.value
@@ -402,13 +454,6 @@ function modelTypeOptions(current: string) {
 
 function isModelType(value: string) {
   return (MODEL_TYPES as readonly string[]).includes(value)
-}
-
-function parameterCount(model: ModelDraft) {
-  const parameters = model.parameters
-  return parameters && typeof parameters === 'object' && !Array.isArray(parameters)
-    ? Object.keys(parameters).length
-    : 0
 }
 
 function normalizedBaseUrl(value: string) {
@@ -437,6 +482,8 @@ function providerIdProblem(provider: ProviderRow, id: string) {
     return '连接 ID 需为 1–80 个字母、数字、点、短横线或下划线，且以字母或数字开头'
   if (providers.value.some((other) => other.uiKey !== provider.uiKey && other.id === id))
     return '连接 ID 不能重复'
+  if (id !== provider.id && modelReferences.value.some((model) => model.provider === id))
+    return '未关联模型仍在使用该 ID，请先修改模型的所属连接。'
   return ''
 }
 
@@ -510,12 +557,6 @@ function hasChatSettings(model: ModelDraft) {
     !!normalizeReasoningCompatibility(model.reasoning_compatibility)
 }
 
-function hasExtraSettings(model: ModelRow) {
-  return parameterCount(model) > 0 ||
-    (model.type === 'chat' && hasChatSettings(model)) ||
-    (model.type === 'embedding' && model.dimensions != null)
-}
-
 function purposeWarning(model: ModelRow) {
   if (!model.saved || !model.purposeEdited) return ''
   const original = config.value?.models.find((item) => item.id === model.id)
@@ -527,8 +568,8 @@ function purposeWarning(model: ModelRow) {
   return ''
 }
 
+const clearingKeys = computed(() => providers.value.filter((row) => row.clear_key).length)
 const hiddenSettingChanges = computed(() => {
-  if (!modelFilter.value && !purposeFilter.value) return 0
   const visible = new Set(filteredModels.value)
   return models.value.filter((model) =>
     !visible.has(model) && (purposeWarning(model) || (model.type === 'chat' && willClearReasoning(model)))
@@ -600,11 +641,7 @@ function providerIsSavedUnchanged(provider: ProviderRow) {
 }
 
 function isModelSavedUnchanged(model: ModelRow) {
-  if (!model.saved) return false
-  const original = config.value?.models.find((item) => item.id === model.id)
-  if (!original) return false
-  if (JSON.stringify(canonicalModel(modelForSubmission(model))) !== JSON.stringify(canonicalModel(original)))
-    return false
+  if (modelChanged(model)) return false
   const provider = providerForModel(model)
   return !!provider && providerIsSavedUnchanged(provider)
 }
@@ -648,7 +685,7 @@ function modelDraftPayload(row: ModelRow) {
 // ---------- 连接操作 ----------
 function addProvider() {
   if (saving.value) return
-  const base = emptyProvider(providers.value)
+  const base = emptyProvider(providers.value, modelReferences.value)
   const key = nextKey()
   providers.value.push({
     uiKey: key,
@@ -666,6 +703,7 @@ function addProvider() {
   })
   const created = providers.value.find((provider) => provider.uiKey === key)
   if (!created) return
+  selectProvider(created.uiKey)
   editingProviderKey.value = created.uiKey
   editingProviderSnapshot.value = cloneProviderRow(created)
   editingProviderRemoveOnCancel.value = true
@@ -703,7 +741,7 @@ function cancelProviderEdit(provider: ProviderRow) {
     }
     const index = providers.value.findIndex((item) => item.uiKey === key)
     if (index >= 0) providers.value.splice(index, 1)
-    if (modelFilter.value === provider.id) modelFilter.value = ''
+    selectProvider(providers.value[0]?.uiKey ?? 'unassigned')
   } else if (editingProviderSnapshot.value) {
     const index = providers.value.findIndex((item) => item.uiKey === key)
     if (!provider.saved) setProviderId(provider, editingProviderSnapshot.value.id)
@@ -744,7 +782,7 @@ function confirmDeleteProvider(provider: ProviderRow) {
   }
   const index = providers.value.findIndex((item) => item.uiKey === provider.uiKey)
   if (index >= 0) providers.value.splice(index, 1)
-  if (modelFilter.value === provider.id) modelFilter.value = ''
+  selectProvider(providers.value[0]?.uiKey ?? 'unassigned')
   delete providerErrors.value[provider.uiKey]
   if (editingProviderKey.value === provider.uiKey) clearProviderEditorState()
   deleteProviderKey.value = ''
@@ -774,7 +812,6 @@ function setProviderId(provider: ProviderRow, value: string) {
   if (previous && previous !== value) {
     for (const model of models.value) if (model.provider === previous) model.provider = value
     if (editingModelSnapshot.value?.provider === previous) editingModelSnapshot.value.provider = value
-    if (modelFilter.value === previous) modelFilter.value = value
   }
 }
 
@@ -870,11 +907,12 @@ function fillProviderFromPreset(provider: ProviderRow, key: string) {
 }
 
 function applyPresetAsNewDraft(key: string) {
+  if (!canReplaceModelEditor()) return
   selectedPresetKey.value = key
   if (!key || saving.value) return
   const preset = presets.value.find((item) => presetKey(item) === key)
   if (!preset) return
-  const baseProvider = emptyProvider(providers.value)
+  const baseProvider = emptyProvider(providers.value, modelReferences.value)
   const providerUiKey = nextKey()
   const providerRow: ProviderRow = {
     uiKey: providerUiKey,
@@ -893,6 +931,7 @@ function applyPresetAsNewDraft(key: string) {
   providers.value.push(providerRow)
   const createdProvider = providers.value.find((item) => item.uiKey === providerUiKey)
   if (createdProvider) {
+    selectProvider(createdProvider.uiKey)
     editingProviderKey.value = createdProvider.uiKey
     editingProviderSnapshot.value = cloneProviderRow(createdProvider)
     editingProviderRemoveOnCancel.value = true
@@ -941,11 +980,12 @@ function templateLabel(template: ProviderTemplate) {
 const templateOptions = PROVIDER_TEMPLATES.map((template) => ({ value: template.id, label: templateLabel(template) }))
 
 function applyTemplateAsNewDraft(id: string) {
+  if (!canReplaceModelEditor()) return
   selectedTemplateId.value = id
   if (!id || saving.value) return
   const template = templateById(id)
   if (!template) return
-  const baseProvider = emptyProvider(providers.value)
+  const baseProvider = emptyProvider(providers.value, modelReferences.value)
   const providerUiKey = nextKey()
   const providerRow: ProviderRow = {
     uiKey: providerUiKey,
@@ -964,6 +1004,7 @@ function applyTemplateAsNewDraft(id: string) {
   providers.value.push(providerRow)
   const createdProvider = providers.value.find((item) => item.uiKey === providerUiKey)
   if (createdProvider) {
+    selectProvider(createdProvider.uiKey)
     editingProviderKey.value = createdProvider.uiKey
     editingProviderSnapshot.value = cloneProviderRow(createdProvider)
     editingProviderRemoveOnCancel.value = true
@@ -1001,16 +1042,9 @@ function applyTemplateAsNewDraft(id: string) {
 
 // ---------- 模型操作 ----------
 function addModel() {
-  if (saving.value) return
-  if (!providers.value.length) {
-    error.value = '请先添加服务商连接，再添加模型。'
-    return
-  }
-  const preferred =
-    modelFilter.value && providers.value.some((provider) => provider.id === modelFilter.value)
-      ? modelFilter.value
-      : providers.value[0].id
-  const base = emptyModel(models.value, preferred)
+  const provider = activeProvider.value
+  if (saving.value || !provider || !canReplaceModelEditor()) return
+  const base = emptyModel(models.value, provider.id)
   const key = nextKey()
   models.value.push({
     uiKey: key,
@@ -1030,9 +1064,7 @@ function addModel() {
 }
 
 function openModelEditor(model: ModelRow, removeOnCancel: boolean) {
-  // 新增或校验失败时，收起编辑器后也应能找到刚处理的模型。
-  if (modelFilter.value && modelFilter.value !== model.provider) modelFilter.value = ''
-  if (purposeFilter.value && purposeFilter.value !== model.type) purposeFilter.value = ''
+  revealModel(model)
   editingModelKey.value = model.uiKey
   editingModelSnapshot.value = cloneModelRow(model)
   editingModelRemoveOnCancel.value = removeOnCancel
@@ -1047,7 +1079,7 @@ function openModelEditor(model: ModelRow, removeOnCancel: boolean) {
 }
 
 function startModelEdit(model: ModelRow) {
-  if (saving.value) return
+  if (saving.value || !canReplaceModelEditor()) return
   openModelEditor(model, false)
 }
 
@@ -1073,6 +1105,7 @@ function cancelModelEdit(model: ModelRow) {
   } else if (editingModelSnapshot.value) {
     const index = models.value.findIndex((item) => item.uiKey === key)
     if (index >= 0) models.value.splice(index, 1, cloneModelRow(editingModelSnapshot.value))
+    revealModel(editingModelSnapshot.value)
   }
   delete modelFormErrors.value[key]
   delete testResults.value[key]
@@ -1123,7 +1156,7 @@ function setModelIdentifier(model: ModelRow, value: string) {
 
 function setModelProvider(model: ModelRow, value: string) {
   model.provider = value
-  if (modelFilter.value) modelFilter.value = ''
+  revealModel(model)
   delete modelFormErrors.value[model.uiKey]
 }
 
@@ -1424,44 +1457,30 @@ function applyTestResponse(key: string, response: any) {
   testResults.value[key] = result
 }
 
-async function testSaved(model: ModelRow) {
+// 测试以发起时的连接和模型为准。改属、换密钥或修改参数后，旧结果不再代表当前行。
+async function runTest(model: ModelRow, saved = false) {
   if (testingId.value || compatRunning.value || saving.value) return
-  const key = model.uiKey
-  testingId.value = key
-  delete testResults.value[key]
-  try {
-    const response = await post<any>('/api/model-config/test', { modelId: model.id })
-    applyTestResponse(key, response)
-  } catch (caught: any) {
-    testResults.value[key] = { ok: false, message: String(caught?.message ?? '测试失败') }
-  } finally {
-    testingId.value = ''
-  }
-}
-
-async function probeDraft(model: ModelRow) {
-  if (testingId.value || compatRunning.value || saving.value) return
-  const problem = draftProbeProblem(model)
-  if (problem) {
-    testResults.value[model.uiKey] = { ok: false, message: problem }
-    return
-  }
   const provider = providerForModel(model)
-  if (!provider) {
-    testResults.value[model.uiKey] = { ok: false, message: '请先选择所属连接。' }
+  const key = model.uiKey
+  const problem = saved ? '' : draftProbeProblem(model)
+  if (problem || !provider) {
+    testResults.value[key] = { ok: false, message: problem || '请先选择所属连接。' }
     return
   }
-  const key = model.uiKey
+  const snapshot = compatibilityProbeSignature(model)
+  const current = () => models.value.includes(model) && compatibilityProbeSignature(model) === snapshot
   testingId.value = key
   delete testResults.value[key]
   try {
-    const response = await post<any>('/api/model-config/probe', {
-      provider: providerDraftPayload(provider),
-      model: modelDraftPayload(model),
-    })
-    applyTestResponse(key, response)
+    const response = saved
+      ? await post<any>('/api/model-config/test', { modelId: model.id })
+      : await post<any>('/api/model-config/probe', {
+          provider: providerDraftPayload(provider),
+          model: modelDraftPayload(model),
+        })
+    if (current()) applyTestResponse(key, response)
   } catch (caught: any) {
-    testResults.value[key] = { ok: false, message: String(caught?.message ?? '测试失败') }
+    if (current()) testResults.value[key] = { ok: false, message: String(caught?.message ?? '测试失败') }
   } finally {
     testingId.value = ''
   }
@@ -1484,13 +1503,34 @@ function stageLabel(stage?: string) {
 let compatAbort: AbortController | null = null
 
 // 用于判断探测期间草稿是否变化：连接协议/地址/密钥、模型标识与参数都算。
-function compatibilityProbeSignature(model: ModelRow) {
+function compatibilityProbeSignature(model: ModelRow, ignoreMapping = false) {
   const provider = providerForModel(model)
   return JSON.stringify({
     provider: provider ? providerDraftPayload(provider) : null,
-    model: modelDraftPayload(model),
+    model: { ...modelDraftPayload(model), ...(ignoreMapping ? { reasoning_compatibility: null } : {}) },
   })
 }
+
+// 兼容检测会自行填入映射，清除后也允许再次应用。其他配置变化需重新检测。
+watch(() => {
+  const signatures = new Map<string, string>()
+  for (const row of models.value) {
+    if (testResults.value[row.uiKey] || compatResults.value[row.uiKey]) {
+      signatures.set(row.uiKey, compatibilityProbeSignature(row, true))
+    }
+  }
+  return signatures
+}, (current, prior) => {
+  for (const [key, signature] of prior) {
+    if (current.get(key) !== signature) {
+      delete testResults.value[key]
+      delete compatResults.value[key]
+    }
+  }
+})
+
+const hiddenProbe = computed(() => compatRunning.value &&
+  !filteredModels.value.some((row) => row.uiKey === compatRunning.value))
 
 function cancelCompatibility() {
   compatAbort?.abort()
@@ -1524,6 +1564,8 @@ async function probeCompatibility(model: ModelRow) {
       provider: providerDraftPayload(provider),
       model: modelDraftPayload(model),
     }, { signal: controller.signal })
+    if (!models.value.includes(model)) return
+    if (controller.signal.aborted) throw new Error('兼容检测已取消')
     if (compatibilityProbeSignature(model) !== probeSnapshot) {
       compatResults.value[key] = {
         verified: false,
@@ -1556,7 +1598,7 @@ async function probeCompatibility(model: ModelRow) {
         ...(compatibility.request_field ? { request_field: compatibility.request_field } : {}),
       })
       result.applied = true
-      notice.value = '兼容性探测通过，已自动填入当前模型草稿，点击「保存配置」后生效。'
+      notice.value = '兼容性探测通过，已自动填入「' + (provider.name || provider.id) + ' / ' + modelTitle(model) + '」的模型草稿，点击「保存配置」后生效。'
     }
     compatResults.value[key] = result
   } catch (caught: any) {
@@ -1584,6 +1626,7 @@ async function save() {
     if (current) {
       const problem = providerFormProblem(current)
       if (problem) {
+        selectProvider(current.uiKey)
         providerErrors.value[current.uiKey] = problem
         error.value = '请先修正当前连接表单中的错误：' + problem
         return
@@ -1595,6 +1638,7 @@ async function save() {
     if (current) {
       const problem = modelFormProblem(current)
       if (problem) {
+        revealModel(current)
         modelFormErrors.value[current.uiKey] = problem
         error.value = '请先修正当前模型表单中的错误：' + problem
         return
@@ -1604,6 +1648,7 @@ async function save() {
   for (const provider of providers.value) {
     const problem = providerFormProblem(provider)
     if (problem) {
+      selectProvider(provider.uiKey)
       providerErrors.value[provider.uiKey] = problem
       if (editingProviderKey.value !== provider.uiKey) {
         editingProviderKey.value = provider.uiKey
@@ -1618,8 +1663,8 @@ async function save() {
   for (const model of models.value) {
     const problem = modelFormProblem(model)
     if (problem) {
-      modelFormErrors.value[model.uiKey] = problem
       if (editingModelKey.value !== model.uiKey) openModelEditor(model, false)
+      modelFormErrors.value[model.uiKey] = problem
       error.value = '请先修正模型表单中的错误：' + problem
       return
     }
@@ -1670,6 +1715,12 @@ onMounted(load)
 
   <Alert v-if="error" tone="danger" role="alert" class="mb-4 break-all">{{ error }}</Alert>
   <Alert v-if="notice" tone="success" role="status" class="mb-4 break-all">{{ notice }}</Alert>
+  <Alert v-if="hiddenProbe" tone="info" role="status" class="mb-4">
+    <span class="flex flex-wrap items-center justify-between gap-2">
+      <span>其他模型正在进行兼容性探测，最多调用模型 4 次。</span>
+      <Button variant="outline" size="sm" @click="cancelCompatibility">取消检测</Button>
+    </span>
+  </Alert>
   <Alert v-if="refreshBlocked && hasDraft" tone="warning" class="mb-4">
     模型服务有未保存的输入，已保留当前内容。请先保存或取消改动，再刷新。
   </Alert>
@@ -1677,16 +1728,32 @@ onMounted(load)
   <div v-if="loading" class="mb-4 text-sm text-muted-foreground">正在读取模型配置…</div>
 
   <template v-if="config">
-    <section class="@container" :inert="loading">
-      <div class="mb-3 flex flex-wrap items-end justify-between gap-3">
-        <div class="min-w-0">
-          <h2 class="text-base font-semibold leading-snug">1. 服务商连接</h2>
-          <p class="mt-1 text-xs leading-relaxed text-muted-foreground">
-            填写服务商的 API 地址和密钥，多个模型可以共用一个连接。
-          </p>
-        </div>
-        <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div class="w-full sm:w-72">
+    <div class="@container" :inert="loading">
+      <div
+        class="grid min-w-0 grid-cols-1 items-start @3xl:grid-cols-[18rem_minmax(0,1fr)]"
+        :class="providers.length || models.length ? 'gap-5' : 'overflow-hidden rounded-xl border border-border bg-card'"
+      >
+        <section
+          aria-label="服务商列表"
+          class="min-w-0 bg-card"
+          :class="providers.length || models.length
+            ? 'rounded-xl border border-border'
+            : 'border-b border-border @3xl:self-stretch @3xl:border-r @3xl:border-b-0'"
+        >
+          <div class="flex flex-col gap-3 p-4">
+            <div class="flex items-center gap-2">
+              <h2 class="text-base font-semibold">服务商</h2>
+              <Badge variant="secondary" class="rounded-full px-2 py-1 tabular-nums">{{ providers.length }}</Badge>
+              <Button
+                class="ml-auto gap-1.5 dark:text-background"
+                size="sm"
+                aria-label="新增连接"
+                :disabled="saving"
+                @click="addProvider"
+              >
+                <Icon name="plus" />新增
+              </Button>
+            </div>
             <Select
               aria-label="从模板新建连接"
               placeholder="从模板新建连接…"
@@ -1696,9 +1763,8 @@ onMounted(load)
               @update:model-value="applyTemplateAsNewDraft"
               :options="templateOptions"
             />
-          </div>
-          <div v-if="presets.length" class="w-full sm:w-64">
             <Select
+              v-if="presets.length"
               aria-label="从插件预设新建草稿"
               :model-value="selectedPresetKey"
               :disabled="saving || loading"
@@ -1706,54 +1772,116 @@ onMounted(load)
               :options="newPresetOptions"
             />
           </div>
-          <Button :disabled="saving || loading" class="dark:text-background" @click="addProvider">
-            <Icon name="plus" />新增连接
-          </Button>
-        </div>
-      </div>
 
-      <div v-if="providers.length" class="grid grid-cols-1 gap-4 @xl:grid-cols-2">
-        <Card
-          v-for="provider in providers"
-          :key="provider.uiKey"
-          :class="editingProviderKey === provider.uiKey ? 'col-span-full min-w-0' : 'min-w-0'"
-        >
-          <CardHeader>
-            <div class="flex min-w-0 items-start justify-between gap-3">
-              <div class="min-w-0 flex-1">
-                <CardTitle class="min-w-0 truncate">
-                  {{
-                    editingProviderKey === provider.uiKey
-                      ? provider.saved
-                        ? "编辑连接"
-                        : "新增连接"
-                      : provider.name || provider.id || "未命名连接"
-                  }}
-                </CardTitle>
-                <CardDescription class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                  <span class="break-all font-mono">{{ (provider.pendingId ?? provider.id) || "（未填写 ID）" }}</span>
-                  <Badge variant="outline">{{ provider.protocol || "未设置协议" }}</Badge>
-                  <Badge v-if="provider.clear_key" variant="warning">保存后清除密钥</Badge>
-                  <Badge v-else-if="provider.has_key" variant="success">已保存</Badge>
-                  <Badge v-else variant="outline">未保存密钥</Badge>
-                  <Badge v-if="provider.api_key" variant="warning">将更新密钥</Badge>
-                </CardDescription>
-              </div>
-              <div class="flex shrink-0 items-center gap-2">
-                <span class="text-[11px] leading-none text-muted-foreground">
-                  {{ provider.enabled ? "已启用" : "已停用" }}
+          <div v-if="providers.length || models.length" class="flex flex-col gap-1 border-t border-border p-2">
+            <button
+              v-for="item in providers"
+              :key="item.uiKey"
+              :data-provider-key="item.uiKey"
+              :aria-pressed="activeProvider?.uiKey === item.uiKey"
+              :disabled="saving"
+              type="button"
+              class="flex min-w-0 cursor-pointer items-center gap-3 rounded-lg px-3 py-3 text-left transition-colors"
+              :class="activeProvider?.uiKey === item.uiKey ? 'bg-primary-soft text-accent-foreground' : 'hover:bg-muted'"
+              @click="selectProvider(item.uiKey)"
+            >
+              <span class="size-2 shrink-0 rounded-full" :class="item.enabled ? 'bg-success' : 'bg-muted-foreground/50'">
+                <span class="sr-only">{{ item.enabled ? "已启用" : "已停用" }}</span>
+              </span>
+              <span class="min-w-0 flex-1">
+                <span class="block truncate text-sm font-semibold" :title="item.name ? item.name + ' · ' + item.id : item.id">
+                  {{ item.name || item.id || "未命名连接" }}
                 </span>
+                <span class="mt-0.5 block truncate text-xs text-muted-foreground">{{ protocolLabel(item.protocol) }}</span>
+              </span>
+              <span
+                v-if="pendingProviders.has(item.id)"
+                class="size-1.5 shrink-0 rounded-full bg-warning"
+                title="有未保存的改动"
+              ><span class="sr-only">有未保存的改动</span></span>
+              <span class="min-w-6 rounded-md bg-background/80 px-1.5 py-0.5 text-center text-xs font-medium tabular-nums">
+                {{ providerModels.groups.get(item.id)?.length ?? 0 }}<span class="sr-only"> 个模型</span>
+              </span>
+            </button>
+            <button
+              v-if="providerModels.unassigned.length"
+              type="button"
+              :aria-pressed="!activeProvider"
+              :disabled="saving"
+              class="flex w-full cursor-pointer items-center gap-2 rounded-lg px-3 py-3 text-sm font-medium"
+              :class="!activeProvider ? 'bg-primary-soft text-accent-foreground' : 'hover:bg-muted'"
+              @click="selectProvider('unassigned')"
+            >
+              <Icon name="alert" class="text-warning" />未关联模型
+              <Badge class="ml-auto" variant="warning">{{ providerModels.unassigned.length }}</Badge>
+            </button>
+          </div>
+        </section>
+
+        <div v-if="!providers.length && !models.length" class="flex flex-col items-center gap-2 bg-linear-to-br from-primary-soft/60 to-card px-5 py-10 text-center">
+          <span class="mb-1 grid size-11 place-items-center rounded-xl bg-primary-soft text-accent-foreground">
+            <Icon name="sliders" class="size-6" />
+          </span>
+          <h2 class="text-base font-semibold">添加第一个服务商</h2>
+          <p class="max-w-sm text-balance text-[13px] leading-relaxed text-muted-foreground">
+            从模板快速填入 API 地址，或点击「新增」手动配置。连接建好后，就可以添加模型了。
+          </p>
+        </div>
+
+        <div v-else class="@container/detail flex min-w-0 flex-col gap-5">
+          <Card
+            v-for="provider in activeProvider ? [activeProvider] : []"
+            :key="provider.uiKey"
+            data-provider-detail
+            class="min-w-0 gap-4 p-4 @xl/detail:p-5"
+          >
+            <div class="flex min-w-0 flex-col gap-4 @xl/detail:flex-row @xl/detail:items-center">
+              <div class="flex min-w-0 flex-1 items-center gap-3">
+                <span class="grid size-11 shrink-0 place-items-center rounded-xl bg-primary-soft text-accent-foreground">
+                  <Icon name="sliders" class="size-6" />
+                </span>
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <h2 class="min-w-0 truncate text-base font-semibold" :title="provider.name || provider.id">
+                      {{ editingProviderKey === provider.uiKey
+                        ? (provider.saved ? "编辑连接" : "新增连接")
+                        : provider.name || provider.id || "未命名连接" }}
+                    </h2>
+                    <Badge variant="secondary" class="max-w-full rounded-full py-1">
+                      <span class="truncate">{{ protocolLabel(provider.protocol) }}</span>
+                    </Badge>
+                    <Badge
+                      :variant="provider.api_key ? 'warning' : provider.has_key && !provider.clear_key ? 'success' : 'secondary'"
+                      class="rounded-full py-1"
+                      :title="provider.clear_key ? '保存配置时将清除原密钥' : undefined"
+                    >
+                      {{ provider.api_key ? "待保存新密钥" : provider.has_key && !provider.clear_key ? "已保存密钥" : "未配置密钥" }}
+                    </Badge>
+                  </div>
+                  <div v-if="editingProviderKey !== provider.uiKey" class="mt-1.5 flex items-center gap-3 text-xs text-muted-foreground">
+                    <span class="truncate font-mono" :title="provider.base_url">{{ provider.base_url || "未填写 API 地址" }}</span>
+                    <span v-if="provider.timeout_seconds !== 120" class="shrink-0">超时 {{ provider.timeout_seconds }} 秒</span>
+                    <span v-if="provider.proxy_url" class="shrink-0" :title="provider.proxy_url">已用代理</span>
+                  </div>
+                </div>
+              </div>
+              <div class="ml-auto flex shrink-0 items-center gap-1">
+                <label :for="'provider-enabled-' + provider.uiKey" class="mr-1 text-xs text-muted-foreground">
+                  {{ provider.enabled ? "已启用" : "已停用" }}
+                </label>
                 <Switch
+                  :id="'provider-enabled-' + provider.uiKey"
                   :model-value="provider.enabled"
                   :disabled="saving"
                   @update:model-value="setProviderEnabled(provider, $event)"
                 />
+                <template v-if="editingProviderKey !== provider.uiKey">
+                  <Button variant="outline" size="sm" class="ml-3" :disabled="saving" @click="startProviderEdit(provider)">编辑</Button>
+                  <Button variant="ghost" size="sm" class="text-destructive hover:text-destructive" :disabled="saving" @click="requestDeleteProvider(provider)">删除</Button>
+                </template>
               </div>
             </div>
-          </CardHeader>
-
-          <CardContent class="flex flex-col gap-3">
-            <template v-if="editingProviderKey === provider.uiKey">
+            <div v-if="editingProviderKey === provider.uiKey" class="flex min-w-0 flex-col gap-4 border-t border-border pt-4">
               <div
                 v-if="presets.length"
                 class="rounded-lg border border-border bg-muted/40 p-3"
@@ -1833,15 +1961,15 @@ onMounted(load)
                   :for="'provider-key-' + provider.uiKey"
                   :hint="
                     provider.has_key
-                      ? '已保存密钥；留空保留已有密钥。修改 API 地址或协议后需重新输入或清除旧密钥。'
-                      : '尚未保存密钥；保存配置时写入主干。'
+                      ? '留空保留原密钥。修改地址或协议后，请重新输入或清除原密钥。'
+                      : '保存配置后，密钥仅存放在运行 WhaleLife 的主机上。'
                   "
                 >
                   <Input
                     :id="'provider-key-' + provider.uiKey"
                     type="password"
                     :model-value="provider.api_key"
-                    placeholder="留空保留已有密钥"
+                    :placeholder="provider.has_key ? '留空保留已有密钥' : '请输入 API 密钥'"
                     autocomplete="new-password"
                     :disabled="saving || provider.clear_key"
                     @update:model-value="setProviderKey(provider, $event)"
@@ -1896,22 +2024,7 @@ onMounted(load)
                   />
                 </div>
               </div>
-            </template>
-            <template v-else>
-              <p class="break-all font-mono text-xs leading-relaxed text-muted-foreground">
-                {{ provider.base_url || "未填写 API 地址" }}
-              </p>
-              <div
-                class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] leading-normal tabular-nums text-muted-foreground"
-              >
-                <span>超时 {{ provider.timeout_seconds }} 秒</span>
-                <span v-if="provider.proxy_url" class="break-all font-mono">
-                  代理 {{ provider.proxy_url }}
-                </span>
-                <span v-if="provider.api_key" class="text-warning">已输入新密钥，保存后生效</span>
-              </div>
-            </template>
-
+            </div>
             <Alert v-if="providerErrors[provider.uiKey]" tone="danger" role="alert" class="break-all">
               {{ providerErrors[provider.uiKey] }}
             </Alert>
@@ -1923,652 +2036,517 @@ onMounted(load)
               @confirm="confirmDeleteProvider(provider)"
               @cancel="deleteProviderKey = ''"
             />
-          </CardContent>
-
-          <CardFooter class="flex-wrap justify-between gap-2">
-            <template v-if="editingProviderKey === provider.uiKey">
-              <span class="min-w-0 text-[11px] leading-normal text-muted-foreground">
-                {{ provider.saved ? "修改将在保存配置后生效。" : "新增连接将在保存配置后生效。" }}
-              </span>
-              <div class="flex shrink-0 items-center gap-2">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  :disabled="saving"
-                  @click="cancelProviderEdit(provider)"
-                >取消</Button>
-                <Button size="sm" :disabled="saving" @click="finishProviderEdit(provider)">
-                  <Icon name="check" />完成
-                </Button>
-              </div>
-            </template>
-            <template v-else>
-              <Button
-                variant="outline"
-                size="sm"
-                :disabled="saving"
-                @click="startProviderEdit(provider)"
-              >
-                <Icon name="sliders" />编辑
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                class="text-destructive hover:text-destructive"
-                :disabled="saving"
-                @click="requestDeleteProvider(provider)"
-              >删除</Button>
-            </template>
-          </CardFooter>
-        </Card>
-      </div>
-
-      <Card v-else>
-        <CardContent class="flex flex-col items-center gap-2 py-7 text-center">
-          <span class="mb-1 grid size-10 place-items-center rounded-xl bg-primary-soft text-accent-foreground">
-            <Icon name="sliders" class="size-5" />
-          </span>
-          <p class="text-sm font-semibold">还没有服务商连接</p>
-          <p class="text-balance text-xs leading-relaxed text-muted-foreground">
-            选择模板快速填入地址，或点击「新增连接」手动填写。
-          </p>
-        </CardContent>
-      </Card>
-    </section>
-
-    <section class="@container mt-7" :inert="loading">
-      <div class="mb-3 flex flex-wrap items-end justify-between gap-3">
-        <div class="min-w-0">
-          <h2 class="text-base font-semibold leading-snug">2. 模型列表</h2>
-          <p class="mt-1 text-xs leading-relaxed text-muted-foreground">
-            从服务商选择模型并测试连接，保存后到「使用配置」指定默认对话模型。
-          </p>
-        </div>
-        <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div class="w-full sm:w-72">
-            <Select
-              v-model="modelFilter"
-              aria-label="按连接筛选"
-              :disabled="saving || loading"
-              :options="filterOptions"
-            />
-          </div>
-          <Button
-            class="dark:text-background"
-            :disabled="saving || loading || !providers.length"
-            @click="addModel"
-          >
-            <Icon name="plus" />新增模型
-          </Button>
-        </div>
-      </div>
-
-      <div
-        v-if="models.length"
-        role="group"
-        aria-label="按用途筛选"
-        class="mb-3 flex flex-wrap gap-1.5"
-      >
-        <button
-          v-for="option in purposeOptions"
-          :key="option.value"
-          type="button"
-          :data-value="option.value"
-          :aria-pressed="purposeFilter === option.value"
-          :disabled="saving || loading"
-          class="flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed"
-          :class="purposeFilter === option.value ? 'bg-primary-soft text-accent-foreground' : 'text-muted-foreground hover:bg-card hover:text-foreground'"
-          @click="purposeFilter = option.value"
-        >
-          {{ option.label }}<span class="tabular-nums">{{ option.count }}</span>
-        </button>
-      </div>
-
-      <div
-        v-if="filteredModels.length"
-        class="grid grid-cols-1 gap-4 @xl:grid-cols-2 @5xl:grid-cols-3"
-      >
-        <Card
-          v-for="model in filteredModels"
-          :key="model.uiKey"
-          :class="editingModelKey === model.uiKey ? 'col-span-full min-w-0' : 'min-w-0'"
-        >
-          <CardHeader>
-            <div class="flex min-w-0 items-start justify-between gap-3">
-              <div class="min-w-0 flex-1">
-                <CardTitle class="min-w-0 truncate">
-                  {{ model.name || model.id || "未命名模型" }}
-                </CardTitle>
-                <CardDescription class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                  <span class="break-all font-mono">{{ model.id || "（未填写 ID）" }}</span>
-                  <Badge variant="secondary">{{ typeLabels[model.type] ?? model.type }}</Badge>
-                  <span class="min-w-0 truncate">连接：{{ providerLabel(model.provider) }}</span>
-                  <Badge v-if="!model.saved" variant="outline">未保存</Badge>
-                </CardDescription>
-              </div>
-              <div class="flex shrink-0 items-center gap-2">
-                <span class="text-[11px] leading-none text-muted-foreground">
-                  {{ model.enabled ? "已启用" : "已停用" }}
-                </span>
-                <Switch
-                  :model-value="model.enabled"
-                  :disabled="saving"
-                  @update:model-value="setModelEnabled(model, $event)"
-                />
-              </div>
+            <div v-if="editingProviderKey === provider.uiKey" class="flex items-center justify-end gap-2 border-t border-border pt-4">
+              <Button variant="ghost" size="sm" :disabled="saving" @click="cancelProviderEdit(provider)">取消</Button>
+              <Button size="sm" :disabled="saving" @click="finishProviderEdit(provider)"><Icon name="check" />完成</Button>
             </div>
-          </CardHeader>
+          </Card>
+          <Alert v-if="!activeProvider" tone="warning">
+            原连接不存在。请编辑模型并选择所属连接，或删除不再需要的模型。
+          </Alert>
 
-          <CardContent class="flex flex-col gap-3">
-            <template v-if="editingModelKey === model.uiKey">
-              <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-                <Field label="名称" required :for="'model-name-' + model.uiKey">
-                  <Input
-                    :id="'model-name-' + model.uiKey"
-                    :model-value="model.name"
-                    placeholder="例如：DeepSeek 对话"
-                    :disabled="saving"
-                    @update:model-value="setModelName(model, $event)"
-                  />
-                </Field>
-                <Field
-                  label="模型 ID"
-                  required
-                  :for="'model-id-' + model.uiKey"
-                  :hint="
-                    model.saved
-                      ? '已保存模型的 ID 不可修改。'
-                      : '1–80 个字母、数字、点、短横线或下划线，且以字母或数字开头。'
-                  "
+          <section aria-label="模型列表" class="min-w-0 rounded-xl border border-border bg-card">
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-3 p-4 @xl/detail:px-5">
+              <div class="flex items-center gap-2">
+                <h2 class="text-base font-semibold">模型列表</h2>
+                <Badge variant="secondary" class="rounded-full px-2 py-1 tabular-nums">{{ currentModels.length }}</Badge>
+              </div>
+              <div
+                v-if="currentModels.length"
+                role="group"
+                aria-label="按用途筛选"
+                class="order-last flex w-full flex-wrap gap-1 @xl/detail:order-none @xl/detail:w-auto @xl/detail:flex-1"
+              >
+                <button
+                  v-for="option in purposeOptions"
+                  :key="option.value"
+                  type="button"
+                  :data-value="option.value"
+                  :aria-pressed="purposeFilter === option.value"
+                  :disabled="saving"
+                  class="flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors"
+                  :class="purposeFilter === option.value ? 'bg-primary-soft text-accent-foreground' : 'text-muted-foreground hover:bg-muted hover:text-foreground'"
+                  @click="purposeFilter = option.value"
                 >
-                  <Input
-                    :id="'model-id-' + model.uiKey"
-                    :model-value="model.id"
-                    :disabled="saving || model.saved"
-                    placeholder="例如：deepseek-chat"
-                    @update:model-value="setModelId(model, $event)"
-                  />
-                </Field>
-                <Field
-                  label="所属连接"
-                  required
-                  :for="'model-provider-' + model.uiKey"
-                  :hint="providers.length ? '请选择已启用的服务商连接。' : '请先添加服务商连接。'"
-                >
-                  <Select
-                    :id="'model-provider-' + model.uiKey"
-                    :model-value="model.provider"
-                    :disabled="saving || !providers.length"
-                    @update:model-value="setModelProvider(model, $event)"
-                    :options="modelProviderOptions(model)"
-                  />
-                </Field>
-                <Field
-                  label="用途"
-                  required
-                  :for="'model-type-' + model.uiKey"
-                  hint="向量模型可填写预期维度，对话模型可填写上下文窗口。"
-                >
-                  <Select
-                    :id="'model-type-' + model.uiKey"
-                    :model-value="model.type"
-                    :disabled="saving"
-                    @update:model-value="setModelType(model, $event)"
-                    :options="modelTypeOptions(model.type)"
-                  />
-                </Field>
-                <div class="md:col-span-2">
-                  <Field
-                    label="模型标识"
-                    required
-                    :for="'model-identifier-' + model.uiKey"
-                    hint="可点击「获取模型列表」从当前连接拉取，或手动填写服务支持的模型标识。"
-                  >
-                    <div class="flex min-w-0 items-center gap-2">
-                      <Input
-                        :id="'model-identifier-' + model.uiKey"
-                        :model-value="model.model"
-                        placeholder="例如：deepseek-chat"
-                        class="flex-1"
-                        :disabled="saving"
-                        @update:model-value="setModelIdentifier(model, $event)"
-                      />
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        class="shrink-0"
-                        :disabled="saving || loading || modelListLoading !== ''"
-                        @click="fetchModelList(model)"
+                  {{ option.label }}<span class="tabular-nums">{{ option.count }}</span>
+                </button>
+              </div>
+              <Button v-if="activeProvider && currentModels.length" class="ml-auto dark:text-background" size="sm" :disabled="saving" @click="addModel">
+                <Icon name="plus" />新增模型
+              </Button>
+            </div>
+
+            <div v-if="filteredModels.length" class="divide-y divide-border border-t border-border">
+              <article
+                v-for="model in filteredModels"
+                :key="model.uiKey"
+                :data-model-key="model.uiKey"
+                class="flex min-w-0 flex-col gap-3 px-4 py-4 @xl/detail:px-5"
+              >
+                <div class="flex min-w-0 flex-col gap-3 @xl/detail:flex-row @xl/detail:items-center">
+                  <div class="flex min-w-0 flex-1 items-center gap-3">
+                    <span class="grid size-9 shrink-0 place-items-center rounded-xl bg-primary-soft text-accent-foreground">
+                      <Icon :name="model.type === 'chat' ? 'chat' : model.type === 'embedding' ? 'database' : 'cube'" class="size-[18px]" />
+                    </span>
+                    <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1.5">
+                      <h3 class="min-w-0 truncate text-sm font-semibold" :title="modelTitle(model) + ' · ' + model.id">{{ modelTitle(model) }}</h3>
+                      <Badge class="rounded-full py-1">{{ typeLabels[model.type] ?? model.type }}</Badge>
+                      <span
+                        v-if="model.model && model.model.trim() !== modelTitle(model)"
+                        class="min-w-0 truncate font-mono text-xs text-muted-foreground"
+                        :title="model.model"
+                      >{{ model.model }}</span>
+                      <Badge v-if="modelChanged(model)" variant="warning" class="rounded-full py-1">未保存</Badge>
+                      <Badge
+                        v-if="testResults[model.uiKey]?.ok && editingModelKey !== model.uiKey"
+                        variant="success"
+                        class="rounded-full py-1 tabular-nums"
+                        role="status"
+                        :title="testResults[model.uiKey].message"
                       >
-                        <Icon name="refresh" />
-                        {{ modelListLoading === model.uiKey ? "获取中…" : "获取模型列表" }}
-                      </Button>
+                        连通<span v-if="testResults[model.uiKey].latency_ms != null">· {{ testResults[model.uiKey].latency_ms }}ms</span>
+                        <span v-if="testResults[model.uiKey].dimensions != null">· {{ testResults[model.uiKey].dimensions }} 维</span>
+                      </Badge>
                     </div>
-                    <Alert v-if="modelListError" tone="danger" role="alert" class="mt-2 break-all">
-                      {{ modelListError }}
-                    </Alert>
-                    <div
-                      v-if="modelList && modelList.uiKey === model.uiKey"
-                      class="mt-2 rounded-lg border border-border bg-muted/40 p-2"
+                  </div>
+                  <div class="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1">
+                    <Button
+                      v-if="editingModelKey !== model.uiKey"
+                      variant="ghost"
+                      size="sm"
+                      class="mr-1 gap-1 px-2 text-accent-foreground"
+                      :title="isModelSavedUnchanged(model) ? '测试连接' : '测试草稿'"
+                      :disabled="saving || testingId !== '' || compatRunning !== ''"
+                      @click="runTest(model, isModelSavedUnchanged(model))"
                     >
-                      <p class="text-[11px] leading-normal text-muted-foreground">
-                        点击模型可填入模型标识{{ model.type === "chat" ? "，并带出上下文窗口" : "" }}：
-                      </p>
-                      <p
-                        v-if="!modelList.details.length"
-                        class="mt-1 text-xs text-muted-foreground"
-                      >服务未返回任何模型，可手动填写模型标识。</p>
-                      <ul v-else class="mt-1 max-h-56 divide-y divide-border overflow-y-auto">
-                        <li v-for="item in modelList.details" :key="item.id">
-                          <button
-                            type="button"
-                            :disabled="saving || loading"
-                            class="flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
-                            @click="applyModelListItem(model, item)"
-                          >
-                            <span class="min-w-0 break-all font-mono text-[11px]">{{ item.id }}</span>
-                            <span
-                              v-if="typeof item.context_window === 'number'"
-                              class="shrink-0 text-[11px] tabular-nums text-muted-foreground"
-                            >{{ item.context_window }} tokens</span>
-                          </button>
-                        </li>
-                      </ul>
-                    </div>
-                  </Field>
+                      <Icon name="bolt" />{{ testingId === model.uiKey ? "测试中…" : "测试" }}
+                    </Button>
+                    <label :for="'model-enabled-' + model.uiKey" class="mr-1 text-xs text-muted-foreground">
+                      {{ model.enabled ? "已启用" : "已停用" }}
+                    </label>
+                    <Switch
+                      :id="'model-enabled-' + model.uiKey"
+                      :model-value="model.enabled"
+                      :disabled="saving"
+                      @update:model-value="setModelEnabled(model, $event)"
+                    />
+                    <template v-if="editingModelKey !== model.uiKey">
+                      <Button variant="outline" size="sm" class="ml-3" :disabled="saving" @click="startModelEdit(model)">编辑</Button>
+                      <Button variant="ghost" size="sm" class="text-destructive hover:text-destructive" :disabled="saving" @click="requestDeleteModel(model)">删除</Button>
+                    </template>
+                  </div>
                 </div>
-                <Field
-                  v-if="model.type === 'embedding'"
-                  label="预期向量维度"
-                  :for="'model-dimensions-' + model.uiKey"
-                  hint="可选；1–65536 的整数，留空表示不校验。"
-                >
-                  <Input
-                    :id="'model-dimensions-' + model.uiKey"
-                    type="number"
-                    :model-value="modelDimensionsText"
-                    placeholder="例如：1536"
-                    :disabled="saving"
-                    @update:model-value="onDimensionsInput(model, $event)"
-                  />
-                  <p
-                    v-if="modelDimensionsError"
-                    role="alert"
-                    class="text-[11px] leading-normal text-destructive break-all"
-                  >{{ modelDimensionsError }}</p>
-                </Field>
-                <Field
-                  v-if="model.type === 'chat'"
-                  label="上下文窗口（token）"
-                  :for="'model-context-' + model.uiKey"
-                  hint="可选；1–10000000 的整数，留空表示未知。"
-                >
-                  <Input
-                    :id="'model-context-' + model.uiKey"
-                    type="number"
-                    :model-value="modelContextText"
-                    placeholder="例如：128000"
-                    :disabled="saving"
-                    @update:model-value="onContextInput(model, $event)"
-                  />
-                  <p
-                    v-if="modelContextError"
-                    role="alert"
-                    class="text-[11px] leading-normal text-destructive break-all"
-                  >{{ modelContextError }}</p>
-                </Field>
-                <Field
-                  v-if="model.type === 'chat'"
-                  label="思考语言"
-                  :for="'model-reasoning-lang-' + model.uiKey"
-                  hint="选择「优先中文」后会在提示中建议模型用中文思考，最终回复仍按人格与用户要求生成；留空不设（跟随模型）。"
-                >
-                  <Select
-                    :id="'model-reasoning-lang-' + model.uiKey"
-                    :model-value="modelReasoningLanguageValue(model)"
-                    :disabled="saving || providerForModel(model)?.protocol !== 'openai-compatible'"
-                    @update:model-value="setModelReasoningLanguage(model, $event)"
-                    :options="languageOptions(model)"
-                  />
-                </Field>
-                <Field
-                  v-if="model.type === 'chat'"
-                  label="思考强度 / 等级"
-                  :for="'model-reasoning-effort-' + model.uiKey"
-                  :hint="reasoningEffortNote(model)"
-                >
-                  <Select
-                    :id="'model-reasoning-effort-' + model.uiKey"
-                    :model-value="reasoningEffortValue(model)"
-                    :disabled="saving || !!modelParamsError || providerForModel(model)?.protocol !== 'openai-compatible'"
-                    @update:model-value="setModelReasoningEffort(model, $event)"
-                    :options="effortOptions(model)"
-                  />
-                </Field>
-                <div
-                  v-if="canProbeCompatibility(model)"
-                  class="flex flex-col gap-2 rounded-lg border border-border bg-muted/40 p-3 md:col-span-2"
-                >
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="min-w-0">
-                      <p class="text-[13px] font-medium">思考字段兼容性（草稿）</p>
-                      <p class="mt-0.5 break-all font-mono text-[11px] leading-normal text-muted-foreground">
-                        {{ reasoningCompatibilitySummary(model.reasoning_compatibility) }}
-                      </p>
+
+                <template v-if="editingModelKey === model.uiKey">
+                  <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    <Field label="名称" required :for="'model-name-' + model.uiKey">
+                      <Input
+                        :id="'model-name-' + model.uiKey"
+                        :model-value="model.name"
+                        placeholder="例如：DeepSeek 对话"
+                        :disabled="saving"
+                        @update:model-value="setModelName(model, $event)"
+                      />
+                    </Field>
+                    <Field
+                      label="模型 ID"
+                      required
+                      :for="'model-id-' + model.uiKey"
+                      :hint="
+                        model.saved
+                          ? '已保存模型的 ID 不可修改。'
+                          : '1–80 个字母、数字、点、短横线或下划线，且以字母或数字开头。'
+                      "
+                    >
+                      <Input
+                        :id="'model-id-' + model.uiKey"
+                        :model-value="model.id"
+                        :disabled="saving || model.saved"
+                        placeholder="例如：deepseek-chat"
+                        @update:model-value="setModelId(model, $event)"
+                      />
+                    </Field>
+                    <Field
+                      label="所属连接"
+                      required
+                      :for="'model-provider-' + model.uiKey"
+                      :hint="providers.length ? '请选择已启用的服务商连接。' : '请先添加服务商连接。'"
+                    >
+                      <Select
+                        :id="'model-provider-' + model.uiKey"
+                        :model-value="model.provider"
+                        :disabled="saving || !providers.length"
+                        @update:model-value="setModelProvider(model, $event)"
+                        :options="modelProviderOptions(model)"
+                      />
+                    </Field>
+                    <Field
+                      label="用途"
+                      required
+                      :for="'model-type-' + model.uiKey"
+                      hint="向量模型可填写预期维度，对话模型可填写上下文窗口。"
+                    >
+                      <Select
+                        :id="'model-type-' + model.uiKey"
+                        :model-value="model.type"
+                        :disabled="saving"
+                        @update:model-value="setModelType(model, $event)"
+                        :options="modelTypeOptions(model.type)"
+                      />
+                    </Field>
+                    <div class="md:col-span-2">
+                      <Field
+                        label="模型标识"
+                        required
+                        :for="'model-identifier-' + model.uiKey"
+                        hint="可点击「获取模型列表」从当前连接拉取，或手动填写服务支持的模型标识。"
+                      >
+                        <div class="flex min-w-0 items-center gap-2">
+                          <Input
+                            :id="'model-identifier-' + model.uiKey"
+                            :model-value="model.model"
+                            placeholder="例如：deepseek-chat"
+                            class="flex-1"
+                            :disabled="saving"
+                            @update:model-value="setModelIdentifier(model, $event)"
+                          />
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            class="shrink-0"
+                            :disabled="saving || loading || modelListLoading !== ''"
+                            @click="fetchModelList(model)"
+                          >
+                            <Icon name="refresh" />
+                            {{ modelListLoading === model.uiKey ? "获取中…" : "获取模型列表" }}
+                          </Button>
+                        </div>
+                        <Alert v-if="modelListError" tone="danger" role="alert" class="mt-2 break-all">
+                          {{ modelListError }}
+                        </Alert>
+                        <div
+                          v-if="modelList && modelList.uiKey === model.uiKey"
+                          class="mt-2 rounded-lg border border-border bg-muted/40 p-2"
+                        >
+                          <p class="text-[11px] leading-normal text-muted-foreground">
+                            点击模型可填入模型标识{{ model.type === "chat" ? "，并带出上下文窗口" : "" }}：
+                          </p>
+                          <p
+                            v-if="!modelList.details.length"
+                            class="mt-1 text-xs text-muted-foreground"
+                          >服务未返回任何模型，可手动填写模型标识。</p>
+                          <ul v-else class="mt-1 max-h-56 divide-y divide-border overflow-y-auto">
+                            <li v-for="item in modelList.details" :key="item.id">
+                              <button
+                                type="button"
+                                :disabled="saving || loading"
+                                class="flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+                                @click="applyModelListItem(model, item)"
+                              >
+                                <span class="min-w-0 break-all font-mono text-[11px]">{{ item.id }}</span>
+                                <span
+                                  v-if="typeof item.context_window === 'number'"
+                                  class="shrink-0 text-[11px] tabular-nums text-muted-foreground"
+                                >{{ item.context_window }} tokens</span>
+                              </button>
+                            </li>
+                          </ul>
+                        </div>
+                      </Field>
                     </div>
+                    <Field
+                      v-if="model.type === 'embedding'"
+                      label="预期向量维度"
+                      :for="'model-dimensions-' + model.uiKey"
+                      hint="可选；1–65536 的整数，留空表示不校验。"
+                    >
+                      <Input
+                        :id="'model-dimensions-' + model.uiKey"
+                        type="number"
+                        :model-value="modelDimensionsText"
+                        placeholder="例如：1536"
+                        :disabled="saving"
+                        @update:model-value="onDimensionsInput(model, $event)"
+                      />
+                      <p
+                        v-if="modelDimensionsError"
+                        role="alert"
+                        class="text-[11px] leading-normal text-destructive break-all"
+                      >{{ modelDimensionsError }}</p>
+                    </Field>
+                    <Field
+                      v-if="model.type === 'chat'"
+                      label="上下文窗口（token）"
+                      :for="'model-context-' + model.uiKey"
+                      hint="可选；1–10000000 的整数，留空表示未知。"
+                    >
+                      <Input
+                        :id="'model-context-' + model.uiKey"
+                        type="number"
+                        :model-value="modelContextText"
+                        placeholder="例如：128000"
+                        :disabled="saving"
+                        @update:model-value="onContextInput(model, $event)"
+                      />
+                      <p
+                        v-if="modelContextError"
+                        role="alert"
+                        class="text-[11px] leading-normal text-destructive break-all"
+                      >{{ modelContextError }}</p>
+                    </Field>
+                    <Field
+                      v-if="model.type === 'chat'"
+                      label="思考语言"
+                      :for="'model-reasoning-lang-' + model.uiKey"
+                      hint="选择「优先中文」后会在提示中建议模型用中文思考，最终回复仍按人格与用户要求生成；留空不设（跟随模型）。"
+                    >
+                      <Select
+                        :id="'model-reasoning-lang-' + model.uiKey"
+                        :model-value="modelReasoningLanguageValue(model)"
+                        :disabled="saving || providerForModel(model)?.protocol !== 'openai-compatible'"
+                        @update:model-value="setModelReasoningLanguage(model, $event)"
+                        :options="languageOptions(model)"
+                      />
+                    </Field>
+                    <Field
+                      v-if="model.type === 'chat'"
+                      label="思考强度 / 等级"
+                      :for="'model-reasoning-effort-' + model.uiKey"
+                      :hint="reasoningEffortNote(model)"
+                    >
+                      <Select
+                        :id="'model-reasoning-effort-' + model.uiKey"
+                        :model-value="reasoningEffortValue(model)"
+                        :disabled="saving || !!modelParamsError || providerForModel(model)?.protocol !== 'openai-compatible'"
+                        @update:model-value="setModelReasoningEffort(model, $event)"
+                        :options="effortOptions(model)"
+                      />
+                    </Field>
+                    <div
+                      v-if="canProbeCompatibility(model)"
+                      class="flex flex-col gap-2 rounded-lg border border-border bg-muted/40 p-3 md:col-span-2"
+                    >
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="min-w-0">
+                          <p class="text-[13px] font-medium">思考字段兼容性（草稿）</p>
+                          <p class="mt-0.5 break-all font-mono text-[11px] leading-normal text-muted-foreground">
+                            {{ reasoningCompatibilitySummary(model.reasoning_compatibility) }}
+                          </p>
+                        </div>
+                        <Button
+                          v-if="normalizeReasoningCompatibility(model.reasoning_compatibility)"
+                          variant="ghost"
+                          size="sm"
+                          class="text-destructive hover:text-destructive"
+                          :disabled="saving"
+                          @click="clearModelCompatibility(model)"
+                        >清除已保存兼容性</Button>
+                      </div>
+                      <p class="text-[11px] leading-relaxed text-muted-foreground">
+                        兼容性探测最多调用模型 4 次，会产生用量，只使用合成测试，不写入聊天；探测中可随时取消。验证通过后自动填入草稿，保存配置后生效。
+                      </p>
+                      <div class="flex items-center justify-between gap-4 border-t border-border/70 pt-2">
+                        <div class="min-w-0">
+                          <label
+                            :for="'model-compat-fill-' + model.uiKey"
+                            class="text-xs font-medium"
+                          >缺失思考字段补空（实验性）</label>
+                          <p class="text-[11px] leading-normal text-muted-foreground">
+                            仅在接口未返回思考内容且工具续轮报错时考虑开启；保存配置后生效。
+                          </p>
+                        </div>
+                        <Checkbox
+                          :id="'model-compat-fill-' + model.uiKey"
+                          :model-value="normalizeReasoningCompatibility(model.reasoning_compatibility)?.fill_missing === true"
+                          :disabled="saving"
+                          @update:model-value="setModelCompatFillMissing(model, $event)"
+                        />
+                      </div>
+                    </div>
+                    <div class="md:col-span-2">
+                      <Field
+                        label="模型参数（JSON）"
+                        :for="'model-params-' + model.uiKey"
+                        hint="可选；需为 JSON 对象，例如 {&quot;temperature&quot;: 0.7}。不能覆盖模型、消息、工具、认证或上下文窗口字段。"
+                      >
+                        <Textarea
+                          :id="'model-params-' + model.uiKey"
+                          :model-value="modelParamsText"
+                          :rows="4"
+                          :disabled="saving"
+                          placeholder="{}"
+                          class="font-mono text-xs"
+                          @update:model-value="onParamsInput(model, $event)"
+                        />
+                        <Alert
+                          v-if="modelParamsError"
+                          tone="danger"
+                          role="alert"
+                          class="mt-2 break-all"
+                        >{{ modelParamsError }}</Alert>
+                      </Field>
+                    </div>
+                  </div>
+                </template>
+                <Alert v-if="purposeWarning(model)" tone="warning">
+                  {{ purposeWarning(model) }}
+                </Alert>
+                <Alert v-else-if="model.type === 'chat' && willClearReasoning(model)" tone="warning">
+                  当前连接协议不支持思考语言和兼容设置，保存配置时将清除这两项。
+                </Alert>
+                <Alert
+                  v-if="modelFormErrors[model.uiKey]"
+                  tone="danger"
+                  role="alert"
+                  class="break-all"
+                >{{ modelFormErrors[model.uiKey] }}</Alert>
+                <Alert
+                  v-if="model.configuration_error"
+                  tone="danger"
+                  role="alert"
+                  class="break-all"
+                >{{ model.configuration_error }}</Alert>
+                <Alert
+                  v-if="testResults[model.uiKey] && (!testResults[model.uiKey].ok || editingModelKey === model.uiKey)"
+                  :tone="testResults[model.uiKey].ok ? 'success' : 'danger'"
+                  :role="testResults[model.uiKey].ok ? 'status' : 'alert'"
+                  class="break-all"
+                >
+                  <span class="font-medium">{{ testResults[model.uiKey].message }}</span>
+                  <span
+                    v-if="typeof testResults[model.uiKey].latency_ms === 'number'"
+                    class="ml-2 tabular-nums"
+                  >耗时 {{ testResults[model.uiKey].latency_ms }} ms</span>
+                  <span
+                    v-if="typeof testResults[model.uiKey].dimensions === 'number'"
+                    class="ml-2 tabular-nums"
+                  >维度 {{ testResults[model.uiKey].dimensions }}</span>
+                </Alert>
+                <Alert v-if="compatRunning === model.uiKey" tone="info" role="status">
+                  <span class="flex flex-wrap items-center justify-between gap-2">
+                    <span>正在运行兼容性探测（最多调用模型 4 次，最多约 180 秒），期间请勿重复操作。</span>
+                    <Button variant="outline" size="sm" class="shrink-0" @click="cancelCompatibility">
+                      <Icon name="alert" />取消检测
+                    </Button>
+                  </span>
+                </Alert>
+                <Alert
+                  v-if="compatResults[model.uiKey]"
+                  :tone="compatResults[model.uiKey].verified ? 'success' : 'danger'"
+                  :role="compatResults[model.uiKey].verified ? 'status' : 'alert'"
+                  class="break-all"
+                >
+                  <span class="font-medium">{{ compatResults[model.uiKey].message }}</span>
+                  <span
+                    v-if="typeof compatResults[model.uiKey].requests === 'number'"
+                    class="ml-2 tabular-nums"
+                  >请求 {{ compatResults[model.uiKey].requests }} 次</span>
+                  <span
+                    v-if="typeof compatResults[model.uiKey].input_tokens === 'number' || typeof compatResults[model.uiKey].output_tokens === 'number'"
+                    class="ml-2 tabular-nums"
+                  >
+                    输入 {{ compatResults[model.uiKey].input_tokens ?? "—" }} / 输出
+                    {{ compatResults[model.uiKey].output_tokens ?? "—" }} tokens
+                  </span>
+                  <span
+                    v-if="!compatResults[model.uiKey].verified && compatResults[model.uiKey].stage"
+                    class="ml-2"
+                  >失败阶段：{{ stageLabel(compatResults[model.uiKey].stage) }}</span>
+                  <span
+                    v-if="compatResults[model.uiKey].response_field || compatResults[model.uiKey].request_field"
+                    class="mt-1 block font-mono text-[11px]"
+                  >
+                    读取 {{ compatResults[model.uiKey].response_field || "—" }} → 回传
+                    {{ compatResults[model.uiKey].request_field || "—" }}
+                  </span>
+                  <div
+                    v-if="compatResults[model.uiKey].verified && compatResults[model.uiKey].compatibility"
+                    class="mt-2 flex flex-wrap items-center gap-2"
+                  >
+                    <Badge v-if="compatResults[model.uiKey].applied" variant="success">
+                      已写入当前草稿（待保存）
+                    </Badge>
+                    <Button
+                      v-else
+                      variant="outline"
+                      size="sm"
+                      :disabled="saving"
+                      @click="applyCompatResult(model, compatResults[model.uiKey])"
+                    >应用探测结果</Button>
                     <Button
                       v-if="normalizeReasoningCompatibility(model.reasoning_compatibility)"
                       variant="ghost"
                       size="sm"
-                      class="text-destructive hover:text-destructive"
                       :disabled="saving"
                       @click="clearModelCompatibility(model)"
                     >清除已保存兼容性</Button>
                   </div>
-                  <p class="text-[11px] leading-relaxed text-muted-foreground">
-                    兼容性探测最多调用模型 4 次，会产生用量，只使用合成测试，不写入聊天；探测中可随时取消。验证通过后自动填入草稿，保存配置后生效。
-                  </p>
-                  <div class="flex items-center justify-between gap-4 border-t border-border/70 pt-2">
-                    <div class="min-w-0">
-                      <label
-                        :for="'model-compat-fill-' + model.uiKey"
-                        class="text-xs font-medium"
-                      >缺失思考字段补空（实验性）</label>
-                      <p class="text-[11px] leading-normal text-muted-foreground">
-                        仅在接口未返回思考内容且工具续轮报错时考虑开启；保存配置后生效。
-                      </p>
-                    </div>
-                    <Checkbox
-                      :id="'model-compat-fill-' + model.uiKey"
-                      :model-value="normalizeReasoningCompatibility(model.reasoning_compatibility)?.fill_missing === true"
-                      :disabled="saving"
-                      @update:model-value="setModelCompatFillMissing(model, $event)"
-                    />
+                </Alert>
+                <ConfirmBar
+                  v-if="deleteModelKey === model.uiKey"
+                  :message="model.saved
+                    ? '确认删除模型「' + (model.name || model.id) + '」？用途绑定与人格覆盖中的引用会一并清空，保存配置后生效。'
+                    : '确认删除未保存的模型草稿「' + (model.name || model.id) + '」？已有模型的绑定不会改变。'"
+                  confirm-label="确认删除"
+                  :busy="saving"
+                  @confirm="confirmDeleteModel(model)"
+                  @cancel="deleteModelKey = ''"
+                />
+                <div v-if="editingModelKey === model.uiKey" class="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      :disabled="saving || testingId !== '' || compatRunning !== ''"
+                      @click="runTest(model)"
+                    >
+                      <Icon name="spark" />{{ testingId === model.uiKey ? "测试中…" : "测试草稿" }}
+                    </Button>
+                    <Button
+                      v-if="canProbeCompatibility(model)"
+                      variant="outline"
+                      size="sm"
+                      :disabled="saving || compatRunning !== '' || testingId !== ''"
+                      title="可能需要较长时间（最多约 180 秒）"
+                      @click="probeCompatibility(model)"
+                    >
+                      <Icon name="sliders" />{{
+                        compatRunning === model.uiKey ? "探测中…" : "兼容性探测"
+                      }}
+                    </Button>
+                  </div>
+                  <div class="ml-auto flex items-center gap-2">
+                    <Button variant="ghost" size="sm" :disabled="saving" @click="cancelModelEdit(model)">取消</Button>
+                    <Button size="sm" :disabled="saving" @click="finishModelEdit(model)"><Icon name="check" />完成</Button>
                   </div>
                 </div>
-                <div class="md:col-span-2">
-                  <Field
-                    label="模型参数（JSON）"
-                    :for="'model-params-' + model.uiKey"
-                    hint="可选；需为 JSON 对象，例如 {&quot;temperature&quot;: 0.7}。不能覆盖模型、消息、工具、认证或上下文窗口字段。"
-                  >
-                    <Textarea
-                      :id="'model-params-' + model.uiKey"
-                      :model-value="modelParamsText"
-                      :rows="4"
-                      :disabled="saving"
-                      placeholder="{}"
-                      class="font-mono text-xs"
-                      @update:model-value="onParamsInput(model, $event)"
-                    />
-                    <Alert
-                      v-if="modelParamsError"
-                      tone="danger"
-                      role="alert"
-                      class="mt-2 break-all"
-                    >{{ modelParamsError }}</Alert>
-                  </Field>
-                </div>
-              </div>
-            </template>
-            <template v-else>
-              <p class="break-all font-mono text-xs leading-relaxed text-muted-foreground">
-                {{ model.model || "未填写模型标识" }}
-              </p>
-              <div
-                class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] leading-normal tabular-nums text-muted-foreground"
-              >
-                <span v-if="model.type === 'embedding' && model.dimensions != null">预期维度 {{ model.dimensions }}</span>
-                <span v-if="model.type === 'chat' && model.context_window != null">
-                  上下文 {{ model.context_window }} token
-                </span>
-                <span v-if="model.type === 'chat' && model.reasoning_language">
-                  思考语言 {{ model.reasoning_language === 'zh' ? '优先中文' : model.reasoning_language }}
-                </span>
-                <span v-if="model.type === 'chat' && reasoningEffortValue(model)">
-                  思考等级 {{ reasoningEffortValue(model) === 'custom' ? '自定义' : reasoningEffortValue(model) }}
-                </span>
-                <span
-                  v-if="model.type === 'chat' && normalizeReasoningCompatibility(model.reasoning_compatibility)"
-                  class="break-all font-mono"
-                >
-                  兼容：{{ reasoningCompatibilitySummary(model.reasoning_compatibility) }}
-                </span>
-                <span v-if="parameterCount(model)">参数 {{ parameterCount(model) }} 项</span>
-                <span v-if="!hasExtraSettings(model)">未设置附加参数</span>
-              </div>
-            </template>
+              </article>
+            </div>
 
-            <Alert v-if="purposeWarning(model)" tone="warning">
-              {{ purposeWarning(model) }}
-            </Alert>
-            <Alert v-else-if="model.type === 'chat' && willClearReasoning(model)" tone="warning">
-              当前连接协议不支持思考语言和兼容设置，保存配置时将清除这两项。
-            </Alert>
-            <Alert
-              v-if="modelFormErrors[model.uiKey]"
-              tone="danger"
-              role="alert"
-              class="break-all"
-            >{{ modelFormErrors[model.uiKey] }}</Alert>
-            <Alert
-              v-if="model.configuration_error"
-              tone="danger"
-              role="alert"
-              class="break-all"
-            >{{ model.configuration_error }}</Alert>
-            <Alert
-              v-if="testResults[model.uiKey]"
-              :tone="testResults[model.uiKey].ok ? 'success' : 'danger'"
-              :role="testResults[model.uiKey].ok ? 'status' : 'alert'"
-              class="break-all"
-            >
-              <span class="font-medium">{{ testResults[model.uiKey].message }}</span>
-              <span
-                v-if="typeof testResults[model.uiKey].latency_ms === 'number'"
-                class="ml-2 tabular-nums"
-              >耗时 {{ testResults[model.uiKey].latency_ms }} ms</span>
-              <span
-                v-if="typeof testResults[model.uiKey].dimensions === 'number'"
-                class="ml-2 tabular-nums"
-              >维度 {{ testResults[model.uiKey].dimensions }}</span>
-            </Alert>
-            <Alert v-if="compatRunning === model.uiKey" tone="info" role="status">
-              <span class="flex flex-wrap items-center justify-between gap-2">
-                <span>正在运行兼容性探测（最多调用模型 4 次，最多约 180 秒），期间请勿重复操作。</span>
-                <Button variant="outline" size="sm" class="shrink-0" @click="cancelCompatibility">
-                  <Icon name="alert" />取消检测
-                </Button>
+            <div v-else class="flex flex-col items-center gap-3 border-t border-border px-4 py-7 text-center">
+              <span class="grid size-10 place-items-center rounded-xl bg-primary-soft text-accent-foreground">
+                <Icon name="cube" class="size-5" />
               </span>
-            </Alert>
-            <Alert
-              v-if="compatResults[model.uiKey]"
-              :tone="compatResults[model.uiKey].verified ? 'success' : 'danger'"
-              :role="compatResults[model.uiKey].verified ? 'status' : 'alert'"
-              class="break-all"
-            >
-              <span class="font-medium">{{ compatResults[model.uiKey].message }}</span>
-              <span
-                v-if="typeof compatResults[model.uiKey].requests === 'number'"
-                class="ml-2 tabular-nums"
-              >请求 {{ compatResults[model.uiKey].requests }} 次</span>
-              <span
-                v-if="typeof compatResults[model.uiKey].input_tokens === 'number' || typeof compatResults[model.uiKey].output_tokens === 'number'"
-                class="ml-2 tabular-nums"
-              >
-                输入 {{ compatResults[model.uiKey].input_tokens ?? "—" }} / 输出
-                {{ compatResults[model.uiKey].output_tokens ?? "—" }} tokens
-              </span>
-              <span
-                v-if="!compatResults[model.uiKey].verified && compatResults[model.uiKey].stage"
-                class="ml-2"
-              >失败阶段：{{ stageLabel(compatResults[model.uiKey].stage) }}</span>
-              <span
-                v-if="compatResults[model.uiKey].response_field || compatResults[model.uiKey].request_field"
-                class="mt-1 block font-mono text-[11px]"
-              >
-                读取 {{ compatResults[model.uiKey].response_field || "—" }} → 回传
-                {{ compatResults[model.uiKey].request_field || "—" }}
-              </span>
-              <div
-                v-if="compatResults[model.uiKey].verified && compatResults[model.uiKey].compatibility"
-                class="mt-2 flex flex-wrap items-center gap-2"
-              >
-                <Badge v-if="compatResults[model.uiKey].applied" variant="success">
-                  已写入当前草稿（待保存）
-                </Badge>
-                <Button
-                  v-else
-                  variant="outline"
-                  size="sm"
-                  :disabled="saving"
-                  @click="applyCompatResult(model, compatResults[model.uiKey])"
-                >应用探测结果</Button>
-                <Button
-                  v-if="normalizeReasoningCompatibility(model.reasoning_compatibility)"
-                  variant="ghost"
-                  size="sm"
-                  :disabled="saving"
-                  @click="clearModelCompatibility(model)"
-                >清除已保存兼容性</Button>
-              </div>
-            </Alert>
-            <ConfirmBar
-              v-if="deleteModelKey === model.uiKey"
-              :message="model.saved
-                ? '确认删除模型「' + (model.name || model.id) + '」？用途绑定与人格覆盖中的引用会一并清空，保存配置后生效。'
-                : '确认删除未保存的模型草稿「' + (model.name || model.id) + '」？已有模型的绑定不会改变。'"
-              confirm-label="确认删除"
-              :busy="saving"
-              @confirm="confirmDeleteModel(model)"
-              @cancel="deleteModelKey = ''"
-            />
-          </CardContent>
-
-          <CardFooter class="flex-wrap justify-between gap-2">
-            <div
-              v-if="editingModelKey === model.uiKey"
-              class="flex flex-wrap items-center gap-2"
-            >
-              <Button
-                variant="outline"
-                size="sm"
-                :disabled="saving || testingId !== '' || compatRunning !== ''"
-                @click="probeDraft(model)"
-              >
-                <Icon name="spark" />{{ testingId === model.uiKey ? "测试中…" : "测试草稿" }}
-              </Button>
-              <Button
-                v-if="canProbeCompatibility(model)"
-                variant="outline"
-                size="sm"
-                :disabled="saving || compatRunning !== '' || testingId !== ''"
-                title="可能需要较长时间（最多约 180 秒）"
-                @click="probeCompatibility(model)"
-              >
-                <Icon name="sliders" />{{
-                  compatRunning === model.uiKey ? "探测中…" : "兼容性探测"
-                }}
-              </Button>
+              <p class="text-sm font-medium">{{ currentModels.length ? "没有符合筛选条件的模型" : "当前服务商下还没有模型" }}</p>
+              <Button v-if="currentModels.length" variant="outline" size="sm" @click="purposeFilter = ''">查看全部模型</Button>
+              <Button v-else class="dark:text-background" size="sm" :disabled="saving" @click="addModel"><Icon name="plus" />新增模型</Button>
             </div>
-            <div v-else class="flex flex-wrap items-center gap-2">
-              <Button
-                v-if="isModelSavedUnchanged(model)"
-                variant="outline"
-                size="sm"
-                :disabled="saving || testingId !== '' || compatRunning !== ''"
-                @click="testSaved(model)"
-              >
-                <Icon name="spark" />{{ testingId === model.uiKey ? "测试中…" : "测试连接" }}
-              </Button>
-              <Button
-                v-else
-                variant="outline"
-                size="sm"
-                :disabled="saving || testingId !== '' || compatRunning !== ''"
-                @click="probeDraft(model)"
-              >
-                <Icon name="spark" />{{ testingId === model.uiKey ? "测试中…" : "测试草稿" }}
-              </Button>
-              <Button
-                v-if="canProbeCompatibility(model)"
-                variant="outline"
-                size="sm"
-                :disabled="saving || compatRunning !== '' || testingId !== ''"
-                title="可能需要较长时间（最多约 180 秒）"
-                @click="probeCompatibility(model)"
-              >
-                <Icon name="sliders" />{{
-                  compatRunning === model.uiKey ? "探测中…" : "兼容性探测"
-                }}
-              </Button>
-            </div>
-            <div class="flex shrink-0 items-center gap-2">
-              <template v-if="editingModelKey === model.uiKey">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  :disabled="saving"
-                  @click="cancelModelEdit(model)"
-                >取消</Button>
-                <Button size="sm" :disabled="saving" @click="finishModelEdit(model)">
-                  <Icon name="check" />完成
-                </Button>
-              </template>
-              <template v-else>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  :disabled="saving"
-                  @click="startModelEdit(model)"
-                >
-                  <Icon name="sliders" />编辑
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  class="text-destructive hover:text-destructive"
-                  :disabled="saving"
-                  @click="requestDeleteModel(model)"
-                >删除</Button>
-              </template>
-            </div>
-          </CardFooter>
-        </Card>
+          </section>
+        </div>
       </div>
-
-      <Card v-else>
-        <CardContent class="flex flex-col items-center gap-2 py-7 text-center">
-          <span class="mb-1 grid size-10 place-items-center rounded-xl bg-primary-soft text-accent-foreground">
-            <Icon name="cube" class="size-5" />
-          </span>
-          <p class="text-sm font-semibold">
-            {{ models.length ? "没有符合筛选条件的模型" : "还没有添加模型" }}
-          </p>
-          <p v-if="!models.length" class="text-balance text-xs leading-relaxed text-muted-foreground">
-            {{ providers.length ? "点击「新增模型」，选择服务商和模型用途。" : "先添加服务商连接，再选择要使用的模型。" }}
-          </p>
-          <Button
-            v-else
-            variant="outline"
-            size="sm"
-            class="mt-1"
-            @click="clearFilters"
-          >查看全部模型</Button>
-        </CardContent>
-      </Card>
-    </section>
+    </div>
 
     <div
       v-if="dirty"
       class="sticky bottom-0 z-10 mt-6 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-border bg-card/95 px-4 py-3 backdrop-blur"
     >
       <Alert v-if="hiddenSettingChanges" tone="warning" class="w-full break-all">
-        保存时将清除 {{ hiddenSettingChanges }} 个未显示模型的不兼容设置，请清除筛选后核对。
+        保存时将清除 {{ hiddenSettingChanges }} 个未显示模型的不兼容设置，请切换服务商或清除筛选后核对。
       </Alert>
       <div class="mr-auto flex min-w-0 flex-wrap items-center gap-2">
         <Badge variant="warning">有未保存改动</Badge>
-        <span class="min-w-0 text-[11px] leading-normal text-muted-foreground">
+        <span v-if="clearingKeys" class="text-xs text-warning">保存后将清除 {{ clearingKeys }} 个服务商的密钥。</span>
+        <span v-else class="hidden text-xs leading-normal text-muted-foreground sm:inline">
           保存后新配置将用于下一次请求。
         </span>
       </div>

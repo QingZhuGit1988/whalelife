@@ -14,6 +14,21 @@ const templates = await import(new URL("../frontend/src/lib/provider-templates.t
 const settingsSync = await import(new URL("../frontend/src/lib/settings-sync.ts", import.meta.url).href);
 const sessionInit = await import(new URL("../frontend/src/lib/legacy-session.ts", import.meta.url).href);
 
+test("模型工作台按连接 ID 区分同名服务商，保留原模型和提交顺序，新连接不认领孤立引用", async () => {
+  const { groupProviderModels, emptyProvider } = await import(new URL("../frontend/src/lib/model-config.ts", import.meta.url).href);
+  const providers = ["a", "b", "c"].map(id => ({ id, name: "同名服务" }));
+  const models = ["b", "provider1", "a", "b", ""].map((provider, i) => ({ provider, id: "m" + i }));
+  const { groups, unassigned } = groupProviderModels(providers, models);
+  assert.deepEqual(groups.get("a"), [models[2]]);
+  assert.deepEqual(groups.get("b"), [models[0], models[3]]);
+  assert.deepEqual(groups.get("c"), []);
+  assert.deepEqual(unassigned, [models[1], models[4]]);
+  assert.equal(unassigned[0], models[1]);
+  assert.equal(emptyProvider(providers, models).id, "provider2");
+  assert.deepEqual(groupProviderModels([], models).unassigned, models);
+  assert.deepEqual(models.map(model => model.provider), ["b", "provider1", "a", "b", ""]);
+});
+
 test("概览和插件管理按所属插件选择同一入口，设置优先，其次导航，保留嵌套路径", async () => {
   const { primaryPluginPage, pageHash } = await import(new URL("../frontend/src/lib/plugin-pages.ts", import.meta.url).href);
   const pages = [

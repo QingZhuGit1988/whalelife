@@ -138,9 +138,10 @@ export function uniqueId(prefix: string, taken: Iterable<string>) {
   return prefix + index
 }
 
-export function emptyProvider(providers: ProviderDraft[]): ProviderDraft {
+// 未关联的模型仍保留原连接 ID。新建草稿时避免把这些模型自动挂到新连接上。
+export function emptyProvider(providers: ProviderDraft[], models: ModelDraft[] = []): ProviderDraft {
   return {
-    id: uniqueId("provider", providers.map((p) => p.id)),
+    id: uniqueId("provider", [...providers.map((p) => p.id), ...models.map((m) => m.provider)]),
     name: "",
     protocol: "openai-compatible",
     base_url: "",
@@ -150,6 +151,18 @@ export function emptyProvider(providers: ProviderDraft[]): ProviderDraft {
     has_key: false,
     api_key: "",
   }
+}
+
+/** 展示分组仅引用原草稿，不改写提交顺序或未关联模型的 provider。 */
+export function groupProviderModels<T extends ModelDraft>(providers: ProviderDraft[], models: T[]) {
+  const groups = new Map<string, T[]>()
+  const unassigned: T[] = []
+  for (const provider of providers) groups.set(provider.id, [])
+  for (const model of models) {
+    const group = groups.get(model.provider) ?? unassigned
+    group.push(model)
+  }
+  return { groups, unassigned }
 }
 
 export function emptyModel(models: ModelDraft[], provider: string): ModelDraft {

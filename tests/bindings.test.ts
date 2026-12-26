@@ -189,6 +189,7 @@ async function withBindingForm(
   const nodes: any = {
     "#active-persona": { value: "whale" },
     "#active-persona-routing": { textContent: "" },
+    "#switch-new-console": {},
     "[type=submit]": { disabled: false },
     "#bindings-error": { textContent: "" },
     "#active-session": { value: app.state.session },
@@ -241,6 +242,37 @@ async function withBindingForm(
     Object.defineProperty(globalThis, "FormData", formDataDescriptor);
   }
 }
+
+test("使用配置在人格下方提供唯一的新版入口，重绘后仍检查草稿且不提交表单", async () => {
+  const app = uiFixture();
+  const html = renderBindings(app);
+  assert.equal(html.match(/id="switch-new-console"/g)?.length, 1);
+  assert.match(html, /class="bindings-side">[\s\S]*?<h2>人格配置<\/h2>[\s\S]*?<h2>控制台界面<\/h2>[\s\S]*?id="switch-new-console"[^>]*href="\/new">体验新版控制台/);
+  const confirmations: string[] = [];
+  let pending = false;
+  app.hasUnsentComposer = () => pending;
+  app.confirmSwitchConsole = (href: string) => confirmations.push(href);
+  app.saveConfig = () => assert.fail("切版不应写入配置");
+  await withBindingForm(app, async (form, _values, nodes) => {
+    const link = nodes["#switch-new-console"];
+    let prevented = 0;
+    const click = { button: 0, preventDefault: () => prevented++ };
+    link.onclick(click);
+    assert.equal(prevented, 0);
+    pending = true;
+    link.onclick({ ...click, ctrlKey: true });
+    link.onclick({ ...click, button: 1 });
+    assert.equal(prevented, 0);
+    assert.deepEqual(confirmations, []);
+    nodes["#switch-new-console"] = {};
+    bindBindings(app);
+    form.oninput();
+    nodes["#switch-new-console"].onclick(click);
+    assert.equal(prevented, 1);
+    assert.deepEqual(confirmations, ["/new"]);
+    assert.equal(app.bindingsDirty, true);
+  });
+});
 
 test("one bindings submit saves model and persona together while keeping the current session", async () => {
   const app = uiFixture();
@@ -302,6 +334,28 @@ test("current session changes only after explicit apply; rejected switches keep 
     assert.equal(apply.disabled, true);
   });
   assert.doesNotMatch(renderBindings(app), /name="timezone"|id="timezone-options"/);
+});
+
+test("暂停自动跟随时可主动切回原会话，选择本身不提交", async () => {
+  const app = uiFixture();
+  app.state.session = "one";
+  app.sessionFollowPaused = true;
+  const switches: string[] = [];
+  app.toast = () => {};
+  app.useSession = async (id: string) => switches.push(id);
+  await withBindingForm(app, async (_form, _values, nodes) => {
+    const select = nodes["#active-session"], apply = nodes["#apply-session"];
+    assert.match(nodes["#session-switch-error"].textContent, /未发图片/);
+    assert.equal(select.value, "one");
+    assert.equal(apply.disabled, false);
+    select.value = "two";
+    select.onchange();
+    select.value = "one";
+    select.onchange();
+    assert.deepEqual(switches, []);
+    await apply.onclick();
+    assert.deepEqual(switches, ["one"]);
+  });
 });
 
 test("busy chat blocks persona changes even if a disabled selector is bypassed", async () => {

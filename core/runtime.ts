@@ -35,6 +35,7 @@ export class Runtime {
   readonly packageRecoveryBlocks = new Map<string, string>();
   events: PluginEvents;
   private actions: Promise<unknown> = Promise.resolve();
+  private readonly loadingPaths = new Map<string, Promise<any>>();
   private closing = false;
   private managementLifetime = new AbortController();
   get packageSignal() { return this.managementLifetime.signal; }
@@ -309,10 +310,29 @@ export class Runtime {
       }
     }
   }
-  async loadPath(id: string) {
+  async loadPath(id: string): Promise<any> {
     if (this.closing) throw Error("核心正在关闭");
     if (!validPluginId(id)) throw Error("插件 ID 无效");
+    // Parallel ctx.plugin calls and directory discovery must share the entire
+    // load, from manifest lookup through cleanup on failure. Siblings can run
+    // independently, including when their parent is still in apply().
+    const pending = this.loadingPaths.get(id);
+    if (pending) {
+      // A parent can reload before its first child lookup creates a record.
+      // Finish that lookup, then let the new parent load its own child.
+      const parent = id.includes("/") && this.records.get(id.slice(0, id.lastIndexOf("/")));
+      const loaded = await pending;
+      if (parent && loaded.parent !== parent && this.records.get(parent.id) === parent)
+        return this.loadPath(id);
+      return loaded;
+    }
     if (this.records.get(id)?.status === "active") return this.records.get(id);
+    const loading = this.loadInstalled(id);
+    this.loadingPaths.set(id, loading);
+    try { return await loading; }
+    finally { this.loadingPaths.delete(id); }
+  }
+  private async loadInstalled(id: string) {
     const parts = id.split("/");
     const parent =
       parts.length > 1
@@ -807,19 +827,25 @@ export class Runtime {
     if (!record) throw Error("插件不存在");
     if (record.manifest.builtin && !internal) throw Error("内置插件不可卸载");
     if (record.stopping) return record.stopping;
+    const loading = this.loadingPaths.get(id);
+    const interrupted = record.status === "loading";
     record.stopping = (async () => {
     record.controller?.abort(Error("插件已停用"));
     for (const child of this.records.values())
-      if (child.parent === record && child.status === "active")
+      if (child.parent === record && (child.status === "active" || child.status === "loading"))
         await this.stop(child.id, true, "父插件未启用：" + id);
     await record.fork?.dispose();
     await record.execution?.close();
-    if (record.status !== "failed") { record.status = "stopped"; record.error = undefined; }
+    // Closing the worker interrupts a pending start. Finish that attempt before
+    // a reload can join it or its failure can overwrite the requested stop.
+    if (loading) await loading;
+    if (interrupted || record.status !== "failed") { record.status = "stopped"; record.error = undefined; }
     if (reason && this.pluginState.enabled(id)) { record.status = "blocked"; record.error = reason; }
     this.logger.info("插件卸载", { id });
     for (const other of this.records.values())
       if (
-        other.status === "active" &&
+        // An ancestor may already be waiting for this child's cleanup.
+        other.status === "active" && !other.stopping &&
         [...other.dependencies].some((n: any) => {
           let at = other;
           while (at) {

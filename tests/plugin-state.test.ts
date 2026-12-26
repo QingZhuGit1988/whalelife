@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Runtime } from "../core/runtime.ts";
+import { PluginProcess } from "../core/plugin-process.ts";
 import { boot } from "../core/index.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
 import { startWeb } from "../core/web.ts";
@@ -83,6 +84,250 @@ test("parent off blocks children; child choices survive explicit loading, parent
   assert.equal(runtime.records.get("qq/manual").status, "stopped");
   assert.equal(runtime.records.get("qq/auto").status, "active");
   assert.equal(f.hits.filter(x => x === "qq/manual").length, 1);
+});
+
+async function childFixture(t: TestContext, gate?: (id: string) => Promise<boolean>) {
+  const root = await temporaryDirectory("whale-concurrent-child-");
+  const runtime = new Runtime(root, { info() {}, warn() {}, error() {} } as any);
+  // A duplicate process would disappear from runtime.records. Track every start
+  // so that even a regression cannot leave the unlisted process behind.
+  const processes: PluginProcess[] = [];
+  const start = PluginProcess.prototype.start;
+  t.mock.method(PluginProcess.prototype, "start", function (this: PluginProcess, dir: string) {
+    processes.push(this);
+    return start.call(this, dir);
+  });
+  t.after(async () => {
+    try { await runtime.bus.stop(); }
+    finally { await Promise.all(processes.map(p => p.close())); }
+  });
+  const events: [string, number][] = [];
+  const pids = (event: string) => events.filter(([name]) => name === event).map(([, pid]) => pid);
+  await runtime.builtin("probe", { gate, note(name: string, pid: number) { events.push([name, pid]); } });
+  await runtime.bus.start();
+  async function plugin(id: string, body: string, depends: string[] = []) {
+    const dir = join(root, "plugins", id.split("/").join("/sub/"));
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "plugin.yaml"), JSON.stringify({
+      id: id.split("/").at(-1), name: id, description: "fixture", version: "1.0.0", depends: ["probe", ...depends],
+    }));
+    await writeFile(join(dir, "index.ts"), `export async function apply(ctx) {
+      const probe = ctx.get("probe"), note = name => probe.note(name, process.pid);
+      ${body}
+    }`);
+  }
+  async function update() {
+    runtime.events.emit("memory/updated", { session: "fixture" });
+    await runtime.events.drain();
+  }
+  return { runtime, processes, plugin, pids, update };
+}
+
+test("concurrent child registration owns one worker and one subscription through stop and reload", async t => {
+  const { runtime, processes, plugin, pids, update } = await childFixture(t);
+  await plugin("parent", `
+    const register = () => ctx.plugin({ id: "child", apply() {} });
+    const pair = await Promise.all([register(), register()]);
+    for (const result of [...pair, await register()]) note(result.id + ":" + result.status);
+  `);
+  await plugin("parent/child", `
+    note("apply");
+    ctx.on("whalelife/ready", () => note("ready"));
+    ctx.on("memory/updated", () => note("updated"));
+    ctx.effect(() => () => note("cleanup"));
+  `);
+  await runtime.scan();
+  const parent = runtime.records.get("parent"), child = runtime.records.get("parent/child");
+  assert.equal(parent.status, "active", parent.error);
+  assert.equal(child.status, "active", child.error);
+  assert.equal(runtime.list().filter(p => p.id === "parent/child").length, 1);
+  const pid = child.execution.pid;
+  assert.notEqual(pid, process.pid);
+  assert.notEqual(pid, parent.execution.pid);
+  assert.deepEqual(pids("parent/child:active"), Array(3).fill(parent.execution.pid));
+  runtime.events.emit("whalelife/ready", { at: new Date().toISOString() });
+  await update();
+  await runtime.action("parent/child", "stop");
+  await update();
+  assert.deepEqual(pids("apply"), [pid]);
+  assert.deepEqual(pids("ready"), [pid]);
+  assert.deepEqual(pids("updated"), [pid]);
+  assert.deepEqual(pids("cleanup"), [pid]);
+  assert.equal(child.execution.dead, true);
+  assert.equal(processes.length, 2);
+
+  await runtime.action("parent", "reload");
+  assert.equal(pids("parent/child:stopped").length, 3);
+  assert.deepEqual(pids("apply"), [pid]);
+  const restarted = await runtime.action("parent/child", "start");
+  await runtime.events.drain();
+  await runtime.action("parent", "reload");
+  const fresh = runtime.records.get("parent/child");
+  assert.equal(restarted.execution.dead, true);
+  assert.equal(fresh.parent, runtime.records.get("parent"));
+  await update();
+  await runtime.action("parent", "stop");
+  await update();
+  const generations = [pid, restarted.execution.pid, fresh.execution.pid];
+  assert.deepEqual(pids("apply"), generations);
+  assert.deepEqual(pids("ready"), generations);
+  assert.deepEqual(pids("cleanup"), generations);
+  assert.deepEqual(pids("updated"), [pid, fresh.execution.pid]);
+  assert.equal(fresh.execution.dead, true);
+});
+
+test("concurrent child registration shares a failed start, permits a retry and lets siblings start in parallel", async t => {
+  let release!: () => void;
+  const started = new Set<string>();
+  const both = new Promise<void>(resolve => { release = resolve; });
+  const { runtime, processes, plugin, pids, update } = await childFixture(t, async id => {
+    const first = !started.has(id);
+    started.add(id);
+    if (started.size === 2) release();
+    await both;
+    return first;
+  });
+  await plugin("parent", `
+    const register = () => ctx.plugin({ id: "child", apply() {} });
+    const first = await Promise.all([register(), register(), ctx.plugin({ id: "sibling", apply() {} })]);
+    for (const result of first) note(result.id + ":" + result.status + ":" + (result.error ?? ""));
+    for (const result of await Promise.all([register(), register()])) note("retry:" + result.status);
+  `);
+  await plugin("parent/child", `
+    note("apply");
+    ctx.on("memory/updated", () => note("updated"));
+    ctx.effect(() => () => note("cleanup"));
+    if (await probe.gate("child")) throw Error("first attempt");
+  `);
+  await plugin("parent/sibling", 'await probe.gate("sibling");');
+  await runtime.scan();
+  const parent = runtime.records.get("parent"), child = runtime.records.get("parent/child");
+  assert.equal(parent.status, "active", parent.error);
+  assert.equal(child.status, "active", child.error);
+  assert.equal(pids("parent/child:failed:first attempt").length, 2);
+  assert.equal(pids("parent/sibling:active:").length, 1);
+  assert.equal(pids("retry:active").length, 2);
+  assert.equal(processes.length, 4);
+  await update();
+  assert.deepEqual(pids("updated"), [child.execution.pid]);
+  assert.deepEqual(pids("cleanup"), [pids("apply")[0]]);
+  await runtime.action("parent", "stop");
+  assert.deepEqual(pids("cleanup"), pids("apply"));
+});
+
+for (const [target, action] of [["parent/child", "stop"], ["parent/child", "reload"], ["parent", "reload"]]) {
+  test(`concurrent child registration can be interrupted by ${action} of ${target}`, async t => {
+    let enter!: () => void, release!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let first = true;
+    const { runtime, plugin, pids, update } = await childFixture(t, async () => {
+      if (first) { first = false; enter(); await held; }
+      return false;
+    });
+    await plugin("parent", `
+      ctx.on("plugin:parent:load", async () => {
+        const child = { id: "child", apply() {} };
+        await Promise.all([ctx.plugin(child), ctx.plugin(child)]);
+      });
+    `);
+    await runtime.scan();
+    await plugin("parent/child", `
+      note("apply");
+      ctx.on("memory/updated", () => note("updated"));
+      await probe.gate("child");
+    `);
+    runtime.events.emit("plugin:parent:load", {});
+    try {
+      await Promise.race([entered, runtime.events.drain().then(() => assert.fail("expected child start"))]);
+      const old = runtime.records.get("parent/child");
+      await runtime.action(target, action);
+      assert.equal(old.execution.dead, true);
+      assert.equal(old.status, target === "parent" ? "blocked" : "stopped");
+      if (action === "stop") {
+        await update();
+        assert.deepEqual(pids("updated"), []);
+        await runtime.action("parent/child", "start");
+      }
+      const fresh = runtime.records.get("parent/child");
+      assert.equal(fresh.status, "active", fresh.error);
+      assert.notEqual(fresh, old);
+      assert.equal(fresh.parent, runtime.records.get("parent"));
+      await update();
+      assert.deepEqual(pids("apply"), [old.execution.pid, fresh.execution.pid]);
+      assert.deepEqual(pids("updated"), [fresh.execution.pid]);
+    } finally { release(); }
+  });
+}
+
+test("a reloaded parent does not inherit a child lookup started by its previous instance", { timeout: 20000 }, async t => {
+  const { runtime, plugin, pids } = await childFixture(t);
+  await plugin("parent", `
+    ctx.on("plugin:parent:load", () => ctx.plugin({ id: "child" }));
+  `);
+  await runtime.scan();
+  await plugin("parent/child", 'note("apply");');
+  // Delay discovery before a child record exists for stop() to cancel.
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const load = runtime.pluginState.load.bind(runtime.pluginState);
+  t.mock.method(runtime.pluginState, "load", async () => {
+    enter(); await held; await load();
+  }, { times: 1 });
+  runtime.events.emit("plugin:parent:load", {});
+  try {
+    await Promise.race([entered, runtime.events.drain().then(() => assert.fail("expected child lookup"))]);
+    assert.ok(!runtime.records.has("parent/child"));
+    await plugin("parent", `
+      const child = await ctx.plugin({ id: "child" });
+      if (child.status !== "active") throw Error(child.error ?? child.status);
+    `);
+    const loadPath = runtime.loadPath.bind(runtime);
+    t.mock.method(runtime, "loadPath", (id: string) => {
+      const result = loadPath(id);
+      if (id === "parent/child") release();
+      return result;
+    });
+    const parent = await runtime.action("parent", "reload");
+    assert.equal(parent.status, "active", parent.error);
+    const child = runtime.records.get("parent/child");
+    assert.equal(child.parent, parent);
+    assert.equal(child.status, "active", child.error);
+    assert.deepEqual(pids("apply"), [child.execution.pid]);
+  } finally { release(); }
+});
+
+test("dependency loss can stop a parent while its child is starting", { timeout: 20000 }, async t => {
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const { runtime, plugin, pids } = await childFixture(t, async () => {
+    enter(); await held; return true;
+  });
+  await plugin("provider", 'ctx.provide("connection", {});');
+  await plugin("parent", `
+    ctx.on("plugin:parent:load", () => ctx.plugin({ id: "child" }));
+  `, ["connection"]);
+  await runtime.scan();
+  await plugin("parent/child", 'note("apply"); await probe.gate("child");');
+  runtime.events.emit("plugin:parent:load", {});
+  try {
+    await Promise.race([entered, runtime.events.drain().then(() => assert.fail("expected child start"))]);
+    const parent = runtime.records.get("parent"), child = runtime.records.get("parent/child");
+    assert.equal(child.status, "loading");
+    await runtime.action("provider", "stop");
+    assert.equal(parent.status, "blocked");
+    assert.equal(child.status, "blocked");
+    assert.equal(parent.execution.dead, true);
+    assert.equal(child.execution.dead, true);
+    release();
+    await runtime.action("provider", "start");
+    const fresh = runtime.records.get("parent/child");
+    assert.equal(fresh.parent, runtime.records.get("parent"));
+    assert.equal(fresh.status, "active", fresh.error);
+    assert.deepEqual(pids("apply"), [child.execution.pid, fresh.execution.pid]);
+  } finally { release(); }
 });
 
 for (const action of ["stop", "reload"]) {

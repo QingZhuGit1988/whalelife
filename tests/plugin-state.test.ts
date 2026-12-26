@@ -1,11 +1,13 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import fs, { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Runtime } from "../core/runtime.ts";
 import { PluginProcess } from "../core/plugin-process.ts";
+import type { Context } from "../core/context.ts";
 import { boot } from "../core/index.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
 import { startWeb } from "../core/web.ts";
@@ -88,18 +90,19 @@ test("parent off blocks children; child choices survive explicit loading, parent
 
 async function childFixture(t: TestContext, gate?: (id: string) => Promise<boolean>) {
   const root = await temporaryDirectory("whale-concurrent-child-");
-  const runtime = new Runtime(root, { info() {}, warn() {}, error() {} } as any);
+  let runtime: Runtime;
   // A duplicate process would disappear from runtime.records. Track every start
   // so that even a regression cannot leave the unlisted process behind.
   const processes: PluginProcess[] = [];
+  t.after(async () => {
+    try { await runtime?.bus.stop(); }
+    finally { await Promise.all(processes.map(p => p.close())); }
+  });
+  runtime = new Runtime(root, { info() {}, warn() {}, error() {} } as any);
   const start = PluginProcess.prototype.start;
   t.mock.method(PluginProcess.prototype, "start", function (this: PluginProcess, dir: string) {
     processes.push(this);
     return start.call(this, dir);
-  });
-  t.after(async () => {
-    try { await runtime.bus.stop(); }
-    finally { await Promise.all(processes.map(p => p.close())); }
   });
   const events: [string, number][] = [];
   const pids = (event: string) => events.filter(([name]) => name === event).map(([, pid]) => pid);
@@ -115,6 +118,7 @@ async function childFixture(t: TestContext, gate?: (id: string) => Promise<boole
       const probe = ctx.get("probe"), note = name => probe.note(name, process.pid);
       ${body}
     }`);
+    return dir;
   }
   async function update() {
     runtime.events.emit("memory/updated", { session: "fixture" });
@@ -122,6 +126,161 @@ async function childFixture(t: TestContext, gate?: (id: string) => Promise<boole
   }
   return { runtime, processes, plugin, pids, update };
 }
+
+function barrier() {
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  return { ready, release };
+}
+
+test("starting a child during disabled discovery takes effect on the first request", { timeout: 20000 }, async t => {
+  const entered = barrier(), resume = barrier();
+  t.after(resume.release);
+  const { runtime, plugin, pids, processes, update } = await childFixture(t);
+  const id = "parent/child";
+  await plugin("parent", 'ctx.on("plugin:parent:discover", () => ctx.plugin({ id: "child" }));');
+  const dir = await plugin(id, 'note("apply"); ctx.on("memory/updated", () => note("updated"));');
+  await runtime.pluginState.setEnabled(id, false);
+  await runtime.scan();
+  assert.equal(runtime.records.get(id).status, "stopped");
+
+  // Hold the disabled record open while it scans its own subdirectory.
+  const { readdir } = fs;
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  t.mock.method(fs, "readdir", async (path: string, options: any) => {
+    if (path === join(dir, "sub")) { entered.release(); await resume.ready; }
+    return readdir(path, options);
+  });
+  syncBuiltinESMExports();
+  runtime.events.emit("plugin:parent:discover", {});
+  try {
+    await Promise.race([entered.ready, runtime.events.drain().then(() => assert.fail("expected child discovery"))]);
+    const load = runtime.loadPath.bind(runtime);
+    t.mock.method(runtime, "loadPath", (target: string) => {
+      const result = load(target);
+      if (target === id) resume.release();
+      return result;
+    });
+    const enabled = await runtime.action(id, "start");
+    await update();
+    assert.equal(enabled.status, "active", enabled.error);
+    assert.equal(runtime.records.get(id), enabled);
+    assert.equal(runtime.pluginState.enabled(id), true);
+    assert.deepEqual(pids("apply"), [enabled.execution.pid]);
+    assert.deepEqual(pids("updated"), [enabled.execution.pid]);
+    await runtime.action(id, "stop");
+    await update();
+    assert.equal(enabled.execution.dead, true);
+    assert.equal(runtime.pluginState.enabled(id), false);
+    assert.deepEqual(pids("updated"), [enabled.execution.pid]);
+    assert.equal(processes.length, 2);
+  } finally { resume.release(); }
+});
+
+test("a config replacement retry from an exited worker cannot overwrite its replacement's save", { timeout: 20000 }, async t => {
+  const entered = barrier(), resume = barrier(), independent = barrier(), replaced = barrier();
+  t.after(resume.release);
+  const saved = new Set<string>();
+  const { runtime, plugin, pids } = await childFixture(t, async id => {
+    saved.add(id);
+    if (saved.size === 2) independent.release();
+    return true;
+  });
+  const dir = await plugin("writer", `
+    ctx.on("memory/updated", async ({ session }) => {
+      const write = ctx.config.save(session === "new" ? "./pref.json" : "pref.json", { value: session });
+      if (session === "new") {
+        await ctx.config.save("other.json", { value: session });
+        await probe.gate("other file");
+      }
+      await write;
+      note("saved-" + session);
+    });
+  `);
+  await plugin("unrelated", `
+    ctx.on("memory/updated", async ({ session }) => {
+      if (session === "new") {
+        await ctx.config.save("pref.json", { value: session });
+        await probe.gate("other plugin");
+      }
+    });
+  `);
+  await runtime.scan();
+  const old = runtime.records.get("writer");
+  const target = join(dir, "data", "pref.json");
+  const { rename } = fs;
+  const attempts: string[] = [];
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  t.mock.method(fs, "rename", async (from: string, to: string) => {
+    if (to === target) {
+      const { value } = JSON.parse(await readFile(from, "utf8"));
+      attempts.push(value);
+      if (attempts.length === 1) {
+        entered.release();
+        await resume.ready;
+        throw Object.assign(Error("busy"), { code: "EPERM" });
+      }
+      if (value === "old") { await rename(from, to); replaced.release(); return; }
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  runtime.events.emit("memory/updated", { session: "old" });
+  try {
+    await Promise.race([entered.ready, runtime.events.drain().then(() => assert.fail("expected old save"))]);
+    const fresh = await runtime.action("writer", "reload");
+    assert.equal(old.execution.dead, true);
+    assert.equal(fresh.status, "active", fresh.error);
+    runtime.events.emit("memory/updated", { session: "new" });
+    // Wait for independent files, never for the new write queued behind the old one.
+    await Promise.race([independent.ready, runtime.events.drain().then(() => assert.fail("expected independent saves"))]);
+    resume.release();
+    await Promise.all([replaced.ready, runtime.events.drain()]);
+    assert.deepEqual(JSON.parse(await readFile(target, "utf8")), { value: "new" });
+    assert.deepEqual(attempts, ["old", "old", "new"]);
+    assert.deepEqual(pids("saved-new"), [fresh.execution.pid]);
+    assert.deepEqual((await fs.readdir(join(dir, "data"))).sort(), ["other.json", "pref.json"]);
+  } finally { resume.release(); }
+});
+
+test("a failed config save leaves queued writes subject to their own instance lifetime", { timeout: 20000 }, async t => {
+  const entered = barrier(), resume = barrier();
+  t.after(resume.release);
+  const { runtime } = await childFixture(t);
+  const writer = async () => {
+    let config!: Context["config"];
+    await runtime.load("writer", {}, (ctx: Context) => { config = ctx.config; });
+    return config;
+  };
+  const old = await writer();
+  const { rename } = fs;
+  const attempts: string[] = [];
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  t.mock.method(fs, "rename", async (from: string, to: string) => {
+    attempts.push(JSON.parse(await readFile(from, "utf8")).value);
+    if (attempts.length === 1) {
+      entered.release();
+      await resume.ready;
+      throw Error("write failed");
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  const failed = assert.rejects(old.save("pref.json", { value: "first" }), /write failed/);
+  try {
+    await entered.ready;
+    const cancelled = assert.rejects(old.save("./pref.json", { value: "queued" }), /停用/);
+    await runtime.stop("writer");
+    const fresh = await writer();
+    const next = fresh.save("pref.json", { value: "new" });
+    resume.release();
+    await Promise.all([failed, cancelled, next]);
+    assert.deepEqual(attempts, ["first", "new"]);
+    assert.deepEqual(await fresh.read("pref.json"), { value: "new" });
+    await fresh.save("pref.json", { value: "normal" });
+    assert.deepEqual(fresh("pref.json"), { value: "normal" });
+  } finally { resume.release(); }
+});
 
 test("concurrent child registration owns one worker and one subscription through stop and reload", async t => {
   const { runtime, processes, plugin, pids, update } = await childFixture(t);

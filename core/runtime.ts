@@ -36,6 +36,7 @@ export class Runtime {
   events: PluginEvents;
   private actions: Promise<unknown> = Promise.resolve();
   private readonly loadingPaths = new Map<string, Promise<any>>();
+  private readonly configWrites = new Map<string, Promise<void>>();
   private closing = false;
   private managementLifetime = new AbortController();
   get packageSignal() { return this.managementLifetime.signal; }
@@ -421,6 +422,7 @@ export class Runtime {
     record.fork = (parent?.cordis ?? this.bus).plugin(async (native: any) => {
       record.cordis = native;
       const controller = new AbortController();
+      let generation: AbortController | undefined;
       record.controller = controller;
       controller.signal.addEventListener("abort", () => this.optionalServices.refresh(), { once: true });
       const alive = () => controller.signal.throwIfAborted();
@@ -557,8 +559,24 @@ export class Runtime {
         alive();
         record.hibernator?.startupAction();
         const target = configPath(file);
-        await mkdir(join(target, ".."), { recursive: true });
-        await atomic(target, JSON.stringify(value, null, 2));
+        const key = process.platform === "win32" ? target.toLowerCase() : target;
+        const data = JSON.stringify(value, null, 2);
+        const worker = generation?.signal;
+        // A host-side rename (including its retries) can outlive the worker.
+        // Order saves to this file across reloads without holding up stop or other files.
+        const save = async () => {
+          alive();
+          worker?.throwIfAborted();
+          await mkdir(join(target, ".."), { recursive: true });
+          alive();
+          worker?.throwIfAborted();
+          await atomic(target, data);
+        };
+        const previous = this.configWrites.get(key);
+        const write = previous ? previous.then(save, save) : save();
+        this.configWrites.set(key, write);
+        try { await write; }
+        finally { if (this.configWrites.get(key) === write) this.configWrites.delete(key); }
       };
       // Each instance owns its entries, even across reloads of the same plugin ID.
       const modelPresets: ModelPresetsAPI = {
@@ -734,7 +752,6 @@ export class Runtime {
         parentSignal?.addEventListener("abort", () => controller.abort(Error("父插件已停用")), {
           once: true, signal: controller.signal,
         });
-        let generation: AbortController | undefined;
         const hibernationDeclaration = pluginHibernationDeclaration(manifest.hibernation);
         if (isolated && hibernationDeclaration) {
           if (hibernationDeclaration.idleMinutes !== undefined) record.hibernationIdleMinutes = hibernationDeclaration.idleMinutes;
@@ -882,7 +899,14 @@ export class Runtime {
         await this.pluginState.setEnabled(id, true);
       }
       if (action === "reload" && record) await this.stop(id);
-      const loaded = await this.loadPath(id);
+      let loaded = await this.loadPath(id);
+      // A concurrent parent scan may have read the old disabled choice before
+      // this start. Retry only that discovery, never a failed or interrupted start.
+      const parent = loaded.parent;
+      if (action === "start" && loaded.status === "stopped" && !loaded.stopping &&
+          this.records.get(id) === loaded && this.pluginState.enabled(id) &&
+          parent?.status === "active" && !parent.controller.signal.aborted && this.records.get(parent.id) === parent)
+        loaded = await this.loadPath(id);
       await this.resumeBlocked();
       return loaded;
     });

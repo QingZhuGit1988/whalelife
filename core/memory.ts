@@ -193,7 +193,7 @@ async function regularTree(folder: string): Promise<string[]> {
   }
   return result;
 }
-type DeliveryLines = { receipt?: number; message?: number };
+type DeliveryLines = { receipt?: number; confirmedOnly?: boolean; message?: number };
 type EpisodeIndex = {
   size: number; ino: number; dev: number; mtimeMs: number; ctimeMs: number; terminated: boolean;
   lines: number; marks: number[]; deliveries: Map<string, DeliveryLines>;
@@ -657,9 +657,9 @@ export class Memory {
           row.id.startsWith("sent_") ? row.id : undefined);
         if (key) {
           const refs = index.deliveries.get(key);
-          index.deliveries.set(key, projected
-            ? { ...refs, receipt: refs?.receipt ?? index.lines }
-            : { ...refs, message: index.lines });
+          if (!projected) index.deliveries.set(key, { ...refs, message: index.lines });
+          else if (refs?.receipt === undefined)
+            index.deliveries.set(key, { ...refs, receipt: index.lines, confirmedOnly: !!row.confirmation_only });
         }
       }
       index.lines += 1;
@@ -698,7 +698,7 @@ export class Memory {
       if (++at >= end) break;
     }
   }
-  /** Project at the first sent receipt, using the last materialized message when present. */
+  /** Match conversationRows even when the confirmed text arrived before its receipt. */
   async readConversationPage(id: string, limit: number, before?: number) {
     const { files, total } = await this.indexedEpisodes(id);
     const until = Math.min(before ?? total, total);
@@ -718,13 +718,16 @@ export class Memory {
           if (typeof key === "string" && key.startsWith("sent_")) {
             const first = files.find(part => part.index.deliveries.get(key)?.receipt !== undefined);
             if (first) {
-              if (!projected || first !== files[i] || first.index.deliveries.get(key)!.receipt !== at) continue;
-              message = projected;
+              const refs = first.index.deliveries.get(key)!;
               const last = files.findLast(part => part.index.deliveries.get(key)?.message !== undefined);
-              if (last) {
+              const receiptAt = first.base + refs.receipt!;
+              const messageAt = last && last.base + last.index.deliveries.get(key)!.message!;
+              const anchor = refs.confirmedOnly && messageAt !== undefined ? Math.min(receiptAt, messageAt) : receiptAt;
+              if (base + at !== anchor) continue;
+              if (last && projected) {
                 const line = last.index.deliveries.get(key)!.message!;
                 for await (const entry of this.readEpisodeRows(last.file, last.index, line, line + 1)) message = entry.row;
-              }
+              } else message = projected ?? row;
             }
           }
           newest.push({ at: base + at, row: message });
@@ -777,7 +780,7 @@ export class Memory {
       return { id: input.id, recordIds: [...input.recordIds], duplicate: false };
     });
   }
-  appendEvent(line: any, options: { once?: boolean } = {}) {
+  appendEvent(line: any, options: { once?: boolean; deferNotification?: (notify: () => void) => void } = {}) {
     return this.serial(async () => {
       // Check under the same write queue: a previous append may have committed
       // before a later metadata write failed. Never repeat that message/event.
@@ -841,8 +844,12 @@ export class Memory {
         JSON.stringify(index.sessions[line.session], null, 2),
       );
       this.logger.info("记忆写入", { file, count: 1 });
-      this.notify("memory/recorded", saved);
-      if (saved.type === "message") this.notify(saved.role === "user" ? "channel/message" : "channel/reply", saved);
+      const notify = () => {
+        this.notify("memory/recorded", saved);
+        if (saved.type === "message") this.notify(saved.role === "user" ? "channel/message" : "channel/reply", saved);
+      };
+      if (options.deferNotification) options.deferNotification(notify);
+      else notify();
     });
   }
   writeSummary(id: string, md: string, sessionId?: string) {

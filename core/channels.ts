@@ -404,7 +404,7 @@ export class Channels {
         group_message_id: own.receipt.group_message_id } } };
     }, { messageKey: this.receiptKey(messageId, direction), leader: true });
   }
-  private async save(id: string, route: ChannelRoute, receipt: Receipt, mode: "update" | "reserve" | "delivery" = "update"): Promise<StoredReceipt | undefined> {
+  private async commitReceipt(id: string, receipt: Receipt, mode: "update" | "reserve" | "delivery" | "unclaimed" = "update") {
     // Keep the delivery id/status for deduplication, never the temporary reply or echoed error.
     if (receipt.transient) receipt = { ...receipt, text: undefined,
       ...(receipt.error ? { error: "临时回复处理失败，原文及原始错误未保存；请核对实际投递状态。" } : {}) };
@@ -412,19 +412,53 @@ export class Channels {
     const previous = await this.memory.channelRoute(receipt.channel_key, async (state: RouteState | undefined) => {
       if (!state || state.sessionId !== id) throw Error("渠道绑定已改变，不能保存旧会话回执");
       const stored = state.receipts[key];
-      if (mode === "reserve" && stored) return { result: stored };
-      if (mode === "delivery" && (!stored || !["generated", "delivery_failed"].includes(stored.receipt.status))) {
+      // A queued attempt may still hold a generated snapshot after another attempt completed.
+      // Check under the same index transaction, including on cancellation before claiming delivery.
+      if (stored && (mode === "reserve" || stored.receipt.status === "sent")) return { result: stored };
+      if (mode === "delivery" || mode === "unclaimed") {
         if (!stored) throw Error("待发送消息回执不存在");
-        return { result: stored };
+        // Only an actual new attempt can supersede an earlier transport failure.
+        if (stored.receipt.status !== "generated" && !(mode === "delivery" && stored.receipt.status === "delivery_failed"))
+          return { result: stored };
       }
       return { route: { ...state, receipts: {
         ...state.receipts, [key]: { sessionId: id, receipt: routingReceipt(receipt) },
       } }, result: undefined as StoredReceipt | undefined };
     }, { messageKey: key });
-    if (previous) return previous;
-    await this.memory.appendEvent({
+    return { previous, receipt };
+  }
+  private archiveReceipt(id: string, route: ChannelRoute, receipt: Receipt, deferNotification?: (notify: () => void) => void) {
+    return this.memory.appendEvent({
       ...receipt, session: id, channel: route.channel, account: route.account, peer: route.peer,
-    });
+    }, { deferNotification });
+  }
+  private async save(id: string, route: ChannelRoute, receipt: Receipt, mode: "update" | "reserve" | "unclaimed" = "update"): Promise<StoredReceipt | undefined> {
+    const committed = await this.commitReceipt(id, receipt, mode);
+    if (committed.previous) return committed.previous;
+    await this.archiveReceipt(id, route, committed.receipt);
+  }
+  private async saveSent(id: string, route: ChannelRoute, sent: Receipt) {
+    if (sent.confirmed_text === undefined) return this.save(id, route, sent);
+    // The deduplication index deliberately contains only the descriptor. Commit the
+    // confirmed body in the original session before switching that index to sent.
+    // Keep the public receipt -> reply notification order despite the write order.
+    let notify: (() => void) | undefined;
+    const deferNotification = (fn: () => void) => { notify = fn; };
+    try {
+      try {
+        const message = outgoingMessage(id, sent);
+        if (!message) throw Error("确认送达的聊天正文无效");
+        await this.memory.appendEvent(message, { once: true, deferNotification });
+      } catch {
+        // The sent receipt itself can project the original message. If both writes
+        // fail, leave delivering in place: no replay and no descriptor-only success.
+        this.sessions.services.logger.warn("渠道发送已确认，聊天记录保存失败；改用成功回执保留正文", { deliveryId: sent.delivery_id });
+        await this.archiveReceipt(id, route, sent, deferNotification);
+        await this.commitReceipt(id, sent);
+        return;
+      }
+      return await this.save(id, route, sent);
+    } finally { notify?.(); }
   }
   private single(reg: Registration, peer: string, messageId: string, direction: "in" | "out", fingerprint: string | undefined, fn: () => Promise<ChannelResult>) {
     const key = JSON.stringify([reg.owner, this.key(reg, peer), messageId, direction]);
@@ -470,13 +504,15 @@ export class Channels {
     let privateErrors = receipt.transient || receipt.private_errors || receipt.confirmation_only;
     if (this.sessions.blockedSessions.has(id))
       throw Error("会话正在处理，请稍后重试发送");
-    let called = false;
+    let acquired = false, called = false;
     try {
       const meta = await this.memory.serial(() => this.memory.sessionMeta(id));
       if (meta?.deleted) throw Error("会话已删除");
       this.alive(reg, signal);
-      const claimed = await this.save(id, route, { ...receipt, status: "delivering" }, "delivery");
-      if (claimed) return this.duplicate(claimed);
+      const claim = await this.commitReceipt(id, { ...receipt, status: "delivering" }, "delivery");
+      if (claim.previous) return this.duplicate(claim.previous);
+      acquired = true;
+      await this.archiveReceipt(id, route, claim.receipt);
       this.alive(reg, signal);
       const reasoning = route.includeFinalReasoning && this.config.channel_reasoning_visible === true && !turn?.transient
         ? turn?.finalReasoning : undefined;
@@ -490,30 +526,6 @@ export class Channels {
         ...(receipt.transient ? { transient: true } : {}),
         ...(receipt.direction === "in" ? { replyTo: receipt.external_message_id } : {}),
       }, { signal });
-      // A confirmed transport completion is recorded even if disposal happened meanwhile.
-      const sent: Receipt = { ...receipt, status: "sent", error: undefined, sent_at: new Date().toISOString(),
-        ...(receipt.direction === "out" && !receipt.transient && confirmedText !== undefined && { confirmed_text: confirmedText }) };
-      try {
-        await this.save(id, route, sent);
-      } catch (error: any) {
-        // The transport already confirmed success. Storage failure cannot undo it.
-        sent.error = "发送已确认，但回执保存失败：" + (privateErrors ? "回执记录异常，原始错误未保存" : error.message);
-        this.sessions.services.logger.warn("渠道发送已确认，回执保存失败", { error: privateErrors ? sent.error : error });
-      }
-      if (receipt.direction === "out") {
-        await this.recordSent(id, sent);
-        try {
-          await this.sessions.services.memoryEngine?.experience(id, "channel:" + reg.owner, {
-            event_id: receipt.delivery_id, outcome: "succeeded",
-            origin: { ...route.origin, action: "发送消息" },
-            text: Array.from("已通过 " + route.channel + " 向 " + route.peer + " 发送文本：" + (sent.confirmed_text ?? sent.text!)).slice(0, 500).join(""),
-          });
-        } catch (error: any) {
-          // Projection failure must never turn a confirmed delivery into a resend.
-          this.sessions.services.logger.warn("渠道发送已确认，经历投影失败", { error });
-        }
-      }
-      return this.result(id, sent);
     } catch (error: any) {
       // Preserve opt-in segment counts for recovery, never raw provider or storage errors.
       const summary = confirmedText !== undefined && sanitizedErrors && called && error instanceof Error &&
@@ -525,13 +537,39 @@ export class Channels {
           (summary ?? (receipt.transient ? "临时回复未保存，不能重试原文" : privateErrors ? "投递失败，原始错误未保存" : error.message)),
       };
       try {
-        await this.save(id, route, failed);
+        // A failure before acquiring the delivery cannot release a previous
+        // attempt's delivering marker, even when its sent commit failed.
+        const current = await this.save(id, route, failed, acquired ? "update" : "unclaimed");
+        if (current) return this.duplicate(current);
       } catch (storageError: any) {
         failed.status = "uncertain";
         failed.error += "；投递回执保存失败：" + (privateErrors ? "回执记录异常，原始错误未保存" : storageError.message);
       }
       return this.result(id, failed);
     }
+    // Once the adapter confirms, no storage or projection error may re-enter
+    // the delivery_failed path. This also covers cancellation during send().
+    const sent: Receipt = { ...receipt, status: "sent", error: undefined, sent_at: new Date().toISOString(),
+      ...(receipt.direction === "out" && !receipt.transient && confirmedText !== undefined && { confirmed_text: confirmedText }) };
+    try {
+      await this.saveSent(id, route, sent);
+    } catch (error: any) {
+      sent.error = "发送已确认，但回执保存失败：" + (privateErrors ? "回执记录异常，原始错误未保存" : error.message);
+      this.sessions.services.logger.warn("渠道发送已确认，回执保存失败", { error: privateErrors ? sent.error : error });
+    }
+    if (receipt.direction === "out") {
+      if (sent.confirmed_text === undefined) await this.recordSent(id, sent);
+      try {
+        await this.sessions.services.memoryEngine?.experience(id, "channel:" + reg.owner, {
+          event_id: receipt.delivery_id, outcome: "succeeded",
+          origin: { ...route.origin, action: "发送消息" },
+          text: Array.from("已通过 " + route.channel + " 向 " + route.peer + " 发送文本：" + (sent.confirmed_text ?? sent.text!)).slice(0, 500).join(""),
+        });
+      } catch (error: any) {
+        this.sessions.services.logger.warn("渠道发送已确认，经历投影失败", privateErrors ? { deliveryId: receipt.delivery_id } : { error });
+      }
+    }
+    return this.result(id, sent);
     });
   }
   private incoming(reg: Registration, input: IncomingMessage | SendMessage, options: ChannelSendOptions, direction: "in" | "out") {

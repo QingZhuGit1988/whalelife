@@ -383,6 +383,60 @@ test("leader and member duplicates share one result and stay linked after a fres
   assert.equal(f.requests.length, before); assert.equal(f.deliveries.length, 1);
 });
 
+for (const scenario of ["normal", "cancel", "cancel after failed sent commit"]) test(`a queued retry cannot overwrite a confirmed reply (${scenario})`, { timeout: 10000 }, async t => {
+  const f = await fixture(t), entered = deferred(), gate = f.gate();
+  const leader = message("queued-leader");
+  const failedCommit = scenario === "cancel after failed sent commit";
+  if (failedCommit) {
+    const mutate = f.memory.channelRoute.bind(f.memory);
+    f.memory.channelRoute = ((key, update, selection) => mutate(key, async (route, sessions) => {
+      const next = await update(route, sessions);
+      if (next.route && Object.values<any>(next.route.receipts).some(({ receipt }) =>
+        receipt.external_message_id === leader.messageId && receipt.status === "sent")) throw Error("synthetic sent commit failure");
+      return next;
+    }, selection)) as Memory["channelRoute"];
+  }
+  f.send(async row => {
+    if (row.text === "barrier") { entered.resolve(); await gate.promise; }
+  });
+  const barrier = f.handle.send({ peer: leader.peer, messageId: "barrier", text: "barrier" });
+  await entered.promise;
+  // Observe admission to the real queue. Neither attempt can run until both are waiting.
+  const admission = t.mock.method(f.channels as any, "deliver");
+  const turn = await open(f.handle, leader);
+  await until(() => admission.mock.callCount() === 1);
+  const controller = new AbortController();
+  const retry = f.handle.retry(leader.peer, leader.messageId, { signal: controller.signal });
+  await until(() => admission.mock.callCount() === 2);
+  if (scenario !== "normal") controller.abort();
+  gate.resolve();
+  await barrier;
+  const [first, second] = await Promise.all([turn.result(), retry]);
+  assert.equal(first.status, "sent");
+  const restarted = await f.restart();
+  const read = await restarted.handle.receive(leader);
+  if (failedCommit) {
+    assert.match(first.error!, /回执保存失败/);
+    await assert.rejects(() => restarted.handle.retry(leader.peer, leader.messageId), /不能重放/);
+    assert.equal(second.status, "uncertain");
+    assert.equal(read.status, "uncertain");
+    assert.equal(f.deliveries.filter(row => row.deliveryId === first.deliveryId).length, 1);
+    assert.equal(f.requests.length, 1);
+    return;
+  }
+  const last = await restarted.handle.retry(leader.peer, leader.messageId);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.deliveries.filter(row => row.deliveryId === first.deliveryId).length, 1);
+  for (const result of [second, read, last]) {
+    assert.equal(result.deliveryId, first.deliveryId);
+    assert.equal(result.status, "sent");
+    assert.equal(result.duplicate, true);
+  }
+  const rows = (await restarted.memory.readSession(turn.sessionId))
+    .filter(row => row.type === "channel_receipt" && row.delivery_id === first.deliveryId);
+  assert.deepEqual(rows.map(row => row.status), ["pending", "generated", "delivering", "sent"]);
+});
+
 test("retrying a member retries only its leader's failed delivery with the same delivery ID", { timeout: 10000 }, async t => {
   const f = await fixture(t), entered = deferred(), gate = f.gate();
   f.respond(async () => { if (f.requests.length === 1) { entered.resolve(); await gate.promise; } return answer(); });

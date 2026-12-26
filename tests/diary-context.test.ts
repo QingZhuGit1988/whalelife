@@ -4,9 +4,10 @@
  */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Memory } from "../core/memory.ts";
+import { MemoryAdmin } from "../core/memory-admin.ts";
 import { MemoryEngine, estimateTokens, remainingMemoryTokens } from "../core/memory-engine.ts";
 import { planDiaryBatch, waitingForDiaryHistory } from "../core/memory-diary.ts";
 import { Sessions } from "../core/session.ts";
@@ -199,6 +200,35 @@ test("1M with the default guard reaches 50% without manual setup, replay or loss
   assert.equal(f.calls.filter(c => c.max_tokens).length, 1);
   assert.equal(f.calls.filter(c => !c.max_tokens).length, 2);
   assert.deepEqual((await f.memory.readSession("one")).slice(0, original.length), original);
+});
+
+test("a backup before the first diary state file cannot refund the day's allowance on the next chat", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-24T06:00:00Z") });
+  const f = await defaultLargeWindow(t);
+  const admin = new MemoryAdmin(f.memory, f.sessions, f.services.logger);
+  await assert.rejects(readFile(join(f.memory.sessionDir("one"), "knowledge/state.json")), { code: "ENOENT" });
+  const backup = await admin.backup();
+  const ask = async () => {
+    await f.sessions.chat("one", "继续", () => {});
+    await f.sessions.diaries.wait("one");
+  };
+  const requests = () => f.calls.filter(c => c.max_tokens);
+  const charged = () => requests().reduce((total, c) => total + estimateTokens(JSON.stringify(c.messages)) + 25, 0);
+  await ask();
+  assert.equal(requests().length, 1);
+  assert.ok(charged() > 250000 && charged() < 500000);
+  await admin.restore({ id: backup.id });
+  const restored = await f.sessions.contextStatus("one");
+  assert.equal(requests().length, 1);
+  assert.equal(restored.diary.count, 0);
+  assert.equal(restored.diary.budget_remaining, 500000 - charged());
+  assert.deepEqual(await f.engine.recoverSummaries(), []);
+  await ask();
+  assert.ok(requests().length > 1, "the remaining allowance still permits a smaller batch");
+  assert.ok(charged() <= 500000);
+  const state = await f.engine.state("one");
+  assert.equal(state.daily.reserved, charged());
+  assert.equal(state.diary_job?.phase, "budget");
 });
 
 test("1M default with part of today's allowance already used resumes only the uncovered prefix tomorrow", async t => {

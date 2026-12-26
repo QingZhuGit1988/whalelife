@@ -1210,11 +1210,7 @@ export class MemoryAdmin {
     }
     return routes;
   }
-  private async retainChannelReceipts(staged: Memory) {
-    const readIndex = async (memory: Memory) => parseSessionIndex(
-      (await readIndexFile(join(memory.root, "index.json"))).toString("utf8"),
-    );
-    const currentIndex = await readIndex(this.memory), stagedIndex = await readIndex(staged);
+  private async retainChannelReceipts(staged: Memory, currentIndex: SessionIndex, stagedIndex: SessionIndex) {
     const stagedReceipts = new ChannelReceipts(staged.root, stagedIndex);
     await new ChannelReceipts(this.memory.root, currentIndex).expand();
     await stagedReceipts.expand();
@@ -1255,26 +1251,41 @@ export class MemoryAdmin {
       await atomic(join(staged.sessionDir(id), "session.json"), JSON.stringify(stagedIndex.sessions[id], null, 2));
     }
   }
-  /** A backup cannot say whether this job incurred charges after the snapshot.
-   * Keep its checkpoint for explicit recovery, but never let startup replay it. */
-  private async protectRestoredDiary(path: string, stagedFile: string, state: Awaited<ReturnType<MemoryEngine["state"]>>) {
-    const job = state.diary_job;
-    if (!job) return;
+  private async protectRestoredDiary(staged: MemoryEngine, currentIndex: SessionIndex, id: string,
+    state?: Awaited<ReturnType<MemoryEngine["state"]>>) {
     // Restore already owns the live write queue. Only read the current ledger.
+    const current = indexSessionMeta(currentIndex, id);
     let live;
-    try {
-      live = JSON.parse((await boundedRead(await this.file(path), MAX_STATE_BYTES)).toString("utf8"));
-    } catch (error: any) {
-      if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+    if (current && !current.deleted) {
+      const path = `sessions/${identifier(id)}/knowledge/state.json`;
+      try {
+        live = JSON.parse((await boundedRead(await this.file(path), MAX_STATE_BYTES)).toString("utf8"));
+      } catch (error: any) {
+        if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+      }
     }
     const at = new Date().toISOString(), day = at.slice(0, 10);
     const charged = live?.daily?.day === day ? live.daily.reserved : 0;
-    if (Number.isSafeInteger(charged) && charged > (state.daily?.day === day ? state.daily.reserved : 0))
-      state.daily = { day, reserved: charged };
-    state.diary_failures ??= {};
-    state.diary_failures[job.scope] ??= live?.diary_failures?.[job.scope] ?? {
-      at, reason: "备份中的日记任务可能已产生费用，已暂停。请核对用量和原文后再恢复整理。",
-    };
+    const higher = Number.isSafeInteger(charged) && charged > (state?.daily?.day === day ? state.daily.reserved : 0);
+    const job = state?.diary_job;
+    if (!higher && !job) return;
+
+    // A snapshot can predate the first state file. Use its session defaults,
+    // never the live facts, settings or diary entries.
+    const stagedFile = join(staged.memory.sessionDir(id), "knowledge", "state.json");
+    if (!state) {
+      state = await staged.state(id);
+      await directoryChain(dirname(stagedFile), true);
+    }
+    if (higher) state.daily = { day, reserved: charged };
+    // The pending job may already have run after the snapshot. Keep its
+    // checkpoint for explicit recovery, but never let startup replay it.
+    if (job) {
+      state.diary_failures ??= {};
+      state.diary_failures[job.scope] ??= live?.diary_failures?.[job.scope] ?? {
+        at, reason: "备份中的日记任务可能已产生费用，已暂停。请核对用量和原文后再恢复整理。",
+      };
+    }
     validateMemoryState(state);
     await atomic(stagedFile, JSON.stringify(state, null, 2));
   }
@@ -1324,20 +1335,23 @@ export class MemoryAdmin {
           // Upgrade the staged copy before swapping it into the live root. Failure leaves live data untouched.
           const stagedMemory = new Memory(stage, this.logger);
           await stagedMemory.init();
-          await this.retainChannelReceipts(stagedMemory);
+          const readIndex = async (memory: Memory) => parseSessionIndex(
+            (await readIndexFile(join(memory.root, "index.json"))).toString("utf8"),
+          );
+          const currentIndex = await readIndex(this.memory), stagedIndex = await readIndex(stagedMemory);
+          await this.retainChannelReceipts(stagedMemory, currentIndex, stagedIndex);
+          const engine = new MemoryEngine(stagedMemory, this.sessions.config?.memory);
+          const withoutState = new Set(Object.keys(stagedIndex.sessions).filter(id => !indexSessionMeta(stagedIndex, id)?.deleted));
           for (const entry of copied.files) {
-            if (
-              !/^sessions\/[a-zA-Z0-9_-]{1,100}\/knowledge\/state\.json$/.test(
-                entry.path,
-              )
-            )
-              continue;
+            const id = entry.path.match(/^sessions\/([a-zA-Z0-9_-]{1,100})\/knowledge\/state\.json$/)?.[1];
+            if (!id) continue;
             const file = join(stage, ...entry.path.split("/"));
             const state = JSON.parse((await boundedRead(file, MAX_STATE_BYTES)).toString("utf8"));
             validateMemoryState(state);
-            await this.protectRestoredDiary(entry.path, file, state);
+            if (withoutState.delete(id)) await this.protectRestoredDiary(engine, currentIndex, id, state);
           }
-          await new MemoryEngine(stagedMemory, this.sessions.config?.memory).recoverSummaries();
+          for (const id of withoutState) await this.protectRestoredDiary(engine, currentIndex, id);
+          await engine.recoverSummaries();
           for (const persona of Object.values(
             this.sessions.config?.personas ?? {},
           )) {

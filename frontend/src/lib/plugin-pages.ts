@@ -11,7 +11,7 @@ export type PluginPageEntry = {
   navigation?: boolean
 }
 
-// 概览快捷入口与插件管理共用同一选择顺序。父子插件的页面按完整 owner 区分。
+// 插件管理优先打开设置页。父子插件的页面按完整 owner 区分。
 export function primaryPluginPage(pages: PluginPageEntry[], pluginId: string) {
   if (!pluginId) return null
   const own = pages.filter(page => page?.owner === pluginId && typeof page.path === 'string' && page.path.startsWith('/plugins/'))

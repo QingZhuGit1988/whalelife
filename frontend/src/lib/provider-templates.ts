@@ -19,6 +19,15 @@ export interface ProviderTemplate {
 
 export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
   {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    types: ['chat'],
+    protocol: 'openai-compatible',
+    baseUrl: 'https://api.deepseek.com',
+    example: 'deepseek-chat',
+    note: 'DeepSeek 对话接口。填写你在该服务中实际使用的模型名称。',
+  },
+  {
     id: 'dashscope',
     label: '阿里云百炼 · DashScope',
     types: ['embedding'],

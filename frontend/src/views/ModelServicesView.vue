@@ -253,8 +253,15 @@ const currentModels = computed(() => {
   return provider ? providerModels.value.groups.get(provider.id) ?? [] : providerModels.value.unassigned
 })
 
+// 只清掉上一个草稿的模板指引，保留保存、删除等操作的回执。
+function clearPresetNotice() {
+  if (notice.value === appliedPresetNotice.value) notice.value = ''
+  appliedPresetNotice.value = ''
+}
+
 function selectProvider(key: string) {
   if (key !== selectedProviderKey.value) {
+    clearPresetNotice()
     purposeFilter.value = ''
     deleteProviderKey.value = ''
     deleteModelKey.value = ''
@@ -747,6 +754,7 @@ function cancelProviderEdit(provider: ProviderRow) {
     if (!provider.saved) setProviderId(provider, editingProviderSnapshot.value.id)
     if (index >= 0) providers.value.splice(index, 1, cloneProviderRow(editingProviderSnapshot.value))
   }
+  clearPresetNotice()
   delete providerErrors.value[key]
   if (editingProviderKey.value === key) clearProviderEditorState()
 }
@@ -1900,7 +1908,7 @@ onMounted(load)
                   />
                 </Field>
               </div>
-              <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div class="grid grid-cols-1 items-start gap-4 md:grid-cols-2">
                 <Field label="名称" required :for="'provider-name-' + provider.uiKey">
                   <Input
                     :id="'provider-name-' + provider.uiKey"
@@ -2138,7 +2146,7 @@ onMounted(load)
                 </div>
 
                 <template v-if="editingModelKey === model.uiKey">
-                  <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <div class="grid grid-cols-1 items-start gap-4 md:grid-cols-2">
                     <Field label="名称" required :for="'model-name-' + model.uiKey">
                       <Input
                         :id="'model-name-' + model.uiKey"

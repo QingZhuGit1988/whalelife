@@ -16,7 +16,6 @@ import CardTitle from '@/components/ui/CardTitle.vue'
 import CardContent from '@/components/ui/CardContent.vue'
 import Icon from '@/components/ui/Icon.vue'
 import { navigate } from '@/lib/router'
-import { pageHash, primaryPluginPage, type PluginPageEntry } from '@/lib/plugin-pages'
 
 const props = withDefaults(defineProps<{ status?: any }>(), { status: null })
 
@@ -35,13 +34,8 @@ function formatBytes(bytes: unknown) {
 }
 
 const models = computed<any[]>(() => (Array.isArray(props.status?.models) ? props.status.models : []))
-// /api/status 的 plugins 含内置核心服务（builtin:true），统计与列表只算用户插件。
+// /api/status 的 plugins 含内置核心服务（builtin:true），只统计用户安装的插件。
 const plugins = computed<any[]>(() => (Array.isArray(props.status?.plugins) ? props.status.plugins.filter((plugin: any) => !plugin?.builtin) : []))
-const extensions = computed(() => {
-  const pages: PluginPageEntry[] = Array.isArray(props.status?.pluginPages) ? props.status.pluginPages : []
-  return plugins.value.map(plugin => ({ plugin, page: primaryPluginPage(pages, plugin.id) }))
-})
-
 const personaName = computed(() => props.status?.personaName || props.status?.persona || "—")
 // 主干 permission 只有 off/ask/full 三档（core/permission.ts），显示中文。
 const permission = computed(() => {
@@ -82,36 +76,6 @@ const rows = computed(() => [
   { icon: "refresh", label: "记忆更新时间", value: formatTime(props.status?.memory?.updatedAt) },
   { icon: "monitor", label: "本地时钟", value: clock.value },
 ])
-
-// 插件状态一律显示中文，未知状态不猜测含义。
-const stateLabels: Record<string, string> = {
-  loading: "加载中",
-  running: "运行中",
-  active: "运行中",
-  enabled: "运行中",
-  stopped: "已停止",
-  paused: "已暂停",
-  failed: "故障",
-  error: "故障",
-  blocked: "已阻止",
-  unknown: "未知",
-}
-
-function pluginState(plugin: any) {
-  return String(plugin?.state ?? plugin?.status ?? "unknown")
-}
-
-function pluginLabel(plugin: any) {
-  const state = pluginState(plugin)
-  return stateLabels[state] ?? state
-}
-
-function pluginTone(plugin: any) {
-  const state = pluginState(plugin)
-  if (state === "running" || state === "active" || state === "enabled") return "success"
-  if (state === "failed" || state === "blocked" || state === "error") return "destructive"
-  return "outline"
-}
 </script>
 
 <template>
@@ -121,7 +85,12 @@ function pluginTone(plugin: any) {
     <div class="grid grid-cols-2 gap-3 @2xl:grid-cols-4 @4xl:gap-4">
       <StatCard label="已配置模型" :value="models.length" hint="对话、向量等用途" icon="cube" />
       <StatCard label="人格" :value="personaName" :hint="'权限：' + permission" icon="persona" />
-      <StatCard label="插件" :value="plugins.length" hint="已安装的插件" icon="puzzle" />
+      <StatCard label="插件" :value="plugins.length" hint="已安装" icon="puzzle">
+        <template #hintAction>
+          <span aria-hidden="true"> · </span>
+          <a href="#store" class="relative font-medium text-accent-foreground underline-offset-2 hover:underline after:absolute after:inset-x-0 after:top-1/2 after:h-11 after:-translate-y-1/2">插件商店</a>
+        </template>
+      </StatCard>
       <StatCard
         label="记忆会话"
         :value="status?.memory?.files ?? 0"
@@ -202,51 +171,5 @@ function pluginTone(plugin: any) {
         </CardContent>
       </Card>
     </div>
-
-    <Card class="mt-5">
-      <CardHeader class="flex-row flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
-          <CardTitle class="text-base">扩展插件</CardTitle>
-          <Badge variant="secondary" class="tabular-nums">{{ extensions.length }}</Badge>
-        </div>
-        <div class="flex items-center gap-2">
-          <Button variant="outline" size="sm" @click="navigate('plugins')">插件管理</Button>
-          <Button variant="ghost" size="sm" class="-mr-2 gap-1 px-2 text-accent-foreground" @click="navigate('store')">
-            插件商店<Icon name="chevron-down" class="-rotate-90" />
-          </Button>
-        </div>
-      </CardHeader>
-      <CardContent>
-        <p v-if="!extensions.length" class="py-2 text-xs text-muted-foreground">尚未安装插件，可以到插件商店看看。</p>
-        <ul v-else class="grid gap-3 @2xl:grid-cols-2 @4xl:grid-cols-3">
-          <li
-            v-for="{ plugin, page } in extensions"
-            :key="plugin.id"
-            class="flex min-w-0 items-center gap-3 rounded-xl border border-border bg-muted/30 px-3 py-3 only:col-span-full"
-          >
-            <span class="grid size-9 shrink-0 place-items-center rounded-lg bg-primary-soft text-accent-foreground">
-              <Icon name="puzzle" class="size-[18px]" />
-            </span>
-            <div class="min-w-0 flex-1">
-              <div class="flex items-center gap-2">
-                <span class="truncate text-sm font-semibold" :title="plugin.name || plugin.id">{{ plugin.name || plugin.id }}</span>
-                <Badge :variant="pluginTone(plugin)" class="shrink-0 rounded-full py-1">{{ pluginLabel(plugin) }}</Badge>
-              </div>
-              <p v-if="plugin.description || plugin.version" class="mt-1 truncate text-xs text-muted-foreground" :title="plugin.description">
-                {{ plugin.description || 'v' + plugin.version }}
-              </p>
-            </div>
-            <a
-              v-if="page"
-              :href="pageHash(page.path)"
-              class="inline-flex shrink-0 items-center gap-1 rounded-lg px-1 py-2 text-xs font-medium text-accent-foreground hover:bg-accent"
-            >
-              {{ page.settings ? '设置' : '打开' }}<span class="sr-only">{{ plugin.name || plugin.id }}</span>
-              <Icon name="chevron-down" class="-rotate-90" />
-            </a>
-          </li>
-        </ul>
-      </CardContent>
-    </Card>
   </section>
 </template>

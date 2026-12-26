@@ -29,7 +29,7 @@ test("模型工作台按连接 ID 区分同名服务商，保留原模型和提�
   assert.deepEqual(models.map(model => model.provider), ["b", "provider1", "a", "b", ""]);
 });
 
-test("概览和插件管理按所属插件选择同一入口，设置优先，其次导航，保留嵌套路径", async () => {
+test("插件管理按所属插件选择入口，设置优先，其次导航，保留嵌套路径", async () => {
   const { primaryPluginPage, pageHash } = await import(new URL("../frontend/src/lib/plugin-pages.ts", import.meta.url).href);
   const pages = [
     { owner: "sample/child", path: "/plugins/sample/child/settings", settings: true },
@@ -225,8 +225,16 @@ test("记忆检索分页：页码省略、偏移换算与每页条数边界", ()
 
 test("内置服务模板覆盖旧控制台入口，并带上 #87 的 Claude 原生接口说明", () => {
   const ids = templates.PROVIDER_TEMPLATES.map((item: any) => item.id);
-  for (const id of ["dashscope", "bailian-chat", "zhipu", "openai", "gemini", "claude", "local", "custom", "plugin"])
-    assert.ok(ids.includes(id), id);
+  assert.deepEqual(ids, ["deepseek", "dashscope", "bailian-chat", "zhipu", "openai", "gemini", "claude", "local", "custom", "plugin"]);
+  assert.deepEqual(templates.templateById("deepseek"), {
+    id: "deepseek",
+    label: "DeepSeek",
+    types: ["chat"],
+    protocol: "openai-compatible",
+    baseUrl: "https://api.deepseek.com",
+    example: "deepseek-chat",
+    note: "DeepSeek 对话接口。填写你在该服务中实际使用的模型名称。",
+  });
   const dashscope = templates.templateById("dashscope");
   assert.equal(dashscope.protocol, "dashscope");
   assert.deepEqual(dashscope.types, ["embedding"]);

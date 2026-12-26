@@ -131,6 +131,59 @@ test("普通文字独立于图片和补充，跨版暂存时保留原文，只�
   assert.match(cs.consoleSwitchLossText({ chat: false, pending: false, persona: false, text: true }), /待确认文字/);
 });
 
+test("明确拒收只在当前页隐藏回填原文，刷新后可手动取回，修改与重发释放本次记录", () => {
+  const a = { session: "A", clientId: "web_test", text: "  被拒收\n原文  ", inComposer: true };
+  const b = { session: "B", clientId: a.clientId, text: "乙" };
+  const other = { session: "A", clientId: "web_other", text: a.text };
+  const list = [a, b, other];
+  assert.deepEqual(drafts.visiblePendingTexts(list, "A"), [other]);
+  assert.deepEqual(drafts.visiblePendingTexts(list, "A", other.clientId), []);
+  assert.equal(drafts.releaseEditedText(list, "A", a.text), list);
+  assert.equal(drafts.releaseEditedText(list, "B", "新输入"), list);
+  assert.deepEqual(drafts.releaseEditedText(list, "A", a.text + "!"), [b, other]);
+  assert.deepEqual(drafts.releaseEditedText(list, "A", ""), [b, other]);
+  const page = new Map([["A", { text: a.text, attachments: [] }]]);
+  assert.equal(drafts.hasUnsentDrafts(page, list), false);
+  assert.equal(drafts.hasUnsentDrafts(page, [other]), true, "不能按相同正文认领普通草稿");
+  let raw = "";
+  drafts.persistPendingTexts([], list, () => ({ setItem(_key: string, value: string) { raw = value; } }));
+  assert.deepEqual(JSON.parse(raw), [{ session: "A", clientId: a.clientId, text: a.text }, b, other]);
+  const refreshed = drafts.parsePendingTexts(raw);
+  assert.deepEqual(drafts.visiblePendingTexts(refreshed, "A"), [refreshed[0], other]);
+  assert.deepEqual(drafts.visiblePendingTexts(refreshed, "B"), [b]);
+});
+
+test("存储超额时丢弃或核销旧文字仍能生效，保留其他已存文字和仅在内存的新文字", () => {
+  const a = { session: "A", clientId: "web_test", text: "甲" };
+  const b = { session: "B", clientId: a.clientId, text: "乙" };
+  const long = { session: "A", clientId: "web_long", text: "长".repeat(3400) };
+  for (const other of [[], [b]]) {
+    const initial = [a, ...other];
+    let raw: string | null = JSON.stringify(initial);
+    const storage = () => ({
+      getItem: () => raw,
+      setItem(key: string, value: string) {
+        assert.equal(key, drafts.PENDING_TEXT_KEY);
+        if (value.length > 512) throw Error("quota");
+        raw = value;
+      },
+      removeItem() { raw = null; },
+    });
+    const all = [...initial, long];
+    const outcome = drafts.persistPendingTexts(initial, all, storage);
+    assert.deepEqual([...outcome.atRisk], ["A"]);
+    assert.deepEqual(drafts.parsePendingTexts(raw), initial);
+    const left = drafts.reconcilePendingTexts(all, "A", new Set([a.clientId]));
+    const updated = drafts.persistPendingTexts(all, left, storage);
+    assert.deepEqual([...updated.atRisk], ["A"]);
+    assert.equal(updated.cleanupFailed, false);
+    assert.deepEqual(left, [...other, long]);
+    assert.deepEqual(drafts.parsePendingTexts(raw), other);
+    if (!other.length) assert.equal(raw, null);
+  }
+  assert.equal(drafts.persistPendingTexts([a], [], () => { throw Error("disabled"); }).cleanupFailed, true);
+});
+
 test("待确认轮次按 clientId 去重、限制上限，并在历史落库后自动清理", () => {
   let state = {};
   const entry = (clientId: string, text = "图") => ({ clientId, text, at: 1, images: [image(clientId)] });
@@ -173,6 +226,18 @@ test("本轮补充按 messageId 回显：已落库用历史行，未落库保留
   assert.deepEqual(merged.map((item: any) => item.key), ["m1", "reply", "n_web_2"]);
   const none = drafts.reconcileEchoes(rows, local, new Set(["web_1", "web_2"]));
   assert.deepEqual(none.map((item: any) => item.key), ["m1", "reply"], "都落库后不再重复显示");
+});
+
+test("取回或丢弃补充只撤掉匹配的本地气泡，保留历史、其他补充和其他会话", () => {
+  const item = { session: "A", messageId: "nudge_offline" };
+  const echo = { key: "n_" + item.messageId, externalId: item.messageId, nudge: true, text: "同文" };
+  const other = { ...echo, externalId: "nudge_other", key: "n_nudge_other" };
+  const history = { key: echo.key, externalId: echo.externalId, text: echo.text };
+  const list = [history, echo, other];
+  assert.equal(drafts.removeNudgeEcho(list, "B", item), list);
+  const removed = drafts.removeNudgeEcho(list, "A", item);
+  assert.deepEqual(removed, [history, other]);
+  assert.deepEqual(drafts.reconcileEchoes([history], removed, new Set()), [history, other]);
 });
 
 test("社区安装计划必须与目录条目同仓库并带版本与计划键", () => {

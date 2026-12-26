@@ -1454,6 +1454,7 @@ class ConsoleApp {
             data.entered && (pending?.text || "").trim() && !($("chat-input")?.value || this.state.chatDraft || "").trim()
               ? "；这条已经交给会话处理，请先核对历史，不要重复发送"
               : "";
+          let restoreNote = "";
           if (data.entered === false && sid === this.state.session && (data.session == null || data.session === sid) &&
               (data.clientMessageId == null || data.clientMessageId === pending?.clientId)) {
             // 确认真没发出去：撤掉乐观上屏的气泡，把原文放回输入框，省得重打一遍
@@ -1461,10 +1462,16 @@ class ConsoleApp {
               this.state.messages.splice(pending.index, 1);
             const box = $("chat-input");
             if (pending && !(box?.value || this.state.chatDraft) && !this.hasUnsentImages()) {
-              const original = this.unsentTexts.find(item => item.clientId === pending.clientId)?.text ?? pending.text;
-              if (box) box.value = original;
-              this.state.chatDraft = original;
-              this.forgetPendingText(sid, pending.clientId);
+              const item = this.unsentTexts.find(item => item.clientId === pending.clientId);
+              if (item) {
+                // 回填后仍保留发送时的备份。刷新后只在原会话提供手动取回，不再自动填入。
+                item.inComposer = true;
+                restoreNote = this.unsavedTextSessions?.has(sid)
+                  ? " 浏览器存储受限，刷新前请先复制原文。"
+                  : " 未编辑的原文可在刷新后回到原会话取回。";
+              }
+              this.state.chatDraft = item?.text ?? pending.text;
+              if (box) box.value = this.state.chatDraft;
             }
           }
           this.state.messages.push({ role: "error", text: data.error + textNote });
@@ -1473,7 +1480,7 @@ class ConsoleApp {
           // 另存一份，等新一版历史铺上来再贴回去，别让图的下落一闪就没。勘 2026-12-09
           if (textNote || pending?.images.length)
             (this.state.sessionNotice ||= {})[sid] = data.error + textNote;
-          this.toast(data.error + textNote, true);
+          this.toast(data.error + textNote + restoreNote, true);
         }
         this.state.chatBusy = false;
         this.reply = null;
@@ -1590,13 +1597,15 @@ class ConsoleApp {
     const items = [];
     const box = $("chat-input");
     const text = (box && box.value) || this.state.chatDraft || "";
-    if (String(text).trim() || this.hasUnsentImages() ||
-        (this.chatDrafts && [...this.chatDrafts.values()].some(value => String(value || "").trim()))) {
+    const unsaved = (session, value) => String(value || "").trim() &&
+      !this.pendingTexts?.some(item => item.inComposer && item.session === session && item.text === value);
+    if (unsaved(this.state.session, text) || this.hasUnsentImages() ||
+        (this.chatDrafts && [...this.chatDrafts].some(([session, value]) => unsaved(session, value)))) {
       items.push("未发送的配文或图片");
     }
     if (this.pendingAttachmentsAtRisk()) items.push("只在当前页面可恢复的待确认附件");
     if (this.pendingNudgesAtRisk()) items.push("待确认的补充消息");
-    if (this.textSaveFailed && this.pendingTexts?.length) items.push("只在当前页面可找回的待确认文字");
+    if (this.unsavedTextSessions?.size) items.push("只在当前页面可找回的待确认文字");
     const drafts = this.state.personaDrafts || {};
     // 只有实际输入了内容的新建草稿才提示，空白新建不误报。
     const hasDirtyDraft = Object.entries(drafts).some(([key, draft]) => {
@@ -1754,7 +1763,7 @@ class ConsoleApp {
     if (pending.text && input && input.value !== pending.text) {
       const hasDraft = Boolean(input.value.trim());
       input.value = hasDraft ? input.value + "\n" + pending.text : pending.text;
-      this.state.chatDraft = input.value;
+      this.editChatDraft(input.value);
       if (hasDraft) this.toast("原配文已追加到输入框末尾");
     }
     this.clearPendingAttachments(session, key);
@@ -1870,8 +1879,13 @@ class ConsoleApp {
     // 记下这一条，服务端没接住时好把原文放回输入框
     this.pendingSend = { text, images, index: this.state.messages.length - 1, session: this.state.session, clientId };
     // 不能等到断线才保存，刷新或换版时可能没有关闭回调。
-    if (images.length) this.rememberPendingAttachments(this.pendingSend);
-    else this.savePendingTexts([...(this.pendingTexts || []), { session, clientId, text: original }]);
+    // 只有成功交给连接之后才替换拒收回填的旧 ID，发送抛错时仍能刷新取回。
+    const previous = this.pendingTexts || [];
+    const remaining = previous.filter(item => item.session !== session || !item.inComposer);
+    if (images.length) {
+      if (remaining.length !== previous.length) this.savePendingTexts(remaining);
+      this.rememberPendingAttachments(this.pendingSend);
+    } else this.savePendingTexts([...remaining, { session, clientId, text: original }]);
     this.state.chatBusy = true;
     this.state.chatDraft = "";
     this.state.pendingImages = [];
@@ -2201,7 +2215,7 @@ class ConsoleApp {
     this.syncRail();
   }
   // 两版只在当前标签页暂存未确认的普通文字，不占附件名额，也不接收补充的回执。
-  readPendingTexts() {
+  readPendingTexts(strict = false) {
     try {
       const items = JSON.parse(sessionStorage.getItem("whalelife.pendingTexts") || "[]");
       const seen = new Set();
@@ -2215,18 +2229,49 @@ class ConsoleApp {
         result.push({ session: item.session, clientId: item.clientId, text: item.text });
       }
       return result;
-    } catch { return []; }
+    } catch (error) {
+      if (strict) throw error;
+      return [];
+    }
   }
   savePendingTexts(list) {
+    const previous = this.pendingTexts || [];
     this.pendingTexts = list;
-    try {
-      if (list.length) sessionStorage.setItem("whalelife.pendingTexts", JSON.stringify(list));
-      else sessionStorage.removeItem("whalelife.pendingTexts");
-      this.textSaveFailed = false;
-    } catch { this.textSaveFailed = true; }
+    this.unsavedTextSessions = new Set();
+    this.textCleanupFailed = false;
+    const key = "whalelife.pendingTexts";
+    const write = rows => {
+      // inComposer 仅标记当前页面已回填，不进入两版共用的备份。
+      if (rows.length) sessionStorage.setItem(key, JSON.stringify(rows, ["session", "clientId", "text"]));
+      else sessionStorage.removeItem(key);
+    };
+    try { write(list); }
+    catch {
+      // 新消息太长时仍要从已存列表中移除丢弃、取回或已送达的记录。
+      const id = item => item.session + ":" + item.clientId;
+      const ids = new Set(list.map(id));
+      const removed = new Set(previous.map(id).filter(key => !ids.has(key)));
+      const saved = new Map();
+      try {
+        const stored = this.readPendingTexts(true);
+        const kept = stored.filter(item => !removed.has(id(item)));
+        for (const item of kept) saved.set(id(item), item.text);
+        if (kept.length !== stored.length) write(kept);
+      } catch { this.textCleanupFailed = removed.size > 0; }
+      for (const item of list) {
+        if (saved.get(id(item)) !== item.text) this.unsavedTextSessions.add(item.session);
+      }
+    }
+  }
+  editChatDraft(text) {
+    this.state.chatDraft = text;
+    const returned = this.pendingTexts?.find(item => item.session === this.state.session && item.inComposer);
+    if (!returned || returned.text === text) return;
+    this.forgetPendingText(returned.session, returned.clientId);
+    this.renderUnsentNudges();
   }
   get unsentTexts() {
-    return (this.pendingTexts || []).filter(item => item.session === this.state.session &&
+    return (this.pendingTexts || []).filter(item => item.session === this.state.session && !item.inComposer &&
       !(item.session === this.pendingSend?.session && item.clientId === this.pendingSend.clientId));
   }
   forgetPendingText(session, clientId) {
@@ -2332,8 +2377,8 @@ class ConsoleApp {
     if (!bar || bar === $("messages")) return;
     const texts = this.unsentTexts;
     const list = [...texts, ...this.unsentNudges];
-    const textWarning = this.textSaveFailed && this.pendingTexts?.some(item => item.session === this.state.session);
-    if (!list.length && !textWarning) {
+    const textWarning = this.unsavedTextSessions?.has(this.state.session);
+    if (!list.length && !textWarning && !this.textCleanupFailed) {
       bar.hidden = true;
       bar.innerHTML = "";
       return;
@@ -2341,7 +2386,8 @@ class ConsoleApp {
     bar.hidden = false;
     bar.dataset.session = this.state.session;
     bar.innerHTML =
-      (textWarning ? '<span role="alert">待确认文字仅在当前页面保留，刷新前请处理。</span>' : "") +
+      (textWarning ? '<span role="alert">浏览器存储受限，部分待确认文字仅在当前页面保留，刷新前请处理。</span>' : "") +
+      (this.textCleanupFailed ? '<span role="alert">浏览器未能清理待确认文字，刷新后可能再次出现，请核对记录。</span>' : "") +
       (this.nudgeSaveFailed ? '<span role="alert">补充仅在当前页面保留，刷新前请处理。</span>' : "") +
       list
         .map(

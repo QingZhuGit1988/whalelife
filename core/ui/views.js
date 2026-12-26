@@ -349,7 +349,7 @@ export function bindChat(app) {
   app.renderMessages();
   const input = document.querySelector("#chat-input");
   input.value = app.state.chatDraft || "";
-  input.oninput = () => (app.state.chatDraft = input.value);
+  input.oninput = () => app.editChatDraft(input.value);
   app.bindImageComposer();
   input.onkeydown = (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {

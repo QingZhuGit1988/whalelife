@@ -26,11 +26,11 @@ function switchLoss() {
   const cd = sharedPersonaCreateDraft
   const hasCreate = cd.name.trim() !== '' || cd.model !== '' || cd.prompt.trim() !== ''
   return {
-    chat: hasUnsentDrafts(),
+    chat: hasUnsentDrafts(undefined, sessionTextMemory.list),
     pending: pendingRoundsAtRisk(sessionPendingMemory.state, stored),
     persona: sharedPersonaDrafts.size > 0,
     nudge: pendingNudgesAtRisk(sessionNudgesMemory.list, storedNudges),
-    text: sessionTextMemory.saveFailed && !!sessionTextMemory.list?.length,
+    text: sessionTextMemory.status.atRisk.size > 0,
     create: hasCreate,
   }
 }

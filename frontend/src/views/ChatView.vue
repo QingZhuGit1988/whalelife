@@ -28,6 +28,7 @@ import {
   pendingLimitReached,
   pendingRoundForSend,
   persistPendingRounds,
+  persistPendingTexts,
   PENDING_LEGACY_NEW_KEY,
   PENDING_SHARED_KEY,
   PENDING_TEXT_KEY,
@@ -37,12 +38,15 @@ import {
   reconcilePendingNudges,
   reconcilePendingTexts,
   recordPendingNudge,
+  releaseEditedText,
   rememberPendingRound as rememberPendingEntry,
+  removeNudgeEcho,
   sessionDrafts,
   sessionPendingMemory,
   sessionTextMemory,
   stashDraft as stashDraftEntry,
   visiblePendingNudges,
+  visiblePendingTexts,
   type Draft,
   type PendingNudge,
   type PendingRound,
@@ -211,19 +215,15 @@ if (!sessionTextMemory.list) {
   catch { sessionTextMemory.list = [] }
 }
 const pendingTexts = ref<PendingText[]>(sessionTextMemory.list)
-const textSaveFailed = ref(sessionTextMemory.saveFailed)
-const textWarning = computed(() => textSaveFailed.value && pendingTexts.value.some(item => item.session === sessionId.value))
-const currentPendingTexts = computed(() => pendingTexts.value.filter(item =>
-  item.session === sessionId.value && item.clientId !== pendingSend.value?.clientMessageId))
+const textStatus = ref(sessionTextMemory.status)
+const textWarning = computed(() => textStatus.value.atRisk.has(sessionId.value))
+const currentPendingTexts = computed(() =>
+  visiblePendingTexts(pendingTexts.value, sessionId.value, pendingSend.value?.clientMessageId))
 
 function savePendingTexts(next: PendingText[]) {
   if (next === pendingTexts.value) return
+  textStatus.value = sessionTextMemory.status = persistPendingTexts(pendingTexts.value, next, () => window.sessionStorage)
   pendingTexts.value = sessionTextMemory.list = next
-  try {
-    if (next.length) window.sessionStorage.setItem(PENDING_TEXT_KEY, JSON.stringify(next))
-    else window.sessionStorage.removeItem(PENDING_TEXT_KEY)
-    textSaveFailed.value = sessionTextMemory.saveFailed = false
-  } catch { textSaveFailed.value = sessionTextMemory.saveFailed = true }
 }
 
 function forgetPendingText(session: string, clientId: string) {
@@ -251,6 +251,7 @@ let draftSessionId = ""
 
 function stashDraft() {
   if (!draftSessionId) return
+  savePendingTexts(releaseEditedText(pendingTexts.value, draftSessionId, composer.value))
   stashDraftEntry(drafts, draftSessionId, { text: composer.value, attachments: attachments.value })
 }
 
@@ -1069,7 +1070,7 @@ function handleAppendResult(data: any) {
     message = typeof data.error === "string" && data.error ? data.error : "这笔补充没有送达，可以重发"
   }
   const notAccepted = status === "closed" || status === "full" || status === "cancelled"
-  removeNudgeEcho(messageId)
+  messages.value = removeNudgeEcho(messages.value, sessionId.value, tracked)
   const restore = tracked.text || (typeof data.text === "string" ? data.text : "")
   // 只有明确未受理、仍在原会话且输入区空着的 sending 补充才直接回填；其余保留在待确认区。
   if (notAccepted && here && !switching.value && !composer.value.trim() && !attachments.value.length && tracked.status === "sending") {
@@ -1096,23 +1097,20 @@ function handleAppendResult(data: any) {
 
 // 把未送达/待确认补充放回输入框：输入框已有草稿或图片时不拼接，先提示处理（对齐主干 eb4095d）。
 function restoreUnsentAppend(item: PendingNudge) {
-  if (item.session !== sessionId.value || switching.value) return
+  if (switching.value || !currentUnsentAppends.value.includes(item)) return
   if (composer.value.trim() || attachments.value.length) {
     turnError.value = "请先处理输入框中的草稿或图片，再取回这条补充。"
     return
   }
   composer.value = item.text
-  updatePendingNudges(pendingNudges.value.filter((entry) => entry.messageId !== item.messageId))
+  discardUnsentAppend(item)
   turnError.value = ""
 }
 
 function discardUnsentAppend(item: PendingNudge) {
-  updatePendingNudges(pendingNudges.value.filter((entry) => entry.messageId !== item.messageId))
-}
-
-function removeNudgeEcho(messageId: string) {
-  const key = "n_" + messageId
-  messages.value = messages.value.filter((item) => item.key !== key)
+  if (switching.value || !currentUnsentAppends.value.includes(item)) return
+  messages.value = removeNudgeEcho(messages.value, sessionId.value, item)
+  updatePendingNudges(reconcilePendingNudges(pendingNudges.value, item.session, new Set([item.messageId])))
 }
 
 function restoreToComposer(text: string) {
@@ -1202,9 +1200,11 @@ function failTurn(data: any) {
     } else {
       const original = pendingTexts.value.find(item => item.session === pending.sessionId && item.clientId === pending.clientMessageId)
       if (original && original.session === sessionId.value && !switching.value && !composer.value && !attachments.value.length && !decodingCurrent.value) {
+        original.inComposer = true
         composer.value = original.text
-        forgetPendingText(original.session, original.clientId)
-        turnError.value = message + " 原文已放回输入框。"
+        turnError.value = message + " 原文已放回输入框。" + (textWarning.value
+          ? " 浏览器存储受限，刷新前请先复制原文。"
+          : " 未编辑的原文可在刷新后回到原会话取回。")
       } else turnError.value = message + " 请核对历史，再取回原文。"
     }
   }
@@ -1652,8 +1652,12 @@ function send() {
     if (activePersona.value) payload.persona = activePersona.value
     if (images.length) payload.images = images
     ws.send(JSON.stringify(payload))
-    if (imgs.length) rememberPendingRound(pendingSend.value)
-    else savePendingTexts([...pendingTexts.value, { session: sid, clientId: clientMessageId, text: original }])
+    // 重发成功提交给连接后再释放上一次回填的记录。同步发送失败则仍保留它。
+    const remaining = releaseEditedText(pendingTexts.value, sid, "")
+    if (imgs.length) {
+      savePendingTexts(remaining)
+      rememberPendingRound(pendingSend.value)
+    } else savePendingTexts([...remaining, { session: sid, clientId: clientMessageId, text: original }])
   } catch (caught: any) {
     messages.value = messages.value.filter((item) => item.key !== clientMessageId)
     composer.value = original
@@ -2097,12 +2101,13 @@ onUnmounted(() => {
         <p v-if="attachError" role="alert" class="mb-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive break-all">{{ attachError }}</p>
 
         <div
-          v-if="(currentPendingTexts.length || textWarning) && !loadingHistory && !switching"
+          v-if="(currentPendingTexts.length || textWarning || textStatus.cleanupFailed) && !loadingHistory && !switching"
           class="mb-2 flex max-h-32 flex-col gap-1.5 overflow-y-auto rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-xs leading-relaxed text-warning"
           role="region"
           aria-label="待确认文字"
         >
-          <p v-if="textWarning" role="alert">待确认文字仅在当前页面保留，刷新前请处理。</p>
+          <p v-if="textWarning" role="alert">浏览器存储受限，部分待确认文字仅在当前页面保留，刷新前请处理。</p>
+          <p v-if="textStatus.cleanupFailed" role="alert">浏览器未能清理待确认文字，刷新后可能再次出现，请核对记录。</p>
           <div v-for="item in currentPendingTexts" :key="item.clientId" class="flex shrink-0 flex-wrap items-center justify-between gap-2">
             <span class="min-w-0 flex-1 break-all" :title="item.text">
               文字待确认，请先核对记录。{{ item.text.length > 24 ? item.text.slice(0, 24) + '…' : item.text }}

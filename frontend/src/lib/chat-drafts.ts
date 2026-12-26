@@ -38,8 +38,14 @@ const PENDING_CLIENT_ID = /^web_[A-Za-z0-9_-]{4,40}$/
 
 // 普通文字单独暂存。两版共用同一格式，不占附件名额，不接受补充回执。
 export const PENDING_TEXT_KEY = 'whalelife.pendingTexts'
-export interface PendingText { session: string; clientId: string; text: string }
-export const sessionTextMemory: { list?: PendingText[]; saveFailed: boolean } = { saveFailed: false }
+// inComposer 只在本页标记明确拒收后自动回填的那一条，刷新后仍从原会话手动取回。
+export interface PendingText { session: string; clientId: string; text: string; inComposer?: true }
+interface TextSaveStatus { atRisk: Set<string>; cleanupFailed: boolean }
+export const sessionTextMemory: { list?: PendingText[]; status: TextSaveStatus } = {
+  status: { atRisk: new Set(), cleanupFailed: false },
+}
+
+function textKey(item: PendingText) { return item.session + ':' + item.clientId }
 
 export function parsePendingTexts(raw: string | null): PendingText[] {
   try {
@@ -49,7 +55,7 @@ export function parsePendingTexts(raw: string | null): PendingText[] {
     for (const row of rows) {
       if (typeof row?.session !== 'string' || !row.session || typeof row.text !== 'string' || !row.text.trim() ||
           typeof row.clientId !== 'string' || !PENDING_CLIENT_ID.test(row.clientId)) continue
-      const key = row.session + ':' + row.clientId
+      const key = textKey(row)
       if (seen.has(key)) continue
       seen.add(key)
       result.push({ session: row.session, clientId: row.clientId, text: row.text })
@@ -61,6 +67,41 @@ export function parsePendingTexts(raw: string | null): PendingText[] {
 export function reconcilePendingTexts(list: PendingText[], session: string, ids: Set<string>): PendingText[] {
   const remaining = list.filter(item => item.session !== session || !ids.has(item.clientId))
   return remaining.length === list.length ? list : remaining
+}
+
+export function visiblePendingTexts(list: PendingText[], session: string, sendingId?: string): PendingText[] {
+  return list.filter(item => item.session === session && !item.inComposer && item.clientId !== sendingId)
+}
+
+export function releaseEditedText(list: PendingText[], session: string, text: string): PendingText[] {
+  const filled = list.find(item => item.session === session && item.inComposer)
+  if (!filled || filled.text === text) return list
+  return reconcilePendingTexts(list, session, new Set([filled.clientId]))
+}
+
+export function persistPendingTexts(previous: PendingText[], next: PendingText[], storage: () => StorageLike): TextSaveStatus {
+  const write = (rows: PendingText[]) => {
+    if (rows.length) storage().setItem(PENDING_TEXT_KEY, JSON.stringify(rows, ['session', 'clientId', 'text']))
+    else storage().removeItem(PENDING_TEXT_KEY)
+  }
+  try {
+    write(next)
+    return { atRisk: new Set(), cleanupFailed: false }
+  } catch {
+    // 新文字放不下时仍要从旧表删去本次核销、取回或丢弃的项，不让它们刷新后重新出现。
+    const ids = new Set(next.map(textKey))
+    const removed = new Set(previous.map(textKey).filter(key => !ids.has(key)))
+    const saved = new Map<string, string>()
+    let cleanupFailed = false
+    try {
+      const stored = parsePendingTexts(storage().getItem(PENDING_TEXT_KEY))
+      const keep = stored.filter(item => !removed.has(textKey(item)))
+      for (const item of keep) saved.set(textKey(item), item.text)
+      if (keep.length !== stored.length) write(keep)
+    } catch { cleanupFailed = removed.size > 0 }
+    const atRisk = new Set(next.filter(item => saved.get(textKey(item)) !== item.text).map(item => item.session))
+    return { atRisk, cleanupFailed }
+  }
 }
 
 export interface StoredPendingImage {
@@ -318,9 +359,10 @@ export function readDraft(drafts: Map<string, Draft>, sessionId: string): Draft 
 }
 
 /** 是否还有任何会话留着未发送的配文或图片（换版前据此决定是否提示会丢失）。 */
-export function hasUnsentDrafts(drafts: Map<string, Draft> = sessionDrafts): boolean {
-  for (const draft of drafts.values()) {
-    if (String(draft?.text ?? '').trim() || (draft?.attachments?.length ?? 0) > 0) return true
+export function hasUnsentDrafts(drafts: Map<string, Draft> = sessionDrafts, pending: PendingText[] = []): boolean {
+  for (const [session, draft] of drafts) {
+    if (draft.attachments.length) return true
+    if (draft.text.trim() && !pending.some(item => item.session === session && item.inComposer && item.text === draft.text)) return true
   }
   return false
 }
@@ -522,6 +564,11 @@ export function reconcilePending(state: PendingRounds, session: string, landed: 
 }
 
 export interface LocalEcho { key: string; nudge?: boolean; externalId?: string }
+
+export function removeNudgeEcho<T extends LocalEcho>(rows: T[], session: string, item: Pick<PendingNudge, 'session' | 'messageId'>): T[] {
+  if (item.session !== session) return rows
+  return rows.filter(row => !row.nudge || row.externalId !== item.messageId)
+}
 
 /**
  * 用服务端历史替换消息列表时，保留尚未落库的本地补充回显（按 messageId 核对），

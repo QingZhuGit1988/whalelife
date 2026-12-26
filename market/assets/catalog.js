@@ -88,10 +88,10 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "computer",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "name": "电脑与文件",
       "author": "iinukami 和贡献者",
-      "description": "按授权查找和编辑 Windows 本地文件、生成文档，在隔离环境中运行离线脚本。",
+      "description": "按授权查找和编辑 Windows 文件、生成文档。脚本默认在离线沙箱运行，可手动切换为本机执行。",
       "repository": "https://github.com/iinukami/whalelife-plugin-computer",
       "installation": "https://github.com/iinukami/whalelife-plugin-computer/blob/main/README.md#开发检查与构建",
       "feedback": "https://github.com/iinukami/whalelife-plugin-computer/issues",

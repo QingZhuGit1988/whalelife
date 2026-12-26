@@ -19,7 +19,7 @@
 | 网上冲浪 | 0.1.2 | 1239 | — |
 | B 站 | 0.2.11 | 339 | 网上冲浪 0.1.1、0.1.2（最低 0.1.1） |
 | 视听理解 | 0.6.0 | 386 | — |
-| 电脑与文件 | 0.4.0 | 28 | — |
+| 电脑与文件 | 0.5.0 | 28 | — |
 | 游戏平台 | 0.1.15 | 27 | — |
 | 鲸湾商街 | 0.9.10 | 31 | 游戏平台（最低 0.1.5） |
 
@@ -115,6 +115,8 @@ node ./market/tools/vision-without-decoders.mjs check $part
 ```
 
 ### 电脑与文件
+
+电脑与文件 0.5.0 的 Windows x64 包从源码提交 `e0c9ff0375cc237c3ffd3d008dd3ada59cdbd4ef` 独立构建。25 个文本及源码文件与 Git 原始字节一致，两个原生程序均从同版源码重新编译，连同 `BUILD.json` 共 28 个文件。[v0.5.0 公开附件](https://github.com/iinukami/whalelife-plugin-computer/releases/tag/v0.5.0) 经下载复核为 119828 字节。最低宿主版本仍为 0.1.0。新装和从 0.4.0 升级均保留离线沙箱，使用本机执行须手动开启。
 
 电脑与文件 0.4.0 的 Windows x64 包从源码提交 `caca7fb3746d9bba1bd9368d84700287ff78db87` 独立构建。25 个文本及源码文件保留该提交的 Git 原始字节，`SandboxRunner.exe` 与 `DesktopPointer.exe` 使用 Windows 自带的 .NET Framework C# 编译器从同版源码重新编译；连同 `BUILD.json` 共 28 个文件。发行包不附带 MouseMux、Chrome 或 .NET 运行时，也不包含用户资料。重新编译的原生文件可能有不同的构建标识，需要与商店缓存逐字节一致时，请使用 [v0.4.0 公开附件](https://github.com/iinukami/whalelife-plugin-computer/releases/tag/v0.4.0)。
 

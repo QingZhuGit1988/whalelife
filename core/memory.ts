@@ -31,6 +31,8 @@ export const safeId = (id: string) => {
 export type SessionIndex = {
   version?: number;
   sessions: Record<string, any>;
+  // Only sessions absent from a restored snapshot need a separate daily floor.
+  diary_carry?: { day: string; reserved: Record<string, number> };
   [key: string]: any;
 };
 export function parseSessionIndex(raw: string): SessionIndex {
@@ -534,6 +536,10 @@ export class Memory {
   // Atomic index replacement makes this a snapshot read, so callers holding serial can use it too.
   async sessionMeta(id: string) {
     return indexSessionMeta(await this.sessionIndex(), safeId(id));
+  }
+  async knowledgeMeta(id: string) {
+    const index = await this.sessionIndex();
+    return { meta: indexSessionMeta(index, safeId(id)), carry: index.diary_carry };
   }
   // Includes deletion tombstones so channel bindings cannot silently resurrect them.
   async listSessionMeta() {

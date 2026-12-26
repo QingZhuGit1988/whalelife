@@ -231,6 +231,94 @@ test("a backup before the first diary state file cannot refund the day's allowan
   assert.equal(state.diary_job?.phase, "budget");
 });
 
+for (const gap of ["deletion", "a rollback to before its creation"]) {
+  test(`restoring a session after ${gap} keeps its diary charge across restart until UTC midnight`, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse("2026-12-26T23:59:50Z") });
+    const limit = 20000;
+    const f = await fixture(t, false, limit);
+    const admin = new MemoryAdmin(f.memory, f.sessions, f.services.logger);
+    const earlier = await admin.backup();
+    const id = await f.memory.currentSession({ create: true });
+    await f.sessions.updateContext(id, { diary_enabled: true, history_enabled: true, history_scope: "session", include_facts: true },
+      { daily_memory_tokens: limit, unlimited_memory_tokens: false, initial_selection: true });
+    for (const role of ["user", "assistant"])
+      await f.memory.appendEvent({ session: id, type: "message", role, text: "风".repeat(5200) });
+    const original = await f.memory.readSession(id);
+    const snapshot = await admin.backup();
+    const chat = f.services.llm.chat;
+    const charges: number[] = [];
+    f.services.llm.chat = async (request: any) => {
+      const response = await chat(request);
+      if (request.max_tokens) {
+        response.usage.prompt_tokens = estimateTokens(JSON.stringify(request.messages));
+        charges.push(response.usage.prompt_tokens + response.usage.completion_tokens);
+      }
+      return response;
+    };
+    await f.sessions.chat(id, "备份后才有的消息", () => {});
+    await f.sessions.diaries.wait(id);
+    assert.equal(charges.length, 1);
+    const paid = charges[0];
+    assert.ok(paid > limit / 2 && paid <= limit);
+    if (gap === "deletion") await admin.deleteSession({ id });
+    else await admin.restore({ id: earlier.id });
+    assert.equal(await f.memory.currentSession(), "one");
+    assert.deepEqual(await f.memory.readSession(id), []);
+    await f.sessions.close();
+
+    const memory = new Memory(f.memory.root, f.services.logger);
+    await memory.init();
+    const memoryEngine = new MemoryEngine(memory, f.config.memory);
+    const sessions = new Sessions(f.root, f.config, { ...f.services, memory, memoryEngine });
+    t.after(async () => { await sessions.close(); await memory.queue; });
+    await new MemoryAdmin(memory, sessions, f.services.logger).restore({ id: snapshot.id });
+    assert.equal(await memory.currentSession(), id);
+    assert.deepEqual(await memory.readSession(id), original);
+    const { diary } = await sessions.contextStatus(id);
+    assert.equal(diary.count, 0);
+    assert.equal(charges.length, 1);
+    await sessions.chat(id, "继续", () => {});
+    await sessions.diaries.wait(id);
+    assert.deepEqual(charges, [paid], "the restored exchange cannot be charged twice today");
+    assert.equal(diary.budget_used, paid);
+    assert.equal(diary.budget_remaining, limit - paid);
+    assert.equal((await memoryEngine.state(id)).diary_job?.phase, "budget");
+    assert.equal((await sessions.contextStatus("one")).diary.budget_used, 0);
+    t.mock.timers.tick(12000);
+    await sessions.diaries.wait(id);
+    assert.equal(charges.length, 2);
+    assert.equal((await sessions.contextStatus(id)).diary.budget_used, charges[1]);
+    assert.equal(f.calls.filter(c => !c.max_tokens).length, 2);
+  });
+}
+
+test("recreating a missing session ID after repeated restores keeps the higher charge until UTC midnight", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-26T23:59:59Z") });
+  const f = await fixture(t);
+  const admin = new MemoryAdmin(f.memory, f.sessions, f.services.logger);
+  const before = await admin.backup();
+  const id = "later";
+  await f.engine.saveLocalFacts(id, "备份后的独立事实");
+  assert.ok(await f.engine.reserveConsolidation(id, 700));
+  await admin.restore({ id: before.id });
+  assert.equal(await f.memory.sessionMeta(id), null);
+  const absent = await admin.backup();
+  await f.engine.updateMemoryBudget(id, { daily_memory_tokens: 1000 });
+  assert.equal(remainingMemoryTokens(await f.engine.state(id)), 300);
+  assert.ok(await f.engine.reserveConsolidation(id, 300));
+  await admin.restore({ id: absent.id });
+  assert.equal(await f.memory.sessionMeta(id), null);
+  await f.engine.updateMemoryBudget(id, { daily_memory_tokens: 1000 });
+  assert.equal(await f.engine.reserveConsolidation(id, 1), false);
+  const state = await f.engine.state(id);
+  assert.equal(state.daily.reserved, 1000);
+  assert.equal(state.facts.text, "");
+  t.mock.timers.tick(2000);
+  await admin.restore({ id: absent.id });
+  await f.engine.updateMemoryBudget(id, { daily_memory_tokens: 1000 });
+  assert.equal(remainingMemoryTokens(await f.engine.state(id)), 1000);
+});
+
 test("1M default with part of today's allowance already used resumes only the uncovered prefix tomorrow", async t => {
   const f = await defaultLargeWindow(t);
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse("2026-12-10T23:59:50Z") });

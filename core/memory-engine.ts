@@ -371,9 +371,9 @@ export class MemoryEngine {
   private async valid(id: string) {
     safeId(id);
     if (this.maintenance(id)) throw Error("记忆维护中，请稍后重试");
-    const meta = await this.memory.sessionMeta(id);
+    const { meta, carry } = await this.memory.knowledgeMeta(id);
     if (meta?.deleted) throw Error("会话已删除");
-    return meta?.context;
+    return { context: meta?.context, carry };
   }
   private async documentFile(id: string, owner: string, key: string) {
     await this.valid(id);
@@ -429,10 +429,17 @@ export class MemoryEngine {
     });
   }
   async state(id: string) {
-    const context = await this.valid(id);
+    const { context, carry } = await this.valid(id);
     const saved = await this.json(await this.file(id), undefined);
     const s = saved === undefined ? initial() : saved;
     validateMemoryState(s);
+    // A caller can recreate a named session after restoring an older snapshot.
+    // The existing index read includes its floor even before the first state write.
+    if (carry && carry.day === new Date().toISOString().slice(0, 10)) {
+      const reserved = carry.reserved[hash(id)];
+      if (Number.isSafeInteger(reserved) && reserved > (s.daily?.day === carry.day ? s.daily.reserved : 0))
+        s.daily = { day: carry.day, reserved };
+    }
     // Old releases wrote 20k even when nobody edited the limit. Never lift
     // explicit choices, including zero, or change the old summary policy.
     const settings = s.settings;

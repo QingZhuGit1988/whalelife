@@ -11,6 +11,7 @@ import { validateOrigin, type Origin } from "./provenance.ts";
 import type { ToolTurn } from "./tool-retention.ts";
 import { TurnInput } from "./turn-input.ts";
 import { outgoingMessage, routingReceipt, validConfirmedText } from "./channel-history.ts";
+import { channelInputFingerprint } from "./channel-receipts.ts";
 import type { ChannelAdapter as PublicChannelAdapter, ChannelImage, ChannelSendOptions, ChannelTurn, DeliveryDisplay, DeliveryReference, IncomingMessageData, OutgoingMessage, SenderProfile, TurnAppendResult } from "./plugin-api.ts";
 import { channelImageFingerprint, containsAttachedImageBytes, snapshotChannelImages, withPrivateChannelImages } from "./channel-images.ts";
 import { normalizeSenderProfile } from "./sender-profile.ts";
@@ -120,6 +121,7 @@ type Receipt = {
   group_id?: string;
   /** Durable evidence of accepted input, including a cancelled/queued execution. Never auto-replayed. */
   input_text?: string;
+  input_image_digest?: string;
   input_sender?: string;
   input_sender_profile?: SenderProfile;
   received_at?: string;
@@ -150,8 +152,10 @@ function messageText(value: unknown, images?: ChannelImage[]) {
     throw Error("渠道入站正文不能包含所附图片的原始编码");
   return value;
 }
-function inputFingerprint(sender: string | undefined, text: string, images?: ChannelImage[]) {
-  return images?.length ? hash([sender, text, channelImageFingerprint(images)]) : hash([sender, text]);
+function inputIdentity(sender: string | undefined, text: string, images?: ChannelImage[]) {
+  const imageDigest = images?.length ? channelImageFingerprint(images) : undefined;
+  return { fingerprint: channelInputFingerprint(sender, text, imageDigest),
+    ...(imageDigest && { input_image_digest: imageDigest }) };
 }
 
 /** Text transport boundary. All model, tool, history and token handling stays in Sessions. */
@@ -587,7 +591,7 @@ export class Channels {
     const sender = direction === "in" ? identifier((input as IncomingMessage).sender, "sender") : undefined;
     const senderProfile = direction === "in" ? normalizeSenderProfile((input as IncomingMessage).senderProfile) : undefined;
     const message = { peer, sender: sender ?? reg.adapter.account, senderProfile, messageId, text, images };
-    const fingerprint = inputFingerprint(sender, text, images);
+    const { fingerprint } = inputIdentity(sender, text, images);
     const signal = AbortSignal.any([reg.controller.signal, ...(options.signal ? [options.signal] : [])]);
     const route = this.sessions.captureRoute(peer, this.route(reg, peer, message, signal));
     return this.single(reg, peer, messageId, direction, fingerprint, () => this.operation(reg, signal, () => this.lease(reg, peer, async () => {
@@ -654,7 +658,8 @@ export class Channels {
     this.alive(reg, options.signal);
     const message = this.turnMessage(input);
     const key = this.key(reg, message.peer), groupKey = hash([key, message.messageId, "in"]);
-    const fingerprint = inputFingerprint(message.sender, message.text, message.images);
+    const identity = inputIdentity(message.sender, message.text, message.images);
+    const { fingerprint } = identity;
     const groups = this.inputTurns.get(reg) ?? new Map<string, { fingerprint: string; promise: Promise<ChannelTurn> }>();
     this.inputTurns.set(reg, groups);
     const existing = groups.get(groupKey);
@@ -681,7 +686,7 @@ export class Channels {
         if (signal.aborted) return { status: "cancelled", messageId: next.messageId };
         this.alive(reg);
         const previous = await this.receipt(key, next.messageId, "in");
-        if (previous && previous.receipt.fingerprint !== inputFingerprint(next.sender, next.text, next.images)) throw Error("相同消息 ID 的内容不一致");
+        if (previous && previous.receipt.fingerprint !== inputIdentity(next.sender, next.text, next.images).fingerprint) throw Error("相同消息 ID 的内容不一致");
         const same = next.messageId === message.messageId || (saved.receipt.group_id && saved.receipt.group_id === previous?.receipt.group_id);
         return { status: previous && same ? "duplicate" : "closed", messageId: next.messageId };
       },
@@ -699,7 +704,7 @@ export class Channels {
         this.alive(reg, signal);
         const groupId = "turn_" + hash([key, message.messageId]);
         let receipt: Receipt = { type: "channel_receipt", channel_key: key, external_message_id: message.messageId,
-          direction: "in", fingerprint, delivery_id: "delivery_" + hash([key, message.messageId, "in"]), status: "pending",
+          direction: "in", ...identity, delivery_id: "delivery_" + hash([key, message.messageId, "in"]), status: "pending",
           group_id: groupId, input_text: message.text, input_sender: message.sender,
           ...(reg.adapter.personaMode === "active" && { persona_id: route.persona }),
           ...(message.senderProfile && { input_sender_profile: message.senderProfile }), received_at: route.receivedAt };
@@ -748,18 +753,18 @@ export class Channels {
             if (reg.adapter.personaMode === "active" && this.policy(reg.adapter).persona !== route.persona)
               inbox.closeInput();
             const arrival = new Date().toISOString();
-            const fingerprint = inputFingerprint(next.sender, next.text, next.images);
+            const identity = inputIdentity(next.sender, next.text, next.images);
             return inbox.append({ messageId: next.messageId, text: next.text, images: next.images, senderProfile: next.senderProfile, receivedAt: arrival, timezone: route.timezone! }, async () => {
               this.alive(reg, route.signal);
               let previous: StoredReceipt | undefined;
               try { previous = await this.receipt(key, next.messageId, "in"); }
               catch (error) { failure.abort(Error("追加输入回执读取失败")); throw error; }
               if (previous) {
-                if (previous.receipt.fingerprint !== fingerprint) throw Error("相同消息 ID 的内容不一致");
+                if (previous.receipt.fingerprint !== identity.fingerprint) throw Error("相同消息 ID 的内容不一致");
                 throw Error("此消息已经属于其他轮次，不能再次加入当前轮");
               }
               const member: Receipt = { type: "channel_receipt", channel_key: key, external_message_id: next.messageId, direction: "in",
-                fingerprint, delivery_id: receipt.delivery_id, status: "pending", group_id: groupId,
+                ...identity, delivery_id: receipt.delivery_id, status: "pending", group_id: groupId,
                 group_message_id: message.messageId, input_text: next.text, input_sender: next.sender,
                 ...(receipt.persona_id && { persona_id: receipt.persona_id }),
                 ...(next.senderProfile && { input_sender_profile: next.senderProfile }), received_at: arrival };

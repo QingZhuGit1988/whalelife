@@ -37,7 +37,7 @@ import {
 import type { Logger } from "./logger.ts";
 import { directoryIdentity, renameDirectory } from "./instance-directory.ts";
 import { routingReceipt } from "./channel-history.ts";
-import { ChannelReceipts } from "./channel-receipts.ts";
+import { ChannelReceipts, channelInputFingerprint } from "./channel-receipts.ts";
 import {
   type ArchiveCache, ArchiveRows, archiveLines, MemoryAdminError, regularFile, withArchiveFile,
 } from "./memory-admin-rows.ts";
@@ -104,9 +104,52 @@ const MAX_STATE_BYTES = 64 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 8 * 1024 * 1024;
 const MAX_INDEX_BYTES = 64 * 1024 * 1024;
 const BACKUP_ID = /^memory-\d{8}T\d{9}Z-[a-f0-9]{12}$/;
+const TRASH_ID = /^session-\d{8}T\d{9}Z-[a-f0-9]{12}$/;
 const HASH = /^[a-f0-9]{64}$/;
 const digest = (value: string | Buffer) =>
   createHash("sha256").update(value).digest("hex");
+
+// A deleted session's archived files are evidence only. Do not revive its metadata.
+function archiveRoot(root: string, meta: any) {
+  if (!meta?.deleted) return root;
+  if (typeof meta.trash_id === "string" && TRASH_ID.test(meta.trash_id))
+    return join(root, "trash", meta.trash_id);
+}
+
+// Old grouped images kept only the combined fingerprint. The input is immutable
+// across delivery attempts, unlike the status and the generated reply.
+function legacyInputChecksum(session: string, r: any) {
+  return digest(JSON.stringify([session, r.channel_key, r.external_message_id, r.direction,
+    r.group_id, r.group_message_id, r.delivery_id, r.input_sender, r.input_text, r.received_at, r.fingerprint]));
+}
+
+async function verifyLegacyInputs(memory: Memory, index: SessionIndex, pending: Map<string, Set<string>>) {
+  // Stream each affected archive at most once. Never infer an image just because
+  // a text fingerprint failed, or try to reconstruct the temporary image data.
+  for (const [id, checksums] of pending) {
+    const root = archiveRoot(memory.root, indexSessionMeta(index, id));
+    if (root) {
+      await directoryChain(join(root, "sessions"));
+      const archive = root === memory.root ? memory : new Memory(root, memory.logger);
+      for (const path of await archive.episodePaths(id)) {
+        await withArchiveFile(path, async (file, info) => {
+          for await (const { line } of archiveLines(file, info.size)) {
+            if (!line.includes('"channel_receipt"')) continue;
+            let row;
+            try { row = JSON.parse(line.toString("utf8")); }
+            catch { continue; }
+            if (row?.type === "channel_receipt" && row.session === id && row.input_image_digest === undefined)
+              checksums.delete(legacyInputChecksum(id, row));
+            if (!checksums.size) break;
+          }
+        });
+        if (!checksums.size) break;
+      }
+    }
+    if (checksums.size)
+      throw new MemoryAdminError("渠道分组回执与原始记录不符或缺失，请核对完整记忆备份");
+  }
+}
 const diaryViewId = (owner: string, id: string) => "d_" + digest(owner + ":" + id).slice(0, 40);
 const inside = (base: string, target: string) => {
   const path = relative(resolve(base), resolve(target));
@@ -1139,6 +1182,7 @@ export class MemoryAdmin {
     });
   }
   private async channelSnapshot(memory: Memory, index: SessionIndex) {
+    const legacy = new Map<string, Set<string>>();
     const object = (value: any) => !!value && typeof value === "object" && !Array.isArray(value);
     const label = (value: any) => typeof value === "string" && value.trim() && value.length <= 200 && !/[\u0000-\u001f]/.test(value);
     if (index.channel_routes !== undefined && !object(index.channel_routes))
@@ -1193,10 +1237,27 @@ export class MemoryAdmin {
         if (member || receipt.group_id !== undefined) {
           // Group members share one delivery, but retain independent input fingerprints.
           if (receipt.direction !== "in" || receipt.group_id !== "turn_" + digest(JSON.stringify([key, leaderId])) ||
-              typeof receipt.input_text !== "string" || !receipt.input_text.trim() || receipt.input_text.length > 16000 ||
-              !label(receipt.input_sender) || receipt.fingerprint !== digest(JSON.stringify([receipt.input_sender, receipt.input_text])) ||
+              typeof receipt.input_text !== "string" || receipt.input_text.length > 16000 || !label(receipt.input_sender) ||
               typeof receipt.received_at !== "string" || !Number.isFinite(Date.parse(receipt.received_at)))
             throw new MemoryAdminError("渠道分组回执损坏，不能安全恢复记忆");
+          const image = receipt.input_image_digest;
+          const matches = receipt.fingerprint === channelInputFingerprint(receipt.input_sender, receipt.input_text, image);
+          if (image !== undefined || matches) {
+            if (!matches || receipt.legacy_input_checksum !== undefined ||
+                (image === undefined ? !receipt.input_text.trim() : typeof image !== "string" || !HASH.test(image)))
+              throw new MemoryAdminError("渠道分组回执损坏，不能安全恢复记忆");
+          } else {
+            // After restoring a pre-message backup the route survives without its
+            // original episode. Keep the verified binding on the staged copy only.
+            const checksum = legacyInputChecksum(stored.sessionId, receipt);
+            if (receipt.legacy_input_checksum === undefined && Object.hasOwn(index.channel_routes ?? {}, key)) {
+              const entries = legacy.get(stored.sessionId) ?? new Set<string>();
+              entries.add(checksum);
+              legacy.set(stored.sessionId, entries);
+              receipt.legacy_input_checksum = checksum;
+            } else if (receipt.legacy_input_checksum !== checksum)
+              throw new MemoryAdminError("渠道分组回执损坏，不能安全恢复记忆");
+          }
           if (member) {
             const leader = route.receipts[digest(JSON.stringify([leaderId, "in"]))];
             if (!object(leader) || !object(leader.receipt) || leader.sessionId !== stored.sessionId ||
@@ -1208,6 +1269,7 @@ export class MemoryAdmin {
         }
       }
     }
+    await verifyLegacyInputs(memory, index, legacy);
     return routes;
   }
   private async retainChannelReceipts(staged: Memory, currentIndex: SessionIndex, stagedIndex: SessionIndex) {
@@ -1251,22 +1313,54 @@ export class MemoryAdmin {
       await atomic(join(staged.sessionDir(id), "session.json"), JSON.stringify(stagedIndex.sessions[id], null, 2));
     }
   }
-  private async protectRestoredDiary(staged: MemoryEngine, currentIndex: SessionIndex, id: string,
-    state?: Awaited<ReturnType<MemoryEngine["state"]>>) {
-    // Restore already owns the live write queue. Only read the current ledger.
+  private async currentDiary(currentIndex: SessionIndex, id: string, day: string) {
     const current = indexSessionMeta(currentIndex, id);
-    let live;
-    if (current && !current.deleted) {
-      const path = `sessions/${identifier(id)}/knowledge/state.json`;
-      try {
-        live = JSON.parse((await boundedRead(await this.file(path), MAX_STATE_BYTES)).toString("utf8"));
-      } catch (error: any) {
-        if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+    if (!current || (current.deleted && !String(current.deleted_at).startsWith(day))) return;
+    const root = archiveRoot(this.root, current);
+    if (!root) return;
+    try {
+      const path = join(root, "sessions", identifier(id), "knowledge", "state.json");
+      await directoryChain(dirname(path));
+      const live = JSON.parse((await boundedRead(path, MAX_STATE_BYTES)).toString("utf8"));
+      const used = live?.daily?.day === day ? live.daily.reserved : 0;
+      return { used: Number.isSafeInteger(used) && used > 0 ? used : 0,
+        failures: current.deleted ? undefined : live?.diary_failures };
+    } catch (error: any) {
+      if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+    }
+  }
+  private async diaryCarry(current: SessionIndex, staged: SessionIndex) {
+    const day = new Date().toISOString().slice(0, 10);
+    const reserved: Record<string, number> = Object.create(null);
+    for (const carry of [current.diary_carry, staged.diary_carry]) {
+      if (!carry) continue;
+      if (typeof carry.day !== "string" || !carry.reserved || typeof carry.reserved !== "object" || Array.isArray(carry.reserved))
+        throw new MemoryAdminError("备份恢复的日记用量记录损坏");
+      if (carry.day !== day) continue;
+      for (const [key, used] of Object.entries(carry.reserved)) {
+        if (!HASH.test(key) || !Number.isSafeInteger(used) || used < 0)
+          throw new MemoryAdminError("备份恢复的日记用量记录损坏");
+        if (used) reserved[key] = Math.max(used, reserved[key] ?? 0);
       }
     }
-    const at = new Date().toISOString(), day = at.slice(0, 10);
-    const charged = live?.daily?.day === day ? live.daily.reserved : 0;
-    const higher = Number.isSafeInteger(charged) && charged > (state?.daily?.day === day ? state.daily.reserved : 0);
+    // B may predate a session in A. Preserve its charge across A → B → A
+    // without adding a session, resurrecting a deleted file or copying any text.
+    for (const id of Object.keys(current.sessions)) {
+      const target = indexSessionMeta(staged, id);
+      if (target && !target.deleted) continue;
+      const live = await this.currentDiary(current, id, day);
+      const key = digest(id);
+      if (live?.used) reserved[key] = Math.max(live.used, reserved[key] ?? 0);
+    }
+    return { day, reserved };
+  }
+  private async protectRestoredDiary(staged: MemoryEngine, currentIndex: SessionIndex,
+    carry: NonNullable<SessionIndex["diary_carry"]>, id: string, state?: Awaited<ReturnType<MemoryEngine["state"]>>) {
+    const { day, reserved } = carry, key = digest(id);
+    const live = await this.currentDiary(currentIndex, id, day);
+    const charged = Math.max(live?.used ?? 0, reserved[key] ?? 0);
+    delete reserved[key];
+    const higher = charged > (state?.daily?.day === day ? state.daily.reserved : 0);
     const job = state?.diary_job;
     if (!higher && !job) return;
 
@@ -1282,8 +1376,8 @@ export class MemoryAdmin {
     // checkpoint for explicit recovery, but never let startup replay it.
     if (job) {
       state.diary_failures ??= {};
-      state.diary_failures[job.scope] ??= live?.diary_failures?.[job.scope] ?? {
-        at, reason: "备份中的日记任务可能已产生费用，已暂停。请核对用量和原文后再恢复整理。",
+      state.diary_failures[job.scope] ??= live?.failures?.[job.scope] ?? {
+        at: new Date().toISOString(), reason: "备份中的日记任务可能已产生费用，已暂停。请核对用量和原文后再恢复整理。",
       };
     }
     validateMemoryState(state);
@@ -1340,6 +1434,7 @@ export class MemoryAdmin {
           );
           const currentIndex = await readIndex(this.memory), stagedIndex = await readIndex(stagedMemory);
           await this.retainChannelReceipts(stagedMemory, currentIndex, stagedIndex);
+          const carry = await this.diaryCarry(currentIndex, stagedIndex);
           const engine = new MemoryEngine(stagedMemory, this.sessions.config?.memory);
           const withoutState = new Set(Object.keys(stagedIndex.sessions).filter(id => !indexSessionMeta(stagedIndex, id)?.deleted));
           for (const entry of copied.files) {
@@ -1348,9 +1443,15 @@ export class MemoryAdmin {
             const file = join(stage, ...entry.path.split("/"));
             const state = JSON.parse((await boundedRead(file, MAX_STATE_BYTES)).toString("utf8"));
             validateMemoryState(state);
-            if (withoutState.delete(id)) await this.protectRestoredDiary(engine, currentIndex, id, state);
+            if (withoutState.delete(id)) await this.protectRestoredDiary(engine, currentIndex, carry, id, state);
           }
-          for (const id of withoutState) await this.protectRestoredDiary(engine, currentIndex, id);
+          for (const id of withoutState) await this.protectRestoredDiary(engine, currentIndex, carry, id);
+          const hasCarry = Object.keys(carry.reserved).length > 0;
+          if (hasCarry || stagedIndex.diary_carry) {
+            if (hasCarry) stagedIndex.diary_carry = carry;
+            else delete stagedIndex.diary_carry;
+            await atomic(join(stage, "index.json"), JSON.stringify(stagedIndex, null, 2));
+          }
           await engine.recoverSummaries();
           for (const persona of Object.values(
             this.sessions.config?.personas ?? {},

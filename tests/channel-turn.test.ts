@@ -10,6 +10,7 @@ import { Channels, type ChannelHandle } from "../core/channels.ts";
 import type { ChannelTurn, IncomingMessageData } from "../core/plugin-api.ts";
 import { Sessions } from "../core/session.ts";
 import { Memory } from "../core/memory.ts";
+import { MemoryAdmin } from "../core/memory-admin.ts";
 import { MemoryEngine } from "../core/memory-engine.ts";
 import { boot } from "../core/index.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
@@ -61,8 +62,8 @@ async function fixture(t: TestContext) {
   let runTool: (...args: any[]) => any = async () => ({ ok: true, result: "动作已完成" });
   let transport: (...args: any[]) => any = async () => {};
   const llm: any = { chat: async (input: any) => { requests.push(structuredClone(input.messages)); return respond(input); } };
-  const create = async () => {
-    const memory = new Memory(join(root, "memory"), logger);
+  const create = async (directory = "memory") => {
+    const memory = new Memory(join(root, directory), logger);
     await memory.init();
     const engine = new MemoryEngine(memory);
     const services: any = { memory, memoryEngine: engine, logger, llm, tools: {
@@ -73,7 +74,7 @@ async function fixture(t: TestContext) {
     engine.maintenance = id => sessions.memoryMaintenance || !!(id && sessions.blockedSessions.has(id));
     const channels = new Channels(memory, sessions, config);
     resources.push({ channels, sessions });
-    return { memory, engine, sessions, channels };
+    return { memory, engine, sessions, channels, admin: new MemoryAdmin(memory, sessions, logger) };
   };
   const state = await create();
   const adapter = { id: "mock", name: "测试渠道", account: "account", persona: "a", permission: "full" as const,
@@ -82,13 +83,129 @@ async function fixture(t: TestContext) {
   return { root, config, ...state, requests, calls, deliveries, handle,
     respond: (fn: typeof respond) => { respond = fn; }, tool: (fn: typeof runTool) => { runTool = fn; }, send: (fn: typeof transport) => { transport = fn; },
     gate: () => { const gate = deferred(); releases.push(gate.resolve); return gate; },
-    restart: async () => {
+    restart: async (directory?: string) => {
       handle.dispose();
-      const next = await create();
+      const next = await create(directory);
       return { ...next, handle: next.channels.register(adapter, "turn-test") };
     },
   };
 }
+
+// Two 1×1 PNGs with the same size and different pixels.
+const picture = (alternate = false) => ({
+  type: "image" as const, mimeType: "image/png" as const,
+  data: Buffer.from(alternate
+    ? "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    : "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"),
+});
+
+// Older hosts wrote the combined fingerprint but no separate image digest.
+async function legacyImageReceipts(memory: Memory, sessionId: string) {
+  const episodes = join(memory.sessionDir(sessionId), "episodes");
+  const files = [join(memory.root, "index.json"), ...(await readdir(episodes))
+    .filter(name => name.endsWith(".jsonl")).map(name => join(episodes, name))];
+  for (const file of files) {
+    const raw = await readFile(file, "utf8");
+    const lines = file.endsWith(".jsonl") ? raw.trimEnd().split("\n") : [raw];
+    await writeFile(file, lines.map(line => JSON.stringify(JSON.parse(line),
+      (key, value) => key === "input_image_digest" ? undefined : value)).join("\n") + "\n");
+  }
+}
+
+for (const legacy of [false, true]) for (const kind of ["image only", "captioned image", "appended image"]) {
+  test(`grouped ${kind} restores without replay (${legacy ? "legacy" : "current"} receipts)`, { timeout: 20000 }, async t => {
+    const f = await fixture(t), gate = f.gate();
+    await f.memory.saveSessionMeta("shared", {});
+    await f.handle.bind("friend", "shared");
+    const before = await f.admin.backup();
+    const image = { ...message("picture", kind === "image only" ? "" : "看这里"), images: [picture()] };
+    const leader = kind === "appended image" ? message("first") : image;
+    f.respond(async () => { await gate.promise; return answer(); });
+    const turn = await open(f.handle, leader);
+    if (leader !== image) {
+      await until(() => f.requests.length > 0);
+      assert.equal((await turn.append(image)).status, "accepted");
+    }
+    gate.resolve();
+    const sent = await turn.result();
+    assert.equal(sent.status, "sent", sent.error);
+    assert.ok(JSON.stringify(f.requests.at(-1)).includes("data:image/png;base64," + picture().data.toString("base64")));
+    const requests = f.requests.length;
+    if (legacy) await legacyImageReceipts(f.memory, sent.sessionId);
+    const completed = await f.admin.backup();
+    const stored = await diskText(join(f.admin.backupRoot, completed.id));
+    assert.doesNotMatch(stored, /iVBORw0KGgo|137,80,78,71,13,10,26,10/);
+    if (legacy) assert.doesNotMatch(stored, /input_image_digest/);
+    else assert.match(stored, /input_image_digest/);
+
+    const verify = async (handle: ChannelHandle) => {
+      const duplicate = await open(handle, leader);
+      assert.deepEqual(await duplicate.result(), { ...sent, duplicate: true });
+      const expected = { ...sent, messageId: image.messageId, duplicate: true };
+      assert.deepEqual(await handle.receive(image), expected);
+      assert.deepEqual(await handle.retry(image.peer, image.messageId), expected);
+      assert.equal((await duplicate.append(image)).status, "duplicate");
+      const changed = { ...image, images: [picture(true)] };
+      await rejects(() => open(handle, changed), /内容不一致/);
+      await rejects(() => duplicate.append(changed), /内容不一致/);
+      assert.equal(f.requests.length, requests);
+      assert.equal(f.deliveries.length, 1);
+    };
+    await t.test("preserve current receipts when reverting to before the image", async () => {
+      await f.admin.restore({ id: before.id });
+      assert.deepEqual(await f.memory.readSession(sent.sessionId), []);
+      await verify(f.handle);
+      // This second restore has no original image episodes to consult.
+      const retained = await f.admin.backup();
+      await f.admin.restore({ id: retained.id });
+      await verify(f.handle);
+    });
+    await t.test("recover the image snapshot into an empty store", async () => {
+      const fresh = await f.restart("empty");
+      await fresh.admin.restore({ id: completed.id });
+      const history = await fresh.memory.readSession(sent.sessionId);
+      assert.deepEqual(history.filter(row => row.type === "message" && row.role === "user")
+        .map(row => row.external_message_id), leader === image ? ["picture"] : ["first", "picture"]);
+      await verify(fresh.handle);
+    });
+  });
+}
+
+test("legacy image receipts remain verifiable after rebinding and deleting the original session", async t => {
+  const f = await fixture(t);
+  const image = { ...message("rebound-picture", "旧会话的图"), images: [picture()] };
+  const sent = await (await open(f.handle, image)).result();
+  assert.equal(sent.status, "sent");
+  await legacyImageReceipts(f.memory, sent.sessionId);
+  await f.memory.saveSessionMeta("later", {});
+  await f.handle.rebind(image.peer, { expectedSessionId: sent.sessionId, sessionId: "later" });
+  await f.admin.deleteSession({ id: sent.sessionId });
+  const backup = await f.admin.backup();
+  await f.admin.restore({ id: backup.id });
+  assert.equal((await f.memory.sessionMeta(sent.sessionId)).deleted, true);
+  assert.deepEqual(await f.memory.readSession(sent.sessionId), []);
+  assert.deepEqual(await f.handle.receive(image), { ...sent, duplicate: true });
+  assert.equal(f.deliveries.length, 1);
+});
+
+test("restoring a failed image delivery requires explicit retry and never repeats generation", async t => {
+  const f = await fixture(t);
+  f.send(async () => { throw Error("synthetic delivery failure"); });
+  const image = { ...message("failed", ""), images: [picture()] };
+  const failed = await (await open(f.handle, image)).result();
+  assert.equal(failed.status, "delivery_failed");
+  const backup = await f.admin.backup();
+  f.send(async () => {});
+  const fresh = await f.restart("empty");
+  await fresh.admin.restore({ id: backup.id });
+  assert.deepEqual(await fresh.handle.receive(image), { ...failed, duplicate: true });
+  assert.equal(f.deliveries.length, 1);
+  const retried = await fresh.handle.retry(image.peer, image.messageId);
+  assert.equal(retried.status, "sent");
+  assert.equal(retried.deliveryId, failed.deliveryId);
+  assert.deepEqual(f.deliveries.map(d => d.text), ["最终答案", "最终答案"]);
+  assert.equal(f.requests.length, 1);
+});
 
 test("active persona changes split live turns while preserving accepted inputs, history and delivery retries", { timeout: 10000 }, async t => {
   const f = await fixture(t), entered = deferred(), gate = f.gate();

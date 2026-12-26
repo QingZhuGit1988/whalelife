@@ -6,7 +6,7 @@ import type { CacheCostBaseline } from "./cache-advice.ts";
 import type { Diagnostics } from "./diagnostics.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { timezone } from "./time.ts";
-import { managedPersonaFile, relocatedPersonaFile } from "./persona-config.ts";
+import { managedPersonaFile, readPersonaPrompt, relocatedPersonaFile } from "./persona-config.ts";
 import { readFileSync } from "node:fs";
 import { readFile, writeFile, rename, unlink, mkdir, lstat } from "node:fs/promises";
 import { join, resolve, dirname } from "node:path";
@@ -940,8 +940,7 @@ export class ModelConfig {
             Object.values<any>(channel?.accounts ?? {}).some(account => account?.persona === personaId))
           throw new ModelConfigError("仍有渠道指定了该人格，请先更换渠道的人格设置", 409);
       }
-      const file = resolve(this.root, this.source.personas[personaId].file);
-      if (hash(await readFile(file, "utf8")) !== revision) throw conflict();
+      if (hash(await readPersonaPrompt(this.root, this.config, personaId)) !== revision) throw conflict();
       delete disk.personas[personaId];
       return this.persist(disk, configRevision, "人格配置已删除", beforeCommit);
     });
@@ -1017,7 +1016,7 @@ export class ModelConfig {
           resolve(this.root, disk.memory?.root ?? "memory", "personas", personaId + ".md")
         : previous.file;
       const file = resolve(this.root, storedFile);
-      const original = creating ? null : await readFile(file, "utf8");
+      const original = creating ? null : await readPersonaPrompt(this.root, disk, personaId);
       if (!creating && hash(original!) !== input.revision) throw conflict();
       disk.personas ??= {};
       disk.personas[personaId] = {
@@ -1044,7 +1043,7 @@ export class ModelConfig {
         });
         if (hash(await readFile(this.file, "utf8")) !== expected)
           throw conflict();
-        if (!creating && hash(await readFile(file, "utf8")) !== input.revision)
+        if (!creating && hash(await readPersonaPrompt(this.root, disk, personaId)) !== input.revision)
           throw conflict();
         guard?.();
         await rename(temp, file);
@@ -1057,7 +1056,7 @@ export class ModelConfig {
         // Roll back only our own prompt write if publishing configuration failed.
         if (
           promptWritten &&
-          hash(await readFile(file, "utf8")) === hash(input.prompt)
+          hash(await readPersonaPrompt(this.root, disk, personaId)) === hash(input.prompt)
         ) {
           if (creating) await unlink(file);
           else {

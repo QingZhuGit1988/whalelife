@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
-import { readFile, writeFile, mkdir, lstat } from "node:fs/promises";
+import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Diagnostics } from "./diagnostics.ts";
@@ -21,7 +21,7 @@ import { Sessions } from "./session.ts";
 import { Channels } from "./channels.ts";
 import { startWeb } from "./web.ts";
 import { ModelConfig, resolveModel } from "./model-config.ts";
-import { managedPersonaFile, PersonaFiles } from "./persona-config.ts";
+import { checkManagedPrompt, managedPersonaFile, PersonaFiles } from "./persona-config.ts";
 import { MemoryEngine } from "./memory-engine.ts";
 import { registerMemoryTools } from "./memory-tools.ts";
 import { pluginServices } from "./plugin-services.ts";
@@ -115,15 +115,15 @@ async function initialize(
     // Created/imported prompts already existed when their registrations were published.
     // Never synthesize a replacement after an incomplete copy.
     if (p.file === managedPersonaFile(id, config.memory.root)) {
-      const info = await lstat(file).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-      });
-      if (!info) logger.warn("缺少自定义人格文件，请从原实例或备份恢复", { id, file: p.file });
-      else if (!info.isFile() || info.nlink !== 1) throw Error("自定义人格文件不能是链接或特殊文件：" + p.file);
-      else {
-        ready.add(id);
-        logger.info("人格就绪", { id });
+      try {
+        await checkManagedPrompt(root, p.file);
+      } catch (error: any) {
+        if (error.code === "ENOENT") logger.warn("缺少自定义人格文件，请从原实例或备份恢复", { id, file: p.file });
+        else logger.warn("自定义人格暂不可用，请检查文件类型和读取权限", { id, file: p.file, error });
+        continue;
       }
+      ready.add(id);
+      logger.info("人格就绪", { id });
       continue;
     }
     await mkdir(dirname(file), { recursive: true });

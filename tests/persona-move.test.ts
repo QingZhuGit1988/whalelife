@@ -3,6 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { link, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -131,6 +132,44 @@ test("missing managed prompts do not create a default, write to the former insta
     await assert.rejects(readFile(join(old, file)), { code: "ENOENT" });
     assert.equal((await readConfig(root)).personas[id].file, file);
   } finally { await restarted.close(); }
+});
+
+test("a linked managed prompt leaves boot and trial usable without granting access to that prompt", async () => {
+  const { root, old, config } = await fixture();
+  await write(join(root, file), "不能加载");
+  await write(join(old, file), "原实例未变化");
+  const backup = join(root, "backup.md");
+  await link(join(root, file), backup);
+  for (const start of [prepareHostTrial, boot]) {
+    const app = await start(root);
+    try {
+      assert.match((await app.personaFiles.get("stock")).prompt, /鲸鲸/);
+      await assert.rejects(app.personaFiles.get(id), /链接/);
+      await assert.rejects(personaIdentity(root, app.config, id), /链接/);
+      assert.deepEqual(await readConfig(root), config);
+      if (start === boot) {
+        const input = { id, configRevision: app.modelConfig.revision,
+          revision: createHash("sha256").update("不能加载").digest("hex") };
+        await assert.rejects(app.modelConfig.savePersona({ ...input, name: "编辑", prompt: "改写" }), /链接/);
+        await assert.rejects(app.modelConfig.deletePersona({ ...input, confirmed: true }, () => {}), /链接/);
+        assert.deepEqual(await readConfig(root), config);
+      }
+    } finally { await app.close(); }
+  }
+  config.channels.web.persona = id;
+  await write(configFile(root), JSON.stringify(config));
+  const active = await boot(root);
+  try {
+    assert.equal(active.config.channels.web.persona, id);
+    await assert.rejects(active.personaFiles.get(id), /链接/);
+    assert.equal(await readFile(backup, "utf8"), "不能加载");
+    assert.equal(await readFile(join(old, file), "utf8"), "原实例未变化");
+    await rename(join(root, file), join(root, "still-linked.md"));
+    await write(join(root, file), "已修复");
+    assert.equal((await active.personaFiles.get(id)).prompt, "已修复");
+    await link(join(root, file), join(root, "second.md"));
+    await assert.rejects(active.personaFiles.get(id), /链接/);
+  } finally { await active.close(); }
 });
 
 test("explicit paths, hand-written IDs and external memory roots retain their original ownership", async () => {

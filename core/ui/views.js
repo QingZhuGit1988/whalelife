@@ -211,7 +211,7 @@ export function renderBindings(app) {
       <section class="panel">
         <div class="panel-header"><h2>控制台界面</h2><span class="badge">Beta</span></div>
         <div class="panel-body console-preference">
-          <p>当前默认使用经典控制台。如需体验社区贡献的 Vue 新版界面（支持深色模式，实验性），可随时切换，两版共用同一套本地数据。</p>
+          <p>社区贡献的 Vue 新版支持深色模式。两版共用本地数据，切换后此浏览器会记住你的选择。</p>
           <a id="switch-new-console" class="btn" href="/new">体验新版控制台 ${icon("arrow")}</a>
         </div>
       </section>
@@ -268,9 +268,9 @@ export function bindBindings(app) {
   const switchLink = form.querySelector("#switch-new-console");
   if (switchLink) switchLink.onclick = (event) => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    if (!app.hasUnsentComposer()) return;
     event.preventDefault();
-    app.confirmSwitchConsole("/new");
+    if (app.hasUnsentComposer()) app.confirmSwitchConsole();
+    else app.openNewConsole();
   };
   form.oninput = () => { app.bindingsDirty = true; };
   const select = form.querySelector("#active-persona");

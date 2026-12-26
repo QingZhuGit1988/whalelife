@@ -4,6 +4,10 @@
 
 从经典版「使用配置 → 人格配置下方 → 控制台界面」进入新版，从新版「系统设置 → 控制台访问 → 控制台界面」切回。两版共用宿主 API 和本地数据，沿用切换前的草稿确认，不向后端写入版本偏好。
 
+首次打开默认进入经典版。通过切版按钮成功进入另一版后，当前浏览器会记住选择。下次打开 `/` 或 `/#overview` 时沿用该选择，重启宿主也有效。浏览器按协议、地址和端口分别保存。直访 `/new` 或经典版功能书签（例如 `/#bindings`）不修改偏好。浏览器禁用存储时仍可手动切换。
+
+切版时用一次性的 `#switch-console` 片段标记目标，目标页清除片段并核对同源来源页。进入新版后在 localStorage 写入 `whalelife.console=vue`，切回经典版时移除。若浏览器隐藏了来源页，仍可打开目标界面，但不会覆盖原偏好。
+
 ## 构建
 
 仅维护新版时在 `frontend/` 执行以下命令。
@@ -47,6 +51,6 @@ URL 加 `?theme=light|dark` 可强制主题，便于截图比对。
 
 1. 删除 `frontend/` 及上列六个产物。保留经典入口和所有原生模块，尤其区分 `style.css` 与 `styles.css`。
 2. 在 `core/web.ts` 移除 `/new`、`/new/` 和对应的 HTML 分支，并从 `assets` 删除其余五个文件。把 `isConsolePage` 收窄为仅接受同源 `/`，保留人格与商店的来源、标签页和单次授权检查。
-3. 撤掉经典版切版卡片及其配套代码。`views.js` 移除右栏包装、链接和绑定，`styles.css` 移除对应样式，`app.js` 移除 `switchLoss` 至 `confirmSwitchConsole` 的切版专用方法。待旧标签页退出后再清理新版专属的临时草稿清除和 `persona-transfer.js` 刷新通知处理，保留原生编辑锁、附件恢复及跨窗口核对。
+3. 撤掉经典版切版卡片及其配套代码。`views.js` 移除右栏包装、链接和绑定，`styles.css` 移除对应样式，`app.js` 移除 `openPreferredConsole` 及其启动调用和 `switchLoss` 至 `confirmSwitchConsole` 的切版专用方法。已有浏览器偏好将不再触发跳转。待旧标签页退出后再清理新版专属的临时草稿清除和 `persona-transfer.js` 刷新通知处理，保留原生编辑锁、附件恢复及跨窗口核对。
 4. 删除 CI 的 `console` 作业及 `tests/console-ui-parity.test.ts`、`tests/console-log-lines.test.ts`。只清理 `bindings`、`console`、`persona-transfer-ui` 测试中涉及新版的部分。将 `marketplace`、`persona-transfer-integration` 中的新版来源用例改为验证拒绝，保留经典版成功及无效来源拦截。
 5. 清理 README、开发约定、架构与插件说明、忽略规则和仅随新版分发的第三方说明。只装根包，复跑类型检查、经典版及权限测试，确认 `/` 可用、旧版原生资源正常、已撤的入口和文件不可访问。无需改动配置、会话、记忆或插件数据。

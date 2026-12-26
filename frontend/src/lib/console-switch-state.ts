@@ -7,7 +7,7 @@
 
 import { reactive } from 'vue'
 import type { ConsoleSwitchState } from './console-switch'
-import { requestConsoleSwitch } from './console-switch'
+import { openClassicConsole, requestConsoleSwitch } from './console-switch'
 import { hasUnsentDrafts, NUDGE_STORAGE_KEY, pendingNudgesAtRisk, PENDING_SHARED_KEY, pendingRoundsAtRisk, sessionNudgesMemory, sessionPendingMemory } from './chat-drafts'
 import { sharedPersonaCreateDraft, sharedPersonaDrafts } from './persona-drafts'
 
@@ -34,8 +34,9 @@ function switchLoss() {
   }
 }
 
-// 有会丢失的内容时先明确提示并允许取消；没有内容则按默认链接直接跳转。
+// 普通点击与弹窗确认共用同一跳转。另开标签只访问链接，不修改偏好。
 export function switchLegacy(event: MouseEvent) {
   if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-  if (requestConsoleSwitch(sharedConsoleSwitch, '/', switchLoss)) event.preventDefault()
+  event.preventDefault()
+  if (!requestConsoleSwitch(sharedConsoleSwitch, '/', switchLoss)) openClassicConsole('/')
 }

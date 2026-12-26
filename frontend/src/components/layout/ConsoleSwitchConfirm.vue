@@ -6,14 +6,14 @@
 <script setup vapor lang="ts">
 import { onMounted, onUnmounted } from 'vue'
 import Button from '@/components/ui/Button.vue'
-import { cancelConsoleSwitch, confirmConsoleSwitch } from '@/lib/console-switch'
+import { cancelConsoleSwitch, confirmConsoleSwitch, openClassicConsole } from '@/lib/console-switch'
 import { sharedConsoleSwitch } from '@/lib/console-switch-state'
 
 const state = sharedConsoleSwitch
 
 function proceed() {
   const href = confirmConsoleSwitch(state)
-  window.location.assign(href)
+  openClassicConsole(href)
 }
 
 function cancel() {

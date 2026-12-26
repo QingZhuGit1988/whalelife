@@ -1486,7 +1486,7 @@ onUnmounted(() => {
         <Card>
           <CardHeader>
             <CardTitle>控制台界面</CardTitle>
-            <CardDescription>切回经典控制台界面，共用同一套本地配置与会话数据。</CardDescription>
+            <CardDescription>切回经典版后，此浏览器会记住你的选择。两版共用本地配置与会话数据。</CardDescription>
           </CardHeader>
           <CardContent>
             <a

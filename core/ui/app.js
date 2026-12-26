@@ -411,7 +411,31 @@ class ConsoleApp {
   get logConnected() {
     return this.logWS?.readyState === WebSocket.OPEN;
   }
+  // 只在默认入口应用偏好，保留经典版功能页书签。切换标记只在目标页接收，
+  // 取消确认、浏览器中止导航或宿主返回 204 都不会提前改掉原选择。
+  openPreferredConsole() {
+    const key = "whalelife.console";
+    const from = new URL(document.referrer || "about:blank");
+    const fromNew = from.origin === location.origin && (from.pathname === "/new" || from.pathname === "/new/");
+    if (location.hash === "#switch-console") {
+      history.replaceState(history.state, "", "/");
+      try {
+        if (fromNew) localStorage.removeItem(key);
+      } catch { /* 不允许存储时本次仍进入经典版 */ }
+      return false;
+    }
+    // 从新版另开经典链接只看本次，不自动跳回新版，也不覆盖原偏好。
+    if (fromNew || location.pathname !== "/" || location.search || (location.hash && location.hash !== "#overview")) return false;
+    try {
+      if (localStorage.getItem(key) === "vue") {
+        location.replace("/new" + location.hash);
+        return true;
+      }
+    } catch { /* 浏览器禁用存储时保留经典版 */ }
+    return false;
+  }
   async start() {
+    if (this.openPreferredConsole()) return;
     watchEditors(this);
     try {
       await this.load();
@@ -1588,13 +1612,16 @@ class ConsoleApp {
   hasUnsentComposer() {
     return this.switchLoss().length > 0;
   }
-  confirmSwitchConsole(href) {
+  openNewConsole() {
+    location.assign("/new#switch-console");
+  }
+  confirmSwitchConsole() {
     const items = this.switchLoss();
     const what = items.length ? items.join("、") : "未发送的配文或图片";
     this.dialog(
       "切换控制台",
       '<p class="hint">当前有' + e(what) + '，切换控制台后会丢失。确定要继续切换吗？</p>',
-      async () => { location.href = href; },
+      async () => this.openNewConsole(),
       "继续切换",
       true,
     );

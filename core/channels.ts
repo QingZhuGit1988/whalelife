@@ -594,6 +594,7 @@ export class Channels {
     const { fingerprint } = inputIdentity(sender, text, images);
     const signal = AbortSignal.any([reg.controller.signal, ...(options.signal ? [options.signal] : [])]);
     const route = this.sessions.captureRoute(peer, this.route(reg, peer, message, signal));
+    const outgoingIdentity = direction === "out" ? this.sessions.captureOutgoingIdentity(route) : undefined;
     return this.single(reg, peer, messageId, direction, fingerprint, () => this.operation(reg, signal, () => this.lease(reg, peer, async () => {
       const id = await this.resolve(reg, peer);
       return this.tracked(id, () => {
@@ -611,7 +612,7 @@ export class Channels {
         type: "channel_receipt", channel_key: key, external_message_id: messageId, direction,
         fingerprint, delivery_id: "delivery_" + hash([key, messageId, direction]), status: "pending",
         ...(direction === "in" && reg.adapter.personaMode === "active" && { persona_id: route.persona }),
-        ...(direction === "out" ? { conversation: { ...await this.sessions.outgoingIdentity(id, route),
+        ...(outgoingIdentity ? { conversation: { ...await outgoingIdentity(id),
           channel: route.channel, account: route.account, peer: route.peer, origin: route.origin } } : {}),
       };
       const reserved = await this.save(id, route, receipt, "reserve");

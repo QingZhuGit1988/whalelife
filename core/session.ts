@@ -31,6 +31,7 @@ import { attribution, historyTail, originNote, originOf, speakerOf, speakerText,
 import { normalizeSenderProfile } from "./sender-profile.ts";
 import { SessionQueue, type QueuePolicy } from "./session-queue.ts";
 import { TRANSIENT_REPLY, type ToolTurn } from "./tool-retention.ts";
+import { ToolCallers } from "./tool-caller.ts";
 import type { TurnInput, TurnMessage } from "./turn-input.ts";
 import { resolveModelContext } from "./model-context.ts";
 import { diaryContext, waitingForDiaryHistory, type DiaryContext } from "./memory-diary.ts";
@@ -124,7 +125,7 @@ export class Sessions {
   channelOperations = new Map<string, number>();
   private controller = new AbortController();
   private flights = new Set<Promise<unknown>>();
-  private identities = new Map<string, Record<string, any>>();
+  private toolCallers = new ToolCallers();
   root: string;
   config: any;
   services: any;
@@ -439,15 +440,17 @@ export class Sessions {
     const captured = this.captureRoute(id, route);
     return this.dispatch(id, captured.signal, () => this.runChat(id, text, onChunk, captured.signal!, onContext, expectedPersona, captured, transient, { transient: !!task }, input, isolated, task, images), queue);
   }
-  /** Capture arrival metadata before any asynchronous routing or queue wait. */
-  async outgoingIdentity(id: string, route: ChannelRoute) {
-    const active = this.identities.get(id);
-    if (active) return { ...active };
-    try { return { ...await personaIdentity(this.root, this.config, route.persona), timezone: route.timezone }; }
-    catch {
-      this.services.logger.warn("发送消息的人格版本不可读取，仅保留会话归属");
-      return { timezone: route.timezone };
-    }
+  /** Capture the caller at send(), before the channel resolves the destination or waits in a queue. */
+  captureOutgoingIdentity(route: ChannelRoute) {
+    const caller = this.toolCallers.current();
+    return async (id: string) => {
+      if (caller?.sessionId === id) return caller.sender;
+      try { return { ...await personaIdentity(this.root, this.config, route.persona), timezone: route.timezone }; }
+      catch {
+        this.services.logger.warn("发送消息的人格版本不可读取，仅保留会话归属");
+        return { timezone: route.timezone };
+      }
+    };
   }
   captureRoute(id: string, route?: ChannelRoute): ChannelRoute {
     const initial = route ?? { ...this.config.channels.web, channel: "web", account: "local", peer: id };
@@ -549,7 +552,7 @@ export class Sessions {
       signal.throwIfAborted();
       const p = await persona(this.root, this.config, channel.persona);
       const contextScope = isolated ? "isolated" as const : task ? "task" as const : undefined;
-      this.identities.set(id, { persona_id: p.id, persona_name: p.name, persona_revision: p.revision, timezone: zone });
+      const toolSender = { persona_id: p.id, persona_name: p.name, persona_revision: p.revision, timezone: zone };
       const policy = contextPolicy(this.config.memory, meta?.context);
       await execution?.write("context", { persona: p.id, provider: p.provider.id, model: p.provider.model,
         model_id: p.provider.model_id || p.provider.model,
@@ -1130,13 +1133,13 @@ export class Sessions {
             if (route?.describeImages) executedToolIds.add(call.id);
             const toolSession = factWrite || call.name === "recall_memory"
               ? { ...session, [memoryTurn]: memorySnapshot } : session;
-            const runTool = () => tools.call(
+            const runTool = () => this.toolCallers.run(id, toolSender, () => tools.call(
               call.name,
               toolArgs[index],
               mediaSignals.length ? { ...toolSession, signal: toolSignal } : toolSession,
               call.id,
               turn,
-            );
+            ));
             result = await (channelPictures.length ? withPrivateChannelImages(runTool, channelPictures.flatMap(row => row.images)) : runTool());
           } catch (error: any) {
             if (channelPictures.length && echoesPictures(String(error?.message ?? error)))
@@ -1250,7 +1253,6 @@ export class Sessions {
       throw error;
     } finally {
       if (toolScopeId) tools.closeIsolatedContext(toolScopeId);
-      this.identities.delete(id);
       input?.closeInput();
       diagnostics?.event("execution.end", { status: signal.aborted ? "cancelled" : executionStatus });
       await execution?.end(signal.aborted ? "cancelled" : executionStatus);

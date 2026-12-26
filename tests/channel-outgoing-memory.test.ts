@@ -12,8 +12,10 @@ import { Memory } from "../core/memory.ts";
 import { MemoryAdmin } from "../core/memory-admin.ts";
 import { MemoryEngine } from "../core/memory-engine.ts";
 import { shortContext } from "../core/memory-lifecycle.ts";
+import { registerMemoryTools } from "../core/memory-tools.ts";
 import { persona } from "../core/persona.ts";
 import { PluginEvents } from "../core/plugin-events.ts";
+import { Tools } from "../core/tools.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
 
 const answer = (text = "下一轮回答") => ({ text, toolCalls: [],
@@ -30,7 +32,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, adapterPersona?: string) {
   const root = await temporaryDirectory("whale-outgoing-history-");
   const config: any = {
     providers: [{ id: "demo", model: "chat", base_url: "https://unused.invalid/v1" }],
@@ -67,7 +69,7 @@ async function fixture(t: TestContext) {
     engine.maintenance = id => sessions.memoryMaintenance || !!(id && sessions.blockedSessions.has(id));
     channels = new Channels(memory, sessions, config);
     api = channels.plugin("adapter", () => {});
-    handle = api.register({ id: "mock", name: "星港交流", account: "one", send: async message => {
+    handle = api.register({ id: "mock", name: "星港交流", account: "one", persona: adapterPersona, send: async message => {
       sends.push(structuredClone(message)); await transport(message);
     } });
   };
@@ -227,6 +229,128 @@ test("outbound messages honor persona history scope and stay isolated from other
   await f.memory.saveSessionMeta("unrelated", {});
   await f.web("继续吧", "unrelated");
   assert.equal(requestText(f.requests.at(-1)!).includes("人格甲已发正文"), false);
+});
+
+for (const timing of ["after", "during"]) test(`independent send ${timing} web generation stays with the adapter persona across restart`, { timeout: 10000 }, async t => {
+  const entered = deferred(), release = deferred();
+  t.after(release.resolve);
+  const f = await fixture(t, "b");
+  assert.equal(f.handle.currentPersona?.(), "b");
+  await f.memory.saveSessionMeta("shared", { context: { history_scope: "persona" } });
+  const state = await f.engine.state("shared");
+  await f.engine.settings("shared", { ...state.settings, enabled: true }, state.memberships);
+  const message = outgoing("店铺预约记录"), query = "银杏果小铺", code = "星河七号", body = query + "预约码" + code;
+  f.setModel(async () => {
+    entered.resolve();
+    if (timing === "during") await release.promise;
+    return answer("甲按时回复了");
+  });
+  const web = f.web("你好");
+  await (timing === "after" ? web : entered.promise);
+  try {
+    assert.equal((await f.handle.send(message, { confirmedText: body })).status, "sent");
+  } finally { release.resolve(); await web; }
+  assert.equal(f.requests.length, 1);
+  await f.restart();
+  const original = await delivered(f.memory);
+  assert.equal((await f.handle.send(message, { confirmedText: "重试不能覆盖原文" })).duplicate, true);
+  assert.equal(f.sends.length, 1);
+  assert.deepEqual(await delivered(f.memory), original);
+
+  f.config.channels.web.permission = "full";
+  f.services.tools = new Tools(f.services.logger);
+  t.after(registerMemoryTools(f.services.tools, f.engine));
+  const visibility = [];
+  const hasCode = (rows: { text: string }[]) => rows.some(row => row.text.includes(code));
+  for (const id of ["a", "b"]) {
+    f.config.channels.web.persona = id;
+    const { revision } = await persona(f.root, f.config, id);
+    const found = await f.engine.search("shared", query, { revision, manual: true, persistTrace: false });
+    const start: number = f.requests.length;
+    f.setModel(() => f.requests.length === start + 1
+      ? { text: "", toolCalls: [{ id: "recall-" + id, name: "recall_memory", arguments: JSON.stringify({ query }) }] }
+      : answer());
+    await f.web("聊聊" + query);
+    assert.equal(f.requests.length, start + 2);
+    const reply = f.requests[start + 1].find(row => row.role === "tool" && row.tool_call_id === "recall-" + id);
+    assert.ok(reply);
+    const result = JSON.parse(reply.content);
+    assert.equal(result.ok, true);
+    visibility.push({ id, search: hasCode(found.items), context: requestText(f.requests[start]).includes(code),
+      recall_memory: hasCode(result.result) });
+  }
+  const archive = original.map(row => [row.text, row.persona_id, row.persona_revision]);
+  assert.deepEqual({ archive, visibility }, {
+    archive: [[body, "b", (await persona(f.root, f.config, "b")).revision]],
+    visibility: [
+      { id: "a", search: false, context: false, recall_memory: false },
+      { id: "b", search: true, context: true, recall_memory: true },
+    ],
+  });
+});
+
+test("only sends within the active web tool call use its persona on a shared adapter", { timeout: 10000 }, async t => {
+  const entered = deferred(), release = deferred(), nextRequest = deferred();
+  t.after(release.resolve);
+  const f = await fixture(t, "b");
+  f.config.channels.web.permission = "full";
+  f.services.tools = new Tools(f.services.logger);
+  let delayed: ReturnType<typeof f.handle.send>;
+  t.after(f.services.tools.register({
+    owner: "adapter", name: "send_probe", description: "发送", schema: {}, danger: "safe",
+    async run() {
+      entered.resolve();
+      await release.promise;
+      // This callback inherits the tool's async context but runs after its return.
+      delayed = nextRequest.promise.then(() => f.handle.send(outgoing("延迟主动正文", "delayed")));
+      return (await f.handle.send(outgoing("工具代发正文", "tool"))).status;
+    },
+  }));
+  f.setModel(async () => {
+    if (f.requests.length === 1) return { text: "", toolCalls: [{ id: "send-call", name: "send_probe", arguments: "{}" }] };
+    nextRequest.resolve();
+    assert.equal((await delayed).status, "sent");
+    return answer();
+  });
+  const web = f.web("请代发");
+  try {
+    await Promise.race([entered.promise, web.then(() => assert.fail("tool did not run"))]);
+    assert.equal((await f.handle.send(outgoing("独立主动正文", "independent"))).status, "sent");
+  } finally { release.resolve(); await web; }
+  await f.restart();
+  assert.equal(f.sends.length, 3);
+  const a = await persona(f.root, f.config, "a"), b = await persona(f.root, f.config, "b");
+  assert.deepEqual((await delivered(f.memory)).map(row => [row.text, row.persona_id, row.persona_revision]), [
+    ["独立主动正文", "b", b.revision], ["工具代发正文", "a", a.revision], ["延迟主动正文", "b", b.revision],
+  ]);
+});
+
+test("sender is captured when a tool initiates a send, only for its own session", { timeout: 10000 }, async t => {
+  const f = await fixture(t, "b");
+  f.config.channels.web.permission = "full";
+  f.services.tools = new Tools(f.services.logger);
+  await f.memory.saveSessionMeta("other", {});
+  await f.handle.bind("second", "other");
+  const afterReturn = deferred(), sends: ReturnType<typeof f.handle.send>[] = [];
+  t.after(f.services.tools.register({
+    owner: "adapter", name: "send_probe", description: "发送", schema: {}, danger: "safe",
+    run() {
+      // Both sends enter the channel before the tool returns, but resolve their bindings later.
+      sends.push(f.handle.send(outgoing("本会话代发", "same")),
+        f.handle.send({ ...outgoing("其他会话", "cross"), peer: "second" }),
+        afterReturn.promise.then(() => f.handle.send(outgoing("后台发送", "later"))));
+      return "已受理";
+    },
+  }));
+  // The handler has returned, even though the host is still recording its result.
+  f.services.tools.observe = async () => { afterReturn.resolve(); await Promise.all(sends); };
+  f.setModel(() => f.requests.length === 1
+    ? { text: "", toolCalls: [{ id: "probe", name: "send_probe", arguments: "{}" }] } : answer());
+  await f.web();
+  assert.deepEqual((await Promise.all(sends)).map(result => result.status), ["sent", "sent", "sent"]);
+  assert.deepEqual((await delivered(f.memory)).map(row => [row.text, row.persona_id]),
+    [["本会话代发", "a"], ["后台发送", "b"]]);
+  assert.deepEqual((await delivered(f.memory, "other")).map(row => [row.text, row.persona_id]), [["其他会话", "b"]]);
 });
 
 test("legacy sent receipts expose full text without rewriting archives or cutting off known persona history", async t => {

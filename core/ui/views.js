@@ -187,7 +187,18 @@ export function renderBindings(app) {
     <label class="checkbox-label"><input type="checkbox" id="channel-reasoning" aria-describedby="channel-reasoning-hint" ${c.channelReasoningVisible === true ? "checked" : ""}>向聊天渠道显示思考过程</label>
     <p class="hint" id="channel-reasoning-hint">开启后，支持此功能的渠道可以把模型返回的思考过程发给聊天对象。此开关立即保存，网页对话始终可以展开查看。</p>
     <p class="form-error" id="channel-reasoning-error" role="alert"></p></section>`;
-  return `<div class="page-heading"><div><div class="eyebrow">MODEL ROUTING</div><h1>使用配置</h1><p>明确选择每种能力使用的模型。未配置的用途保持关闭。</p></div><div class="heading-actions"><button type="submit" form="bindings-form" class="btn primary" id="save-bindings">${icon("check")}保存配置</button></div></div><div class="info-banner">${icon("info")}选择已启用的模型，保存后从下一次请求开始生效。</div>${sessionSettings}<form id="bindings-form"><div class="bindings-grid"><section class="panel"><div class="panel-header"><h2>工作空间模型</h2><a href="#models" class="btn small link">管理模型 ${icon("arrow")}</a></div><div class="panel-body">${field("chat", "用于鲸鲸的日常对话和会话摘要。")}${field("embedding", "供插件使用的向量模型。当前支持配置与接口测试；检索由插件实现。")}${field("rerank", "供重排序插件使用的模型选择，可留空。")}<details style="margin-top:20px"><summary class="muted">更多模型用途</summary><div style="margin-top:20px">${field("image", "图像生成服务的模型选择。")}${field("stt", "语音识别服务的模型选择。")}${field("tts", "语音合成服务的模型选择。")}<p class="hint" style="margin-top:16px">这里保存模型选择，图像、语音与重排序的具体调用由对应插件实现。</p></div></details></div></section><section class="panel"><div class="panel-header"><h2>人格配置</h2></div><div class="panel-body">${personaSettings}${timeSettings}</div></section></div><p id="bindings-error" class="form-error" role="alert"></p></form>${channelSetting}`;
+  return `<div class="page-heading"><div><div class="eyebrow">MODEL ROUTING</div><h1>使用配置</h1><p>明确选择每种能力使用的模型。未配置的用途保持关闭。</p></div><div class="heading-actions"><button type="submit" form="bindings-form" class="btn primary" id="save-bindings">${icon("check")}保存配置</button></div></div><div class="info-banner">${icon("info")}选择已启用的模型，保存后从下一次请求开始生效。</div>${sessionSettings}<form id="bindings-form"><div class="bindings-grid"><section class="panel"><div class="panel-header"><h2>工作空间模型</h2><a href="#models" class="btn small link">管理模型 ${icon("arrow")}</a></div><div class="panel-body">${field("chat", "用于鲸鲸的日常对话和会话摘要。")}${field("embedding", "供插件使用的向量模型。当前支持配置与接口测试；检索由插件实现。")}${field("rerank", "供重排序插件使用的模型选择，可留空。")}<details style="margin-top:20px"><summary class="muted">更多模型用途</summary><div style="margin-top:20px">${field("image", "图像生成服务的模型选择。")}${field("stt", "语音识别服务的模型选择。")}${field("tts", "语音合成服务的模型选择。")}<p class="hint" style="margin-top:16px">这里保存模型选择，图像、语音与重排序的具体调用由对应插件实现。</p></div></details></div></section>
+    <div class="bindings-side">
+      <section class="panel"><div class="panel-header"><h2>人格配置</h2></div><div class="panel-body">${personaSettings}${timeSettings}</div></section>
+      <section class="panel">
+        <div class="panel-header"><h2>控制台界面</h2><span class="badge">Beta</span></div>
+        <div class="panel-body console-preference">
+          <p>当前默认使用经典控制台。如需体验社区贡献的 Vue 新版界面（支持深色模式，实验性），可随时切换，两版共用同一套本地数据。</p>
+          <a id="switch-new-console" class="btn" href="/new">体验新版控制台 ${icon("arrow")}</a>
+        </div>
+      </section>
+    </div>
+  </div><p id="bindings-error" class="form-error" role="alert"></p></form>${channelSetting}`;
 }
 export function bindBindings(app) {
   app.bindingsDirty = false;
@@ -228,6 +239,13 @@ export function bindBindings(app) {
     document.querySelector("#new-session").onclick = () => app.newSession();
   }
   const form = document.querySelector("#bindings-form");
+  const switchLink = form.querySelector("#switch-new-console");
+  if (switchLink) switchLink.onclick = (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (!app.hasUnsentComposer()) return;
+    event.preventDefault();
+    app.confirmSwitchConsole("/new");
+  };
   form.oninput = () => { app.bindingsDirty = true; };
   const select = form.querySelector("#active-persona");
   select.onchange = () => {

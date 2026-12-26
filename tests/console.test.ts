@@ -22,10 +22,10 @@ test("plugin management opens the store drawer and public catalog links still wo
   const shell = await fetch(base);
   assert.equal(shell.status, 200);
   const shellHTML = await shell.text();
-  // 默认入口仍是旧版控制台，并保留主动切换到新版的可见入口。
+  // 默认入口仍是旧版。切换链接由使用配置页渲染，不出现在常驻顶栏。
   assert.match(shellHTML, /<script\b[^>]*\bsrc="\/ui\/app\.js"/);
   assert.match(shellHTML, /<dialog id="store-drawer"/);
-  assert.match(shellHTML, /id="switch-new-console"[^>]*href="\/new"/);
+  assert.doesNotMatch(shellHTML, /switch-new-console|href="\/new"/);
   assert.doesNotMatch(shellHTML, /\/ui\/console\.js/);
   const modern = await fetch(base + "/new");
   assert.equal(modern.status, 200);
@@ -37,7 +37,8 @@ test("plugin management opens the store drawer and public catalog links still wo
   // 侧边栏不再提供插件市场的直达链接（商店仍从插件管理页打开）。
   const bundle = await (await fetch(base + "/ui/console.js")).text();
   assert.doesNotMatch(bundle, /#market/);
-  assert.match(bundle, /切回旧版控制台/);
+  assert.equal(bundle.match(/switch-legacy-console/g)?.length, 1);
+  assert.match(bundle, /返回旧版控制台/);
   const store = await fetch(base + "/ui/plugin-store.js");
   assert.equal(store.status, 200);
   assert.match(store.headers.get("content-type") || "", /javascript/);

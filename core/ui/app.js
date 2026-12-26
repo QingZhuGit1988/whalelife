@@ -186,12 +186,6 @@ class ConsoleApp {
     };
     $("login-password-eye").onclick = event => togglePassword($("password"), event.currentTarget, "访问密码");
     $("refresh").onclick = () => this.reload();
-    $("switch-new-console")?.addEventListener("click", (event) => {
-      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-      if (!this.hasUnsentComposer()) return;
-      event.preventDefault();
-      this.confirmSwitchConsole("/new");
-    });
     $("menu-toggle").onclick = () => {
       if (innerWidth <= 760) {
         document.body.classList.toggle("sidebar-open");

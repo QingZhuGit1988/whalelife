@@ -3,8 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 
-// 新旧控制台换版（顶栏 / 侧栏入口）保护：有未发送的图文、只在当前页面的待确认附件或未保存的人格修改时，
-// 先提示会丢失什么，用户可取消留在当前版本。普通整页刷新不在本次范围内（主干同样会清空），这里只管换版跳转。
+// 换版前提示未发送的图文、只在当前页面的待确认附件或未保存的人格修改，允许用户取消。
 
 export interface ConsoleSwitchState {
   open: boolean

@@ -22,6 +22,7 @@ import Select from '@/components/ui/Select.vue'
 import { modelSelectOptions } from '@/lib/select-options'
 import Switch from '@/components/ui/Switch.vue'
 import { api, post } from '@/lib/api'
+import { switchLegacy } from '@/lib/console-switch-state'
 import { accessSettingsState, fallbackStopped, networkDraftFrom, sameAccessSettings, sameNetworkDraft } from '@/lib/settings-sync'
 import { cn } from '@/lib/utils'
 
@@ -1444,42 +1445,59 @@ onUnmounted(() => {
         </CardFooter>
       </Card>
 
-      <Card class="min-w-0">
-        <CardHeader>
-          <CardTitle>启动选项</CardTitle>
-          <CardDescription>控制 WhaleLife 启动后是否自动打开控制台浏览器；保存接口不接收 revision，会直接写入启动设置。</CardDescription>
-        </CardHeader>
-        <CardContent class="flex flex-col gap-3">
-          <Alert v-if="startupError" tone="danger" role="alert" class="break-all">{{ startupError }}</Alert>
-          <Alert v-if="startupNotice" tone="success">{{ startupNotice }}</Alert>
-          <div v-if="startupConflict" class="flex flex-wrap items-center gap-2">
-            <Alert tone="warning" role="alert" class="min-w-0 flex-1">
-              其它窗口已修改启动设置；当前未保存的草稿仍保留，保存已暂停。请先载入最新设置，再重新修改。
-            </Alert>
-            <Button variant="outline" size="sm" @click="loadStartup"><Icon name="refresh" />载入最新设置</Button>
-          </div>
-          <p v-if="startupLoading && startup === null" class="text-xs text-muted-foreground">正在读取启动设置…</p>
-          <div
-            v-else-if="startup !== null"
-            class="flex items-center justify-between gap-4 rounded-lg border border-border bg-muted/40 px-3 py-2.5"
-          >
-            <div class="min-w-0">
-              <p class="text-[13px] font-medium">启动时自动打开控制台</p>
-              <p class="text-[11px] leading-normal text-muted-foreground">关闭后启动本体不会自动弹出浏览器，可随时手动打开本机地址。</p>
+      <div class="flex min-w-0 flex-col gap-4">
+        <Card class="min-w-0">
+          <CardHeader>
+            <CardTitle>启动选项</CardTitle>
+            <CardDescription>控制 WhaleLife 启动后是否自动打开控制台浏览器；保存接口不接收 revision，会直接写入启动设置。</CardDescription>
+          </CardHeader>
+          <CardContent class="flex flex-col gap-3">
+            <Alert v-if="startupError" tone="danger" role="alert" class="break-all">{{ startupError }}</Alert>
+            <Alert v-if="startupNotice" tone="success">{{ startupNotice }}</Alert>
+            <div v-if="startupConflict" class="flex flex-wrap items-center gap-2">
+              <Alert tone="warning" role="alert" class="min-w-0 flex-1">
+                其它窗口已修改启动设置；当前未保存的草稿仍保留，保存已暂停。请先载入最新设置，再重新修改。
+              </Alert>
+              <Button variant="outline" size="sm" @click="loadStartup"><Icon name="refresh" />载入最新设置</Button>
             </div>
-            <Switch v-model="startupDraft" :disabled="startupSaving" />
-          </div>
-          <p v-else-if="!startupLoading" class="text-xs text-muted-foreground">尚未读取到启动设置。</p>
-        </CardContent>
-        <CardFooter class="justify-end">
-          <Button variant="ghost" size="sm" :disabled="startupLoading || startupSaving" @click="loadStartup">
-            <Icon name="refresh" />重新读取
-          </Button>
-          <Button size="sm" :disabled="!startupDirty || startupLoading || startupSaving || startupConflict" @click="saveStartup">
-            <Icon name="check" />{{ startupSaving ? '保存中…' : '保存启动设置' }}
-          </Button>
-        </CardFooter>
-      </Card>
+            <p v-if="startupLoading && startup === null" class="text-xs text-muted-foreground">正在读取启动设置…</p>
+            <div
+              v-else-if="startup !== null"
+              class="flex items-center justify-between gap-4 rounded-lg border border-border bg-muted/40 px-3 py-2.5"
+            >
+              <div class="min-w-0">
+                <p class="text-[13px] font-medium">启动时自动打开控制台</p>
+                <p class="text-[11px] leading-normal text-muted-foreground">关闭后启动本体不会自动弹出浏览器，可随时手动打开本机地址。</p>
+              </div>
+              <Switch v-model="startupDraft" :disabled="startupSaving" />
+            </div>
+            <p v-else-if="!startupLoading" class="text-xs text-muted-foreground">尚未读取到启动设置。</p>
+          </CardContent>
+          <CardFooter class="justify-end">
+            <Button variant="ghost" size="sm" :disabled="startupLoading || startupSaving" @click="loadStartup">
+              <Icon name="refresh" />重新读取
+            </Button>
+            <Button size="sm" :disabled="!startupDirty || startupLoading || startupSaving || startupConflict" @click="saveStartup">
+              <Icon name="check" />{{ startupSaving ? '保存中…' : '保存启动设置' }}
+            </Button>
+          </CardFooter>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>控制台界面</CardTitle>
+            <CardDescription>切回经典控制台界面，共用同一套本地配置与会话数据。</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <a
+              id="switch-legacy-console"
+              href="/"
+              class="inline-flex h-8 items-center rounded-lg border border-border px-3 text-xs font-medium transition-colors hover:bg-accent hover:text-accent-foreground"
+              @click="switchLegacy"
+            >返回旧版控制台</a>
+          </CardContent>
+        </Card>
+      </div>
     </div>
   </section>
 

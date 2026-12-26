@@ -474,14 +474,16 @@ export class MemoryEngine {
       return result;
     });
   }
-  async localFacts(id: string) {
-    const s = await this.state(id);
+  private factsSnapshot(s: ReturnType<typeof initial>) {
     return {
       ...s.facts,
       chars: charCount(s.facts.text),
       max: 100,
       history: s.history,
     };
+  }
+  async localFacts(id: string) {
+    return this.factsSnapshot(await this.state(id));
   }
   async contextRevision(id: string, rows?: any[]) {
     const s = await this.state(id);
@@ -577,21 +579,25 @@ export class MemoryEngine {
   async saveLocalFacts(
     id: string,
     text: unknown,
-    revision?: string,
+    revision?: string | null,
     append = false,
     actor: "user" | "assistant" = "user",
-  ) {
+  ): ReturnType<MemoryEngine["localFacts"]> {
     if (typeof text !== "string") throw Error("事实必须是文字");
-    await this.update(id, (s) => {
-      if (revision !== undefined && revision !== s.facts.revision)
-        throw Object.assign(Error("事实已变更，请重新读取后编辑"), {
+    // Return the revision committed by this queue entry, even if a second writer
+    // is already waiting. A separate localFacts() read could adopt their revision.
+    return this.update(id, (s) => {
+      if (revision !== undefined && revision !== (s.facts.revision ?? null))
+        throw Object.assign(Error(actor === "assistant"
+          ? "独立事实在本轮对话中已变更，本次写入未执行。请保留最新内容，勿重试。"
+          : "事实已变更，请重新读取后编辑"), {
           status: 409,
         });
       const next = append && s.facts.text ? s.facts.text + "\n" + text : text;
-      if (append && s.facts.text.split("\n").includes(text)) return;
+      if (append && s.facts.text.split("\n").includes(text)) return this.factsSnapshot(s);
       if (charCount(next) > 100)
         throw Error("独立事实合计不能超过100个字符，请精简已有内容后再保存");
-      if (next === s.facts.text) return;
+      if (next === s.facts.text) return this.factsSnapshot(s);
       s.history = [
         { ...s.facts, at: new Date().toISOString() },
         ...s.history,
@@ -602,8 +608,8 @@ export class MemoryEngine {
         updated_by: actor,
         updated_at: new Date().toISOString(),
       };
+      return this.factsSnapshot(s);
     });
-    return this.localFacts(id);
   }
   private async spaceData() {
     return this.json(await this.path("shared", "spaces.json"), {
@@ -746,7 +752,7 @@ export class MemoryEngine {
       event_id: input.event_id + ":" + input.outcome,
     }, options);
   }
-  private async candidates(id: string, inspection?: MemoryInspection) {
+  private async candidates(id: string, inspection?: MemoryInspection, historyRevision?: string) {
     const s = await this.state(id),
       rows = effectiveRows(id, await this.memory.readSession(id), s);
     // Keep legacy experience records on disk, but do not recall the shortened
@@ -781,6 +787,9 @@ export class MemoryEngine {
         continue;
       }
       if (row.type !== "message" || !row.text) continue;
+      // A legacy conversation row with no known author version cannot establish
+      // membership in a persona's history. Non-chat records keep their own scope.
+      if (historyRevision && row.persona_revision !== historyRevision) continue;
       const rid = row.id || hash(JSON.stringify(row)).slice(0, 32);
       const speaker = speakerOf(row);
       // Older channels submitted a standalone fingerprint notice as the retained text.
@@ -814,10 +823,10 @@ export class MemoryEngine {
       .filter((x) => x.kind !== "event-state" && !x.context_excluded)
       .map((x) => ({ ...x, session: id }));
   }
-  private async visible(id: string, inspectBackground = false, routes?: Map<string, ChannelDeliveryRef>) {
+  private async visible(id: string, inspectBackground = false, routes?: Map<string, ChannelDeliveryRef>, historyRevision?: string) {
     const inspection = inspectBackground ? { session: id, routes } : undefined;
     const s = await this.state(id),
-      items = await this.candidates(id, inspection),
+      items = await this.candidates(id, inspection, historyRevision),
       data = await this.spaceData();
     const seen = new Set(items.map((x) => x.session + ":" + x.id));
     const sources = new Map<string, any[]>();
@@ -825,6 +834,8 @@ export class MemoryEngine {
       s.memberships.includes(x.id),
     )) {
       for (const ref of space.refs) {
+        // Local rows were already considered under this turn's history scope.
+        if (ref.session === id) continue;
         if ((await this.memory.sessionMeta(ref.session))?.deleted) continue;
         const key = ref.session + ":" + ref.record;
         if (seen.has(key)) continue;
@@ -877,7 +888,7 @@ export class MemoryEngine {
   private async searchRecords(id: string, query: string, opts: SearchOptions, inspectBackground: boolean) {
     if (typeof query !== "string" || query.length > 16000)
       throw Error("检索文字无效");
-    const s = await this.state(id), all = await this.visible(id, inspectBackground);
+    const s = await this.state(id), all = await this.visible(id, inspectBackground, undefined, opts.revision);
     if (!opts.manual && !s.settings.enabled)
       return {
         items: [],

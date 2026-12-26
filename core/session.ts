@@ -3,6 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import { persona, personaIdentity } from "./persona.ts";
+import { memoryTurn } from "./memory-tools.ts";
 import { conversationRows } from "./channel-history.ts";
 import { channelFailureReason } from "./channel-errors.ts";
 import { storageFailureDetails } from "./storage-errors.ts";
@@ -675,6 +676,10 @@ export class Sessions {
       const allFacts = !isolated && policy.include_facts ? [...new Set<string>(await memory.readFacts())] : [];
       const facts = allFacts.slice(-(cfg.facts_max_lines ?? 100));
       const local = engine && !isolated ? await engine.localFacts(id) : { text: "" };
+      const memorySnapshot = {
+        historyRevision: policy.history_scope === "persona" ? p.revision : undefined,
+        factsRevision: local.revision ?? null,
+      };
       const legacy = !isolated && policy.memory_mode === "legacy";
       let summary = policy.history_enabled && legacy
         ? Array.from(engine ? await engine.readSummary(id, summaryId) : await memory.readSummary(summaryId)).slice(0, 200).join("")
@@ -711,7 +716,7 @@ export class Sessions {
       const recalled = engine && !isolated ? await engine.search(id, text, {
         persistTrace: !transient,
         exclude: [...provisional.map((x: any) => x.content), text, ...facts],
-        revision: policy.history_scope === "persona" ? p.revision : undefined,
+        revision: memorySnapshot.historyRevision,
         budget: Math.min(memoryState.settings.recall_tokens, Math.floor(budget / 3)),
       }) : { items: [] };
       const snippets = recalledMaterial(recalled.items, zone);
@@ -1099,10 +1104,12 @@ export class Sessions {
             if (allowed && (!offeredNames.has(call.name) || !allowed.has(call.name) || tools.entries?.get(call.name) !== allowed.get(call.name)))
               throw Error("工具不在本次隔离任务允许的范围内，或已被停用/重载");
             if (route?.describeImages) executedToolIds.add(call.id);
+            const toolSession = factWrite || call.name === "recall_memory"
+              ? { ...session, [memoryTurn]: memorySnapshot } : session;
             const runTool = () => tools.call(
               call.name,
               toolArgs[index],
-              mediaSignals.length ? { ...session, signal: toolSignal } : session,
+              mediaSignals.length ? { ...toolSession, signal: toolSignal } : toolSession,
               call.id,
               turn,
             );

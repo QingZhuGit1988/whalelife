@@ -27,6 +27,22 @@ export interface ConsoleSwitchLoss {
 
 export const CONSOLE_SWITCH_LOSS_TEXT = '当前有未发送的配文或图片，切换控制台后会丢失。'
 
+// 仅接收经典版主动切换。直访、书签和默认入口的自动跳转都不写偏好。
+export function rememberConsoleSwitch() {
+  if (location.hash !== '#switch-console') return
+  history.replaceState(history.state, '', location.pathname)
+  try {
+    const from = new URL(document.referrer)
+    if (from.origin === location.origin && from.pathname === '/') {
+      localStorage.setItem('whalelife.console', 'vue')
+    }
+  } catch { /* 无来源或存储不可用时仍可以使用本次打开的界面 */ }
+}
+
+export function openClassicConsole(href: string) {
+  window.location.assign(href + '#switch-console')
+}
+
 export function emptyConsoleSwitchState(): ConsoleSwitchState {
   return { open: false, href: '/', text: '' }
 }

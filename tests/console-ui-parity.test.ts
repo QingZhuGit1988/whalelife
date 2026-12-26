@@ -1155,6 +1155,79 @@ test("插件调用超时设置：保存后重读只更新未编辑字段，改�
   assert.deepEqual(conflict.field, { draft: "700000", base: "600000" });
 });
 
+test("控制台偏好只随主动切换落地，自动打开、直访、存储不可用和切回不产生循环", async t => {
+  const { readFile } = await import("node:fs/promises");
+  const { runInNewContext } = await import("node:vm");
+  const cs = await import(new URL("../frontend/src/lib/console-switch.ts", import.meta.url).href);
+  const source = await readFile(new URL("../core/ui/app.js", import.meta.url), "utf8");
+  const controller = source.slice(source.indexOf("class ConsoleApp {"), source.indexOf("const app = new ConsoleApp();"));
+  const origin = "http://127.0.0.1:12345";
+  const location = { origin, pathname: "/", search: "", hash: "", replace: (url: string) => visits.push(url) };
+  const document = { referrer: "" };
+  const visits: string[] = [];
+  const history = { replaceState: (_state: unknown, _title: string, url: string) => {
+    assert.equal(url, location.pathname);
+    location.hash = "";
+  }};
+  const values = new Map<string, string>();
+  let blocked = false;
+  const localStorage = {
+    getItem(key: string) { if (blocked) throw Error("disabled"); return values.get(key); },
+    setItem(key: string, value: string) { if (blocked) throw Error("disabled"); values.set(key, value); },
+    removeItem(key: string) { if (blocked) throw Error("disabled"); values.delete(key); },
+  };
+  const browser = { location, document, history, localStorage };
+  for (const [key, value] of Object.entries(browser)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else Reflect.deleteProperty(globalThis, key);
+    });
+  }
+  const loginForm = { hidden: false };
+  let waiting = "";
+  const login = { insertAdjacentHTML: (_where: string, html: string) => { waiting = html; } };
+  const app = runInNewContext(controller + "\nConsoleApp.prototype", {
+    ...browser, URL, whale: "", $: (id: string) => id === "login-form" ? loginForm : login,
+  });
+  const classic = app.openPreferredConsole;
+  assert.equal(classic(), false);
+  location.pathname = "/new";
+  cs.rememberConsoleSwitch();
+  assert.equal(values.size, 0);
+  document.referrer = origin + "/";
+  location.hash = "#switch-console";
+  cs.rememberConsoleSwitch();
+  assert.equal(location.hash, "");
+  assert.deepEqual([...values], [["whalelife.console", "vue"]]);
+  document.referrer = "";
+  location.pathname = "/";
+  await app.start();
+  assert.equal(loginForm.hidden, true);
+  assert.match(waiting, /href="\/new">重试新版/);
+  assert.match(waiting, /href="\/\?classic">临时用经典版/);
+  location.search = "?classic";
+  assert.equal(classic(), false);
+  assert.equal(values.get("whalelife.console"), "vue");
+  location.search = "";
+  location.hash = "#overview";
+  assert.equal(classic(), true);
+  for (location.hash of ["#bindings", "#market/qq", "#chat"]) assert.equal(classic(), false);
+  assert.deepEqual(visits, ["/new", "/new#overview"]);
+  document.referrer = origin + "/new";
+  location.hash = "#switch-console";
+  blocked = true;
+  assert.equal(classic(), false);
+  assert.equal(location.hash, "");
+  blocked = false;
+  location.hash = "#switch-console";
+  assert.equal(classic(), false);
+  assert.equal(values.size, 0);
+  document.referrer = "";
+  assert.equal(classic(), false);
+});
+
 test("换版保护：有未发送的配文或图片时先提示会丢失并可取消；清空后直接放行", async () => {
   const drafts = await import(new URL("../frontend/src/lib/chat-drafts.ts", import.meta.url).href);
   const cs = await import(new URL("../frontend/src/lib/console-switch.ts", import.meta.url).href);

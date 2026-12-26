@@ -1185,7 +1185,13 @@ test("控制台偏好只随主动切换落地，自动打开、直访、存储�
       else Reflect.deleteProperty(globalThis, key);
     });
   }
-  const classic = runInNewContext(controller + "\nConsoleApp.prototype.openPreferredConsole", { ...browser, URL });
+  const loginForm = { hidden: false };
+  let waiting = "";
+  const login = { insertAdjacentHTML: (_where: string, html: string) => { waiting = html; } };
+  const app = runInNewContext(controller + "\nConsoleApp.prototype", {
+    ...browser, URL, whale: "", $: (id: string) => id === "login-form" ? loginForm : login,
+  });
+  const classic = app.openPreferredConsole;
   assert.equal(classic(), false);
   location.pathname = "/new";
   cs.rememberConsoleSwitch();
@@ -1197,7 +1203,14 @@ test("控制台偏好只随主动切换落地，自动打开、直访、存储�
   assert.deepEqual([...values], [["whalelife.console", "vue"]]);
   document.referrer = "";
   location.pathname = "/";
-  assert.equal(classic(), true);
+  await app.start();
+  assert.equal(loginForm.hidden, true);
+  assert.match(waiting, /href="\/new">重试新版/);
+  assert.match(waiting, /href="\/\?classic">临时用经典版/);
+  location.search = "?classic";
+  assert.equal(classic(), false);
+  assert.equal(values.get("whalelife.console"), "vue");
+  location.search = "";
   location.hash = "#overview";
   assert.equal(classic(), true);
   for (location.hash of ["#bindings", "#market/qq", "#chat"]) assert.equal(classic(), false);

@@ -435,7 +435,21 @@ class ConsoleApp {
     return false;
   }
   async start() {
-    if (this.openPreferredConsole()) return;
+    if (this.openPreferredConsole()) {
+      // 导航可能被停止或返回 204。等待时始终可以重试或只用一次经典版。
+      $("login-form").hidden = true;
+      $("login").insertAdjacentHTML("beforeend", `
+        <section class="login-card" aria-labelledby="console-opening">
+          <div class="brand-mark">${whale}</div>
+          <h1 id="console-opening">正在打开新版控制台</h1>
+          <p>如果没有自动打开，可以重试或临时使用经典版。下次仍会打开新版。</p>
+          <div class="row">
+            <a class="btn primary full" href="/new">重试新版</a>
+            <a class="btn full" href="/?classic">临时用经典版</a>
+          </div>
+        </section>`);
+      return;
+    }
     watchEditors(this);
     try {
       await this.load();

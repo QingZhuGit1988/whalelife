@@ -84,9 +84,12 @@ export async function readPackageInstalls(root: string) {
 }
 
 /** Called inside the host's package transaction, after every newly installed plugin is active. */
-export async function recordPackageInstalls(root: string, installs: CommunityInstallReceipt[], official: OfficialInstallReceipt[] = []) {
+export async function recordPackageInstalls(root: string, installs: CommunityInstallReceipt[], official: OfficialInstallReceipt[] = [],
+  migratingFrom?: CommunityInstallReceipt) {
   if (!installs.length && !official.length) return;
   const current = await readPackageInstalls(root);
+  if (migratingFrom && !isDeepStrictEqual(current.community.get(migratingFrom.id), migratingFrom))
+    throw Error("原仓库的安装记录已变化，请重新检查更新。");
   for (const item of [...installs, ...official]) {
     runtimePaths(item.runtimePaths, mutableJsonPaths(item.mutableJson));
     current.retained?.delete(item.id);

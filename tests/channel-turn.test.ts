@@ -171,6 +171,47 @@ for (const legacy of [false, true]) for (const kind of ["image only", "captioned
   });
 }
 
+test("a legacy backup between image acceptance and archival requires matching independent evidence", async t => {
+  const f = await fixture(t), gate = f.gate();
+  const member = { ...message("mid-append", "图文"), images: [picture()] };
+  const append = f.memory.appendEvent.bind(f.memory);
+  let partial: string | undefined;
+  f.memory.appendEvent = async (row, options) => {
+    if (!partial && row.type === "channel_receipt" && row.external_message_id === member.messageId) {
+      // The old host had committed the grouped index, but not this episode yet.
+      await legacyImageReceipts(f.memory, row.session);
+      partial = (await f.admin.backup()).id;
+    }
+    return append(row, options);
+  };
+  f.respond(async () => { await gate.promise; return answer(); });
+  const turn = await open(f.handle, message("leader"));
+  await until(() => f.requests.length > 0);
+  assert.equal((await turn.append(member)).status, "accepted");
+  gate.resolve();
+  const result = await turn.result();
+  assert.equal(result.status, "sent");
+  assert.ok(partial);
+  const requests = f.requests.length;
+  await legacyImageReceipts(f.memory, result.sessionId);
+  for (let i = 0; i < 2; i++) {
+    await f.admin.restore({ id: partial });
+    assert.deepEqual(await f.handle.receive(member), { ...result, messageId: member.messageId, duplicate: true });
+    assert.equal(f.deliveries.length, 1);
+    assert.equal(f.requests.length, requests);
+  }
+  const other = await f.restart("unrelated");
+  await other.memory.saveSessionMeta("other", { name: "保留" });
+  const before = await diskText(other.memory.root);
+  await assert.rejects(other.admin.restore({ id: partial }), /渠道分组回执与原始记录不符或缺失/);
+  assert.equal(await diskText(other.memory.root), before);
+  // Even two identical incomplete indexes cannot corroborate each other.
+  const index = await readFile(join(other.admin.backupRoot, partial, "data", "index.json"));
+  await writeFile(join(other.memory.root, "index.json"), index);
+  await assert.rejects(other.admin.restore({ id: partial }), /渠道分组回执与原始记录不符或缺失/);
+  assert.deepEqual(await readFile(join(other.memory.root, "index.json")), index);
+});
+
 test("legacy image receipts remain verifiable after rebinding and deleting the original session", async t => {
   const f = await fixture(t);
   const image = { ...message("rebound-picture", "旧会话的图"), images: [picture()] };

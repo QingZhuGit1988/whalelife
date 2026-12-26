@@ -123,7 +123,8 @@ function legacyInputChecksum(session: string, r: any) {
     r.group_id, r.group_message_id, r.delivery_id, r.input_sender, r.input_text, r.received_at, r.fingerprint]));
 }
 
-async function verifyLegacyInputs(memory: Memory, index: SessionIndex, pending: Map<string, Set<string>>) {
+type LegacyInputs = { missing: Set<string>; verified: Set<string> };
+async function checkLegacyArchive(memory: Memory, index: SessionIndex, pending: Map<string, Set<string>>, inputs: LegacyInputs) {
   // Stream each affected archive at most once. Never infer an image just because
   // a text fingerprint failed, or try to reconstruct the temporary image data.
   for (const [id, checksums] of pending) {
@@ -138,16 +139,17 @@ async function verifyLegacyInputs(memory: Memory, index: SessionIndex, pending: 
             let row;
             try { row = JSON.parse(line.toString("utf8")); }
             catch { continue; }
-            if (row?.type === "channel_receipt" && row.session === id && row.input_image_digest === undefined)
-              checksums.delete(legacyInputChecksum(id, row));
+            if (row?.type === "channel_receipt" && row.session === id && row.input_image_digest === undefined) {
+              const checksum = legacyInputChecksum(id, row);
+              if (checksums.delete(checksum)) inputs.verified.add(checksum);
+            }
             if (!checksums.size) break;
           }
         });
         if (!checksums.size) break;
       }
     }
-    if (checksums.size)
-      throw new MemoryAdminError("渠道分组回执与原始记录不符或缺失，请核对完整记忆备份");
+    for (const checksum of checksums) inputs.missing.add(checksum);
   }
 }
 const diaryViewId = (owner: string, id: string) => "d_" + digest(owner + ":" + id).slice(0, 40);
@@ -1181,7 +1183,7 @@ export class MemoryAdmin {
       };
     });
   }
-  private async channelSnapshot(memory: Memory, index: SessionIndex) {
+  private async channelSnapshot(memory: Memory, index: SessionIndex, inputs?: LegacyInputs) {
     const legacy = new Map<string, Set<string>>();
     const object = (value: any) => !!value && typeof value === "object" && !Array.isArray(value);
     const label = (value: any) => typeof value === "string" && value.trim() && value.length <= 200 && !/[\u0000-\u001f]/.test(value);
@@ -1250,13 +1252,14 @@ export class MemoryAdmin {
             // After restoring a pre-message backup the route survives without its
             // original episode. Keep the verified binding on the staged copy only.
             const checksum = legacyInputChecksum(stored.sessionId, receipt);
-            if (receipt.legacy_input_checksum === undefined && Object.hasOwn(index.channel_routes ?? {}, key)) {
+            if (inputs && receipt.legacy_input_checksum === undefined && Object.hasOwn(index.channel_routes ?? {}, key)) {
               const entries = legacy.get(stored.sessionId) ?? new Set<string>();
               entries.add(checksum);
               legacy.set(stored.sessionId, entries);
               receipt.legacy_input_checksum = checksum;
-            } else if (receipt.legacy_input_checksum !== checksum)
+            } else if (receipt.legacy_input_checksum !== checksum) {
               throw new MemoryAdminError("渠道分组回执损坏，不能安全恢复记忆");
+            } else inputs?.verified.add(checksum);
           }
           if (member) {
             const leader = route.receipts[digest(JSON.stringify([leaderId, "in"]))];
@@ -1269,15 +1272,21 @@ export class MemoryAdmin {
         }
       }
     }
-    await verifyLegacyInputs(memory, index, legacy);
+    if (inputs) await checkLegacyArchive(memory, index, legacy, inputs);
     return routes;
   }
   private async retainChannelReceipts(staged: Memory, currentIndex: SessionIndex, stagedIndex: SessionIndex) {
     const stagedReceipts = new ChannelReceipts(staged.root, stagedIndex);
     await new ChannelReceipts(this.memory.root, currentIndex).expand();
     await stagedReceipts.expand();
-    const current = await this.channelSnapshot(this.memory, currentIndex);
-    const restored = await this.channelSnapshot(staged, stagedIndex);
+    // An old backup may fall between reserving the input and appending its
+    // episode. Only an independently verified, identical input on the other
+    // side can fill that gap. Two matching unverified indexes are insufficient.
+    const inputs: LegacyInputs = { missing: new Set(), verified: new Set() };
+    const current = await this.channelSnapshot(this.memory, currentIndex, inputs);
+    const restored = await this.channelSnapshot(staged, stagedIndex, inputs);
+    for (const checksum of inputs.missing) if (!inputs.verified.has(checksum))
+      throw new MemoryAdminError("渠道分组回执与原始记录不符或缺失，请核对完整记忆备份");
     for (const [key, live] of Object.entries(current)) {
       const previous = restored[key];
       if (previous && ["channel", "account", "peer", "owner"].some((name) => live[name] !== previous[name]))

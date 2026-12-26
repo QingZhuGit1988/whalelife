@@ -707,6 +707,10 @@ export class Sessions {
       }
       const allowed: Map<string, any> | undefined = toolScope?.entries;
       const toolList = session.permission === "off" ? [] : tools.list().filter((item: any) => !allowed || allowed.has(item.function.name));
+      // A normal chat has no task scope, but its model also sees one snapshot.
+      // Compare registrations, not worker PIDs: waking a sleeping tool keeps its entry.
+      const registrations = allowed ?? (tools.entries instanceof Map ? new Map<string, any>(tools.entries) : undefined);
+      const changedTool = (name: string) => registrations && registrations.get(name) !== tools.entries.get(name);
       let historyReference = this.historyFormat(p, toolList, legacy, selected);
       let recent = historyEntries(selected, historyReference);
       // A time window can contain many messages. Count once and slice once, not N full serializations.
@@ -885,7 +889,8 @@ export class Sessions {
       let sample: ContextSample | undefined;
       let temporaryPrompt = transient || channelPictures.length > 0;
       let missingInputUsage = false;
-      let toolsAfterWriteRejection: any[] | undefined;
+      let activeTools = toolList;
+      let factWriteRejected = false;
       const executedToolIds = new Set<string>();
       const mediaSignals: AbortSignal[] = [];
       let mediaImages = 0, mediaBytes = 0;
@@ -922,12 +927,20 @@ export class Sessions {
       let receivedResponse = false;
       for (let round = 0; ; round++) {
         turn.round = round + 1;
-        const activeTools = toolsAfterWriteRejection ?? toolList;
         while (input?.hasPending()) await consumeInput();
         signal.throwIfAborted();
         const requestSignal = mediaSignals.length ? AbortSignal.any([signal, ...mediaSignals]) : signal;
         requestSignal.throwIfAborted();
         if (describePictures) await prepareDescriptions(requestSignal);
+        if (registrations && activeTools.some((item: any) => changedTool(item.function.name))) {
+          activeTools = activeTools.filter((item: any) => {
+            const name = item.function.name;
+            if (!changedTool(name)) return true;
+            offeredNames.delete(name);
+            return false;
+          });
+          stripClaudeThinkingBlocks(messages);
+        }
         let requestTime = timing();
         frame.refreshTime(requestTime);
         if (exceedsBudget(activeTools)) {
@@ -1078,19 +1091,19 @@ export class Sessions {
         });
         diagnostics?.event("context.change", { operation: "append", source: "model_tool_calls", after: messages.at(-1) });
         // Protect the entire batch before any call can log parameters or fail.
-        if (reply.toolCalls.some((call: any) => (!allowed || (offeredNames.has(call.name) && allowed.has(call.name) &&
-            tools.entries?.get(call.name) === allowed.get(call.name))) && tools.entries?.get(call.name)?.transientResult)) turn.transient = true;
+        if (reply.toolCalls.some((call: any) => (!allowed || offeredNames.has(call.name)) &&
+            (registrations?.get(call.name)?.transientResult || (!allowed && tools.entries?.get(call.name)?.transientResult)))) turn.transient = true;
         const attachments = [];
         let superseded = false;
         for (const [index, call] of reply.toolCalls.entries()) {
           const toolSignal = mediaSignals.length ? AbortSignal.any([signal, ...mediaSignals]) : signal;
           toolSignal.throwIfAborted();
-          const toolOrigin = tools.entries?.get(call.name)?.origin;
+          const toolOrigin = (registrations ?? tools.entries)?.get(call.name)?.origin;
           let result;
           superseded ||= input?.hasPending() ?? false;
           const factWrite = FACT_WRITE_TOOLS.has(call.name);
           // Also guard calls already in this batch or returned despite the narrower tool list.
-          if (superseded || (toolsAfterWriteRejection && factWrite)) {
+          if (superseded || (factWriteRejected && factWrite)) {
             result = superseded
               ? { ok: false, executed: false, reason: "user_input_appended",
                   result: "未执行：用户补充了消息，请结合补充内容重新判断是否仍需调用此工具。" }
@@ -1101,8 +1114,12 @@ export class Sessions {
             await execution?.write("tool_skipped", { round: turn.round, ...(!turn.transient && { tool_call_id: call.id }),
               tool: turn.transient && !toolOrigin ? "[未注册工具]" : call.name, reason: result.reason });
           } else try {
-            if (allowed && (!offeredNames.has(call.name) || !allowed.has(call.name) || tools.entries?.get(call.name) !== allowed.get(call.name)))
+            if (allowed && (!offeredNames.has(call.name) || !allowed.has(call.name) || changedTool(call.name)))
               throw Error("工具不在本次隔离任务允许的范围内，或已被停用/重载");
+            // A removed tool still follows the ordinary "missing tool" path,
+            // including its failed tool/called event. Never hand off to a replacement.
+            if (changedTool(call.name) && tools.entries.has(call.name))
+              throw Error("工具注册已变更，本次未执行。请勿在本轮重试此工具。");
             if (route?.describeImages) executedToolIds.add(call.id);
             const toolSession = factWrite || call.name === "recall_memory"
               ? { ...session, [memoryTurn]: memorySnapshot } : session;
@@ -1124,9 +1141,10 @@ export class Sessions {
               tool: turn.transient && !toolOrigin ? "[未注册工具]" : call.name, error: result.result,
               ...(turn.transient ? {} : { arguments: call.arguments }) });
           }
-          if (!superseded && !result.ok && factWrite && !toolsAfterWriteRejection) {
+          if (!superseded && !result.ok && factWrite && !factWriteRejected) {
             // Keep the original scoped tools, including any plugin's completion action.
-            toolsAfterWriteRejection = toolList.filter((item: any) => !FACT_WRITE_TOOLS.has(item.function.name));
+            factWriteRejected = true;
+            activeTools = activeTools.filter((item: any) => !FACT_WRITE_TOOLS.has(item.function.name));
             for (const name of FACT_WRITE_TOOLS) offeredNames.delete(name);
             // Narrowing tools invalidates earlier Claude thinking signatures bound to the old tool list.
             stripClaudeThinkingBlocks(messages);

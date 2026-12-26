@@ -49,8 +49,69 @@ async function fixture(t: TestContext) {
     await sessions.chat("one", text, () => {});
     assert.equal(steps.length, 0);
   };
-  return { root, memory, engine, config, sessions, steps, chat };
+  return { root, memory, engine, config, sessions, steps, chat, tools };
 }
+
+test("ordinary turns never redirect an old tool request to a new registration", async t => {
+  const { tools, steps, chat } = await fixture(t);
+  const calls: string[] = [];
+  function register(name: string, version: string) {
+    const dispose = tools.register({ name, description: version, schema: {}, danger: "safe",
+      run() { calls.push(version); return version; } });
+    t.after(dispose);
+    return dispose;
+  }
+  const remove = register("choice", "original");
+  register("other", "unaffected");
+  const description = (req: any) => req.tools.find((x: any) => x.function.name === "choice")?.function.description;
+  steps.push(req => {
+    assert.equal(description(req), "original");
+    remove();
+    register("choice", "replacement");
+    return [call("c1", "choice", {}), call("c2", "other", {})];
+  }, req => {
+    assert.equal(result(req, "c1").ok, false);
+    assert.equal(result(req, "c2").ok, true);
+    assert.equal(description(req), undefined);
+  });
+  await chat("检查");
+  assert.deepEqual(calls, ["unaffected"]);
+  steps.push(req => {
+    assert.equal(description(req), "replacement");
+    return [call("c3", "choice", {})];
+  });
+  await chat("重新检查");
+  assert.deepEqual(calls, ["unaffected", "replacement"]);
+});
+
+test("removing a tool without replacement still dispatches the normal failed call event", async t => {
+  const { tools, steps, chat } = await fixture(t);
+  const events: any[] = [];
+  tools.observe = async event => { events.push(event); };
+  const remove = tools.register({ name: "leaving", description: "remove", schema: {}, danger: "safe",
+    run() { throw Error("should not run"); } });
+  t.after(remove);
+  steps.push(() => { remove(); return [call("gone", "leaving", {})]; },
+    req => { assert.equal(result(req, "gone").ok, false); });
+  await chat("停用");
+  assert.deepEqual(events.map(e => [e.name, e.ok, e.result]), [["leaving", false, "工具不存在"]]);
+});
+
+test("a replaced transient tool stays private even when removed by an earlier tool in the same batch", async t => {
+  const { tools, steps, chat, memory } = await fixture(t);
+  let calls = 0;
+  const tool = { name: "private_lookup", description: "private", schema: {}, danger: "safe",
+    run() { calls++; return "not expected"; } };
+  const dispose = tools.registerTransient(tool);
+  t.after(dispose);
+  t.after(tools.register({ name: "refresh", description: "refresh", schema: {}, danger: "safe",
+    run() { dispose(); t.after(tools.register(tool)); return "done"; } }));
+  steps.push(() => [call("refresh", "refresh", {}), call("lookup", "private_lookup", { query: "private-value" })],
+    req => { assert.equal(result(req, "lookup").ok, false); });
+  await chat("更换");
+  assert.equal(calls, 0);
+  assert.doesNotMatch(JSON.stringify(await memory.readSession("one")), /private-value/);
+});
 
 test("tool recall follows the turn's exact persona version, preserving session and explicit shared access", async t => {
   const { root, memory, engine, config, sessions, steps, chat } = await fixture(t);

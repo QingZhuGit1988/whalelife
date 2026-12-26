@@ -5,7 +5,7 @@
 import { readFile, mkdir, lstat } from "node:fs/promises";
 import { join, relative, resolve, dirname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { atomic, safeId, type Memory } from "./memory.ts";
+import { atomic, safeId, type EpisodeSnapshot, type Memory } from "./memory.ts";
 import { contextPolicy } from "./session-context.ts";
 import { occurrence, collectTimes, timestamp } from "./time.ts";
 import { applyCognitions, cognitionRevision, undoCognition, type CognitionMaintenance } from "./cognition.ts";
@@ -58,6 +58,7 @@ export function remainingMemoryTokens(state?: { settings: MemoryBudget; daily?: 
 }
 export type MemoryReservation = Readonly<{ id: string; day: string; reserved: number }>;
 type SearchOptions = {
+  episodes?: EpisodeSnapshot;
   manual?: boolean;
   budget?: number;
   exclude?: string[];
@@ -752,9 +753,10 @@ export class MemoryEngine {
       event_id: input.event_id + ":" + input.outcome,
     }, options);
   }
-  private async candidates(id: string, inspection?: MemoryInspection, historyRevision?: string) {
+  private async candidates(id: string, inspection?: MemoryInspection, opts?: SearchOptions) {
+    const historyRevision = opts?.revision;
     const s = await this.state(id),
-      rows = effectiveRows(id, await this.memory.readSession(id), s);
+      rows = effectiveRows(id, await this.memory.readSession(id, Infinity, opts?.episodes), s);
     // Keep legacy experience records on disk, but do not recall the shortened
     // delivery summary again when the same communication has complete history.
     const outgoing = rows.filter(row => row.type === "message" && row.delivery_id);
@@ -823,10 +825,10 @@ export class MemoryEngine {
       .filter((x) => x.kind !== "event-state" && !x.context_excluded)
       .map((x) => ({ ...x, session: id }));
   }
-  private async visible(id: string, inspectBackground = false, routes?: Map<string, ChannelDeliveryRef>, historyRevision?: string) {
+  private async visible(id: string, inspectBackground = false, routes?: Map<string, ChannelDeliveryRef>, opts?: SearchOptions) {
     const inspection = inspectBackground ? { session: id, routes } : undefined;
     const s = await this.state(id),
-      items = await this.candidates(id, inspection, historyRevision),
+      items = await this.candidates(id, inspection, opts),
       data = await this.spaceData();
     const seen = new Set(items.map((x) => x.session + ":" + x.id));
     const sources = new Map<string, any[]>();
@@ -888,7 +890,7 @@ export class MemoryEngine {
   private async searchRecords(id: string, query: string, opts: SearchOptions, inspectBackground: boolean) {
     if (typeof query !== "string" || query.length > 16000)
       throw Error("检索文字无效");
-    const s = await this.state(id), all = await this.visible(id, inspectBackground, undefined, opts.revision);
+    const s = await this.state(id);
     if (!opts.manual && !s.settings.enabled)
       return {
         items: [],
@@ -900,6 +902,8 @@ export class MemoryEngine {
           omitted: 0,
         },
       };
+    const all = await this.visible(id, inspectBackground, undefined, opts);
+    const excluded = new Set(opts.exclude);
     const historical =
       opts.manual || /以前|过去|当时|去年|上个月|曾经|\d{4}[-年]/.test(query);
     const candidates = all.filter(
@@ -914,7 +918,7 @@ export class MemoryEngine {
           x.shared_space ||
           (!x.persona_revision && !x.delivery_id) ||
           x.persona_revision === opts.revision) &&
-        !(opts.exclude || []).some((text) => text === x.text),
+        !excluded.has(x.text),
     );
     const { terms, scored } = this.ranked(query, candidates, s.settings.half_life_days, !!historical);
     scored.sort((a, b) => b.score - a.score);

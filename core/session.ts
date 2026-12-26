@@ -22,7 +22,7 @@ import { SessionContextProviders, contextReference } from "./session-context-pro
 import { transientContext } from "./session-isolation.ts";
 import { taskReference, type TransientTaskSnapshot } from "./session-task.ts";
 import { timezone, timeContext, timeLabel, messageTime, summaryTime, TIME_GUIDANCE } from "./time.ts";
-import { safeId } from "./memory.ts";
+import { safeId, type EpisodeSnapshot } from "./memory.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { estimateTokens, remainingMemoryTokens, DEFAULT_DAILY_MEMORY_TOKENS, LEGACY_DAILY_MEMORY_TOKENS, MAX_DAILY_MEMORY_TOKENS } from "./memory-engine.ts";
 import type { ChannelRoute } from "./channels.ts";
@@ -219,7 +219,8 @@ export class Sessions {
     );
     const limit = await this.modelLimit(p.provider, signal);
     const policy = contextPolicy(this.config.memory, meta?.context);
-    const storedRows = conversationRows(await this.services.memory.readSession(id)).filter(
+    const episodes: EpisodeSnapshot = new Map();
+    const storedRows = conversationRows(await this.services.memory.readSession(id, Infinity, episodes)).filter(
       (row: any) => row.type !== "channel_receipt",
     );
     const engine = this.services.memoryEngine;
@@ -261,10 +262,11 @@ export class Sessions {
     const facts = policy.include_facts ? [...new Set<string>(await this.services.memory.readFacts())].slice(-(this.config.memory.facts_max_lines ?? 100)) : [];
     const local = engine ? await engine.localFacts(id) : { text: "" };
     const query = String(history.findLast((row: any) => row.role === "user")?.text ?? "").slice(0, 16000);
-    const recalled = engine ? await engine.search(id, query, { persistTrace: false,
+    const recalled = engine ? await engine.search(id, query, { persistTrace: false, episodes,
       exclude: [...selected.map((row: any) => String(row.text)), ...facts],
       revision: policy.history_scope === "persona" ? p.revision : undefined,
       budget: Math.min(state?.settings.recall_tokens ?? 800, Math.floor(policy.budget_tokens / 3)) }) : { items: [] };
+    episodes.clear();
     const overview = legacy && policy.history_enabled ? (engine ? await engine.readSummary(id, summaryKey) : await this.services.memory.readSummary(summaryKey)) : "";
     const previewAt = new Date().toISOString();
     const materials = { persona: p, facts, origin: source, zone, engine: !!engine, local: local.text,
@@ -583,7 +585,10 @@ export class Sessions {
         ...(contextScope ? { contextScope, allowedTools: [] as readonly string[], contextScopeId: undefined as string | undefined } : {}),
         ...(task ? { transientContext: true } : {}),
       };
-      const storedHistory = isolated ? [] : (engine ? await engine.contextRows(id) : conversationRows(await memory.readSession(id))).filter(
+      const episodes: EpisodeSnapshot = new Map();
+      const storedHistory = isolated ? [] : (engine
+        ? await engine.contextRows(id, await memory.readSession(id, Infinity, episodes))
+        : conversationRows(await memory.readSession(id))).filter(
         (row: any) => row.type !== "channel_receipt",
       );
       // Adopt the newest previous all-persona checkpoint once; it must not be
@@ -718,11 +723,13 @@ export class Sessions {
       const provisional = legacy ? tail(recent, budget).rows : recent;
       const memoryState = engine && !isolated ? await engine.state(id) : undefined;
       const recalled = engine && !isolated ? await engine.search(id, text, {
+        episodes,
         persistTrace: !transient,
         exclude: [...provisional.map((x: any) => x.content), text, ...facts],
         revision: memorySnapshot.historyRevision,
         budget: Math.min(memoryState.settings.recall_tokens, Math.floor(budget / 3)),
       }) : { items: [] };
+      episodes.clear();
       const snippets = recalledMaterial(recalled.items, zone);
       const plainChat = !transient && !isolated && !task && policy.memory_mode === "full" &&
         policy.history_enabled && shortRows.every((row: any) => row.type === "message");

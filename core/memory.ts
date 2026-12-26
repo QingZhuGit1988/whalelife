@@ -194,11 +194,35 @@ async function regularTree(folder: string): Promise<string[]> {
   return result;
 }
 type DeliveryLines = { receipt?: number; confirmedOnly?: boolean; message?: number };
+// Shared only by history selection and recall within one request, never across turns.
+export type EpisodeSnapshot = Map<string, { version: string; rows: any[] }>;
 type EpisodeIndex = {
   size: number; ino: number; dev: number; mtimeMs: number; ctimeMs: number; terminated: boolean;
   lines: number; marks: number[]; deliveries: Map<string, DeliveryLines>;
 };
 const markInterval = 256;
+
+// Most appends follow a complete line. Only a missing newline needs the existing
+// full-file check to distinguish an intact last record from an interrupted write.
+async function unfinishedEpisode(file: string) {
+  let handle;
+  try {
+    handle = await open(file, "r");
+  } catch (error: any) {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  }
+  try {
+    const { size } = await handle.stat();
+    if (!size) return "";
+    const last = Buffer.alloc(1);
+    const { bytesRead } = await handle.read(last, 0, 1, size - 1);
+    if (bytesRead !== 1) throw Error("读取期间记忆文件发生变化");
+    if (last[0] === 10) return "";
+    // The positional read above leaves the file position at zero.
+    return await handle.readFile("utf8");
+  } finally { await handle.close(); }
+}
 
 // Byte offsets refer to physical lines, including blanks. Decode only complete UTF-8 records.
 async function* episodeLines(file: string, start: number, end: number) {
@@ -648,12 +672,22 @@ export class Memory {
       return "已记下：" + text;
     });
   }
-  async readSession(id: string, limit = Infinity) {
+  async readSession(id: string, limit = Infinity, snapshot?: EpisodeSnapshot) {
     const result: any[] = [];
     for (const file of await this.episodePaths(id)) {
-      const info = await lstat(file);
-      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1)
+      const info = await lstat(file, { bigint: true });
+      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n)
         throw Error("记忆文件不能为链接");
+      // Re-enumerate and check each file again. In particular the current
+      // month's file can contain new messages since we selected the history.
+      const version = snapshot && info.ino
+        ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":") : undefined;
+      const previous = snapshot?.get(file);
+      if (previous && previous.version === version) {
+        for (const row of previous.rows) result.push(row);
+        continue;
+      }
+      const start = result.length;
       const lines = (await readFile(file, "utf8")).split("\n");
       for (let i = 0; i < lines.length; i++) {
         if (!lines[i].trim()) continue;
@@ -664,6 +698,8 @@ export class Memory {
           this.logger.warn("忽略 JSONL 最后半行", { file });
         }
       }
+      if (snapshot && version && !previous && lines.at(-1) === "")
+        snapshot.set(file, { version, rows: result.slice(start) });
     }
     return result.slice(-limit);
   }
@@ -838,12 +874,7 @@ export class Memory {
         previous = indexSessionMeta(index, line.session);
       if (previous?.deleted) throw Error("会话已删除，请新建会话");
       await directory(dirname(file));
-      let raw = "";
-      try {
-        raw = await readFile(file, "utf8");
-      } catch (e: any) {
-        if (e.code !== "ENOENT") throw e;
-      }
+      const raw = await unfinishedEpisode(file);
       if (raw && !raw.endsWith("\n")) {
         const tailStart = raw.lastIndexOf("\n") + 1;
         let complete = true;

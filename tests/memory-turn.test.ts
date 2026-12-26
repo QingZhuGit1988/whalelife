@@ -4,7 +4,8 @@
  */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import fs, { mkdir, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { outgoingMessage } from "../core/channel-history.ts";
 import { Memory } from "../core/memory.ts";
@@ -51,6 +52,87 @@ async function fixture(t: TestContext) {
   };
   return { root, memory, engine, config, sessions, steps, chat, tools };
 }
+
+test("a turn reuses unchanged months only for its own recall, re-reading the month with the new message", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 20) });
+  const { memory, sessions, steps, chat } = await fixture(t);
+  const dir = join(memory.sessionDir("one"), "episodes");
+  await mkdir(dir, { recursive: true });
+  const old = join(dir, "2000-01.jsonl");
+  const row = { type: "message", session: "one", role: "user", id: "old", ts: "2000-01-01T01:00:00Z", text: "跨月原文" };
+  await writeFile(old, JSON.stringify(row) + "\n");
+  await memory.appendEvent({ ...row, id: "recent", text: "最近消息" });
+  const reusable = (await fs.lstat(old, { bigint: true })).ino !== 0n;
+  const reads: string[] = [];
+  const read = fs.readFile;
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  t.mock.method(fs, "readFile", async (file: string, options: any) => {
+    if (String(file).endsWith(".jsonl")) reads.push(file);
+    return read(file, options);
+  });
+  syncBuiltinESMExports();
+  await sessions.contextStatus("one");
+  assert.equal(reads.filter(path => path === old).length, reusable ? 1 : 2);
+  assert.equal(reads.length, reusable ? 2 : 4);
+  reads.length = 0;
+  steps.push(request => { assert.match(JSON.stringify(request.messages), /跨月原文/); });
+  await chat("今天去哪？");
+  assert.equal(reads.filter(path => path === old).length, reusable ? 1 : 2);
+  assert.equal(reads.length, reusable ? 3 : 4);
+  await writeFile(old, JSON.stringify({ ...row, text: "更新原文" }) + "\n");
+  steps.push(request => {
+    const prompt = JSON.stringify(request.messages);
+    assert.match(prompt, /更新原文/);
+    assert.doesNotMatch(prompt, /跨月原文/);
+  });
+  await chat("再聊几句");
+  assert.equal(reads.filter(path => path === old).length, reusable ? 2 : 4);
+});
+
+test("recall rechecks changed history and exclusions between initial history and the model request", async t => {
+  const { memory, engine, chat, steps } = await fixture(t);
+  const dir = join(memory.sessionDir("one"), "episodes");
+  await mkdir(dir, { recursive: true });
+  const row = { type: "message", session: "one", role: "user", ts: "2000-01-01T01:00:00Z" };
+  const write = (month: string, id: string, text: string) =>
+    writeFile(join(dir, "2000-" + month + ".jsonl"), JSON.stringify({ ...row, id, text }) + "\n");
+  await write("01", "first", "最早的记录甲");
+  await write("02", "second", "另一份记录");
+  await memory.appendEvent({ ...row, id: "initial", text: "当月已有记录" });
+  const search = engine.search.bind(engine);
+  let checked = false;
+  t.mock.method(engine, "search", async (...args: Parameters<typeof search>) => {
+    const replacement = join(dir, "replacement.tmp");
+    await writeFile(replacement, JSON.stringify({ ...row, id: "fresh", text: "海星替换记录" }) + "\n");
+    await fs.rename(replacement, join(dir, "2000-01.jsonl"));
+    await write("02", "changed", "海星旧月替换");
+    await write("03", "new", "海星新增月份");
+    await memory.appendEvent({ ...row, id: "late", text: "海星并发记录" });
+    const actual = await search(...args);
+    const fresh = await search("one", "海星", { persistTrace: false });
+    assert.deepEqual(actual.items.map(item => item.id).sort(), ["changed", "fresh", "late", "new"]);
+    assert.equal(fresh.items.length, actual.items.length + 1, "ordinary recall still excludes the current input");
+    checked = true;
+    return actual;
+  });
+  steps.push(request => {
+    const prompt = JSON.stringify(request.messages);
+    for (const marker of ["海星替换记录", "海星旧月替换", "海星新增月份", "海星并发记录"]) assert.match(prompt, new RegExp(marker));
+  });
+  await chat("海星");
+  assert.ok(checked);
+});
+
+test("disabled automatic recall skips reading candidates while manual lookup remains available", async t => {
+  const { memory, engine } = await fixture(t);
+  await memory.appendEvent({ type: "message", session: "one", role: "user", text: "风车" });
+  await engine.settings("one", { ...(await engine.state("one")).settings, enabled: false }, []);
+  const read = t.mock.method(memory, "readSession");
+  assert.deepEqual((await engine.search("one", "风车")).items, []);
+  assert.equal(read.mock.callCount(), 0);
+  assert.equal((await engine.search("one", "风车", { manual: true })).items[0].text, "风车");
+  assert.equal(read.mock.callCount(), 1);
+});
 
 test("ordinary turns never redirect an old tool request to a new registration", async t => {
   const { tools, steps, chat } = await fixture(t);

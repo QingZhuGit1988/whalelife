@@ -231,9 +231,45 @@ export class Memory {
   logger: Logger;
   queue: Promise<any> = Promise.resolve();
   onChange?: (name: string, payload: any) => void;
+  private readonly pendingNotifications = new Map<string, { ready: boolean; events: (() => void)[] }[]>();
   notify(name: string, payload: any) {
+    this.afterDelivery(payload?.session, () => this.publish(name, payload));
+  }
+  private afterDelivery(session: string, notify: () => void) {
+    const pending = this.pendingNotifications.get(session)?.at(-1);
+    if (pending) pending.events.push(notify);
+    else notify();
+  }
+  private publish(name: string, payload: any) {
     try { this.onChange?.(name, payload); }
-    catch (error) { this.logger.warn("记忆通知失败", { error }); }
+    catch (error) {
+      try { this.logger.warn("记忆通知失败", { error }); }
+      catch { /* A broken logger must not suppress later committed notifications. */ }
+    }
+  }
+  // Reserve the position only when the first append commits inside serial().
+  // Two channel instances sharing this memory can finish in reverse order.
+  deliveryNotifications(session: string) {
+    const group = { ready: false, events: [] as (() => void)[] };
+    return {
+      prepend: (notify: () => void) => {
+        if (!group.events.length) {
+          const pending = this.pendingNotifications.get(session) ?? [];
+          pending.push(group);
+          this.pendingNotifications.set(session, pending);
+        }
+        group.events.unshift(notify);
+      },
+      flush: () => {
+        group.ready = true;
+        const pending = this.pendingNotifications.get(session);
+        if (!pending) return;
+        while (pending[0]?.ready) {
+          for (const notify of pending.shift()!.events) notify();
+        }
+        if (!pending.length) this.pendingNotifications.delete(session);
+      },
+    };
   }
   constructor(root: string, logger: Logger) {
     this.root = root;
@@ -845,11 +881,11 @@ export class Memory {
       );
       this.logger.info("记忆写入", { file, count: 1 });
       const notify = () => {
-        this.notify("memory/recorded", saved);
-        if (saved.type === "message") this.notify(saved.role === "user" ? "channel/message" : "channel/reply", saved);
+        this.publish("memory/recorded", saved);
+        if (saved.type === "message") this.publish(saved.role === "user" ? "channel/message" : "channel/reply", saved);
       };
       if (options.deferNotification) options.deferNotification(notify);
-      else notify();
+      else this.afterDelivery(saved.session, notify);
     });
   }
   writeSummary(id: string, md: string, sessionId?: string) {

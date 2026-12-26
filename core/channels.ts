@@ -432,18 +432,20 @@ export class Channels {
       ...receipt, session: id, channel: route.channel, account: route.account, peer: route.peer,
     }, { deferNotification });
   }
-  private async save(id: string, route: ChannelRoute, receipt: Receipt, mode: "update" | "reserve" | "unclaimed" = "update"): Promise<StoredReceipt | undefined> {
+  private async save(id: string, route: ChannelRoute, receipt: Receipt, mode: "update" | "reserve" | "unclaimed" = "update",
+    deferNotification?: (notify: () => void) => void): Promise<StoredReceipt | undefined> {
     const committed = await this.commitReceipt(id, receipt, mode);
     if (committed.previous) return committed.previous;
-    await this.archiveReceipt(id, route, committed.receipt);
+    await this.archiveReceipt(id, route, committed.receipt, deferNotification);
   }
   private async saveSent(id: string, route: ChannelRoute, sent: Receipt) {
     if (sent.confirmed_text === undefined) return this.save(id, route, sent);
     // The deduplication index deliberately contains only the descriptor. Commit the
     // confirmed body in the original session before switching that index to sent.
-    // Keep the public receipt -> reply notification order despite the write order.
-    let notify: (() => void) | undefined;
-    const deferNotification = (fn: () => void) => { notify = fn; };
+    // The receipt is written last but announced first, then the reply and any
+    // intervening commits from this session. Never await subscribers here.
+    const notifications = this.memory.deliveryNotifications(id);
+    const deferNotification = notifications.prepend;
     try {
       try {
         const message = outgoingMessage(id, sent);
@@ -457,8 +459,8 @@ export class Channels {
         await this.commitReceipt(id, sent);
         return;
       }
-      return await this.save(id, route, sent);
-    } finally { notify?.(); }
+      return await this.save(id, route, sent, "update", deferNotification);
+    } finally { notifications.flush(); }
   }
   private single(reg: Registration, peer: string, messageId: string, direction: "in" | "out", fingerprint: string | undefined, fn: () => Promise<ChannelResult>) {
     const key = JSON.stringify([reg.owner, this.key(reg, peer), messageId, direction]);

@@ -13,6 +13,7 @@ import { MemoryAdmin } from "../core/memory-admin.ts";
 import { MemoryEngine } from "../core/memory-engine.ts";
 import { shortContext } from "../core/memory-lifecycle.ts";
 import { persona } from "../core/persona.ts";
+import { PluginEvents } from "../core/plugin-events.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
 
 const answer = (text = "下一轮回答") => ({ text, toolCalls: [],
@@ -436,6 +437,105 @@ test("a concurrent user message cannot move an already visible confirmed reply p
     .map(row => row.text), [body, input]);
 });
 
+test("confirmed reply notifications precede a whole concurrent web turn without blocking writes or subscribers", { timeout: 10000 }, async t => {
+  const f = await fixture(t), body = "主动消息", input = "收到后的追问";
+  const append = f.memory.appendEvent.bind(f.memory), bus = new PluginEvents(f.services.logger);
+  const saved = deferred(), resume = deferred(), subscriber = deferred();
+  const events: string[] = [];
+  f.memory.onChange = (name, row) => bus.emit(name, row);
+  bus.on("memory/recorded", async row => {
+    if (row.status === "sent") { events.push("sent"); await subscriber.promise; }
+    if (row.type === "message") events.push("recorded " + row.text);
+  });
+  for (const name of ["channel/message", "channel/reply"])
+    bus.on(name, row => { events.push(name + " " + row.text); });
+  f.memory.appendEvent = async (row, options) => {
+    await append(row, options);
+    if (row.type === "message" && row.delivery_id) { saved.resolve(); await resume.promise; }
+  };
+  const pending = f.handle.send(outgoing("opaque"), { confirmedText: body });
+  try {
+    await saved.promise;
+    await f.web(input);
+    assert.ok(requestText(f.requests.at(-1)!).includes(body));
+    await append({ type: "message", session: "other", role: "user", text: "独立会话" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(events, ["recorded 独立会话", "channel/message 独立会话"]);
+    resume.resolve();
+    assert.equal((await pending).status, "sent");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const history = (await f.memory.readConversationPage("shared", 5)).items;
+    assert.deepEqual(history.map(row => row.text), [body, input, "下一轮回答"]);
+    assert.deepEqual(events.slice(2), ["sent", ...history.flatMap(row =>
+      ["recorded " + row.text, (row.role === "user" ? "channel/message " : "channel/reply ") + row.text])]);
+  } finally {
+    resume.resolve();
+    subscriber.resolve();
+    await pending;
+    await bus.drain();
+  }
+});
+
+for (const mode of ["success", "fallback", "post-append failure", "receipt failure"] as const)
+test(`confirmed notifications keep the next queued input in order after ${mode}`, async t => {
+  const f = await fixture(t), append = f.memory.appendEvent.bind(f.memory);
+  const events: string[] = [], message = outgoing("opaque"), body = "确认正文";
+  f.memory.onChange = (name, row) => {
+    if (name === "memory/recorded" && row.status === "sent") events.push("sent");
+    if (name === "channel/reply" || name === "channel/message") events.push(row.text);
+  };
+  let next: Promise<void> | undefined;
+  f.memory.appendEvent = (row, options) => {
+    const reply = row.type === "message" && row.delivery_id;
+    const receipt = row.type === "channel_receipt" && row.status === "sent";
+    if ((reply && mode === "fallback") || (receipt && mode === "receipt failure"))
+      return Promise.reject(Error("synthetic write failure"));
+    const written = append(row, options);
+    if (reply || (receipt && mode === "fallback"))
+      next = append({ session: "shared", type: "message", role: "user", text: "紧接着的输入" });
+    if (reply && mode === "post-append failure") return written.then(() => { throw Error("synthetic failure after commit"); });
+    return written;
+  };
+  const sent = await f.handle.send(message, { confirmedText: body });
+  assert.equal(sent.status, "sent");
+  assert.equal(!!sent.error, mode === "receipt failure");
+  await next;
+  await append({ session: "shared", type: "message", role: "user", text: "后续输入" });
+  assert.equal((await f.handle.send(message, { confirmedText: "不能补写" })).duplicate, true);
+  assert.equal(f.sends.length, 1);
+  assert.deepEqual((await f.memory.readConversationPage("shared", 5)).items.map(row => row.text),
+    [body, "紧接着的输入", "后续输入"]);
+  assert.deepEqual(events, [...(mode === "receipt failure" ? [] : ["sent"]), ...(mode === "fallback" ? [] : [body]),
+    "紧接着的输入", "后续输入"]);
+});
+
+test("overlapping channel instances keep both confirmed replies in history order when the second finishes first", { timeout: 10000 }, async t => {
+  const f = await fixture(t), append = f.memory.appendEvent.bind(f.memory);
+  const replacement = new Channels(f.memory, f.sessions, f.config);
+  t.after(() => replacement.close());
+  const other = replacement.plugin("adapter", () => {}).register({ id: "mock", name: "星港交流", account: "one", send: async () => {} });
+  const saved = deferred(), resume = deferred(), events: string[] = [];
+  f.memory.onChange = (name, row) => {
+    if (name === "memory/recorded" && row.status === "sent") events.push("sent " + row.confirmed_text);
+    if (name === "channel/reply" || name === "channel/message") events.push(row.text);
+  };
+  f.memory.appendEvent = async (row, options) => {
+    await append(row, options);
+    if (row.type === "message" && row.text === "第一条") { saved.resolve(); await resume.promise; }
+  };
+  const first = f.handle.send(outgoing("opaque"), { confirmedText: "第一条" });
+  try {
+    await saved.promise;
+    await append({ session: "shared", type: "message", role: "user", text: "中间输入" });
+    const second = await other.send(outgoing("opaque", "other"), { confirmedText: "第二条" });
+    assert.equal(second.status, "sent");
+  } finally { resume.resolve(); }
+  assert.equal((await first).status, "sent");
+  assert.deepEqual((await f.memory.readConversationPage("shared", 5)).items.map(row => row.text),
+    ["第一条", "中间输入", "第二条"]);
+  assert.deepEqual(events, ["sent 第一条", "第一条", "中间输入", "sent 第二条", "第二条"]);
+});
+
 test("a failed delivering receipt append can be retried when transport was never called", async t => {
   const f = await fixture(t), message = outgoing("normal");
   const append = f.memory.appendEvent.bind(f.memory);
@@ -456,6 +556,8 @@ test("a failed delivering receipt append can be retried when transport was never
 
 test("failure of both confirmed body writes leaves the delivery non-replayable", async t => {
   const f = await fixture(t), body = "已确认正文，不可写入索引或异常", message = outgoing("opaque");
+  const events: any[] = [];
+  f.memory.onChange = (name, row) => { events.push([name, row]); };
   const append = f.memory.appendEvent.bind(f.memory);
   f.memory.appendEvent = async (row, options) => {
     if ((row.type === "message" && row.delivery_id) || (row.type === "channel_receipt" && row.status === "sent"))
@@ -467,6 +569,10 @@ test("failure of both confirmed body writes leaves the delivery non-replayable",
   assert.match(first.error!, /回执保存失败/);
   assert.ok(!JSON.stringify([first, f.warnings]).includes(body));
   assert.ok(!(await readFile(join(f.root, "memory/index.json"), "utf8")).includes(body));
+  await append({ type: "message", session: "shared", role: "user", text: "下一条" });
+  assert.ok(!JSON.stringify(events).includes(body));
+  assert.deepEqual(events.filter(([name]) => name.startsWith("channel/")).map(([name, row]) => [name, row.text]),
+    [["channel/message", "下一条"]]);
   await f.restart();
   const duplicate = await f.handle.send(message, { confirmedText: "重试不能补写" });
   assert.equal(duplicate.status, "uncertain");

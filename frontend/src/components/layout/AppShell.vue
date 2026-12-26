@@ -48,7 +48,7 @@ onUnmounted(() => stopRouter())
         @refresh="emit('refresh')"
       />
       <main id="content" tabindex="-1" class="mx-auto w-full max-w-[1440px] flex-1 p-4 lg:p-6 xl:p-8">
-        <OverviewView v-if="route.id === 'overview'" :status="status" @refresh="emit('refresh')" />
+        <OverviewView v-if="route.id === 'overview'" :status="status" />
         <ModelServicesView v-else-if="route.id === 'models'" @refresh="emit('refresh')" />
         <BindingsView v-else-if="route.id === 'bindings'" :status="status" @refresh="emit('refresh')" />
         <PersonasView v-else-if="route.id === 'personas'" @refresh="emit('refresh')" />

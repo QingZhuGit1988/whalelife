@@ -6,55 +6,29 @@
 <script setup vapor lang="ts">
 import { computed } from 'vue'
 import Icon from '@/components/ui/Icon.vue'
-import ThemeToggle from './ThemeToggle.vue'
-import { navigation, navigate, routeId, pluginHash } from '@/lib/router'
+import WhaleMark from './WhaleMark.vue'
+import { navigation, route, pluginHash } from '@/lib/router'
 import { cn } from '@/lib/utils'
-import { requestConsoleSwitch } from '@/lib/console-switch'
-import { sharedConsoleSwitch } from '@/lib/console-switch-state'
-import { hasUnsentDrafts, NUDGE_STORAGE_KEY, pendingNudgesAtRisk, PENDING_SHARED_KEY, pendingRoundsAtRisk, sessionNudgesMemory, sessionPendingMemory } from '@/lib/chat-drafts'
-import { sharedPersonaCreateDraft, sharedPersonaDrafts } from '@/lib/persona-drafts'
 
 const props = withDefaults(defineProps<{ open?: boolean; status?: any }>(), { open: false, status: null })
 const emit = defineEmits<{ (event: "close"): void }>()
 
-// 换版会丢什么：未发送的配文/图片（含纯图）、只在本页面的待确认附件或补充、未保存人格修改、未创建的新建草稿。
-function switchLoss() {
-  let stored: string | null = null
-  let storedNudges: string | null = null
-  try {
-    stored = window.sessionStorage.getItem(PENDING_SHARED_KEY)
-    storedNudges = window.sessionStorage.getItem(NUDGE_STORAGE_KEY)
-  } catch {
-    stored = null
-  }
-  const cd = sharedPersonaCreateDraft
-  const hasCreate = cd.name.trim() !== '' || cd.model !== '' || cd.prompt.trim() !== ''
-  return {
-    chat: hasUnsentDrafts(),
-    pending: pendingRoundsAtRisk(sessionPendingMemory.state, stored),
-    persona: sharedPersonaDrafts.size > 0,
-    nudge: pendingNudgesAtRisk(sessionNudgesMemory.list, storedNudges),
-    create: hasCreate,
-  }
-}
-
-// 有会丢失的内容时先明确提示并允许取消；没有内容则按默认链接直接跳转。
-function switchLegacy(event: MouseEvent) {
-  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-  if (requestConsoleSwitch(sharedConsoleSwitch, '/', switchLoss)) {
-    event.preventDefault()
-    // 窄屏抽屉打开时先收起，避免挡住确认框之后的顶栏入口。
-    emit('close')
-  }
-}
-
 // 规范 4.1：桌面固定 w-[232px]，平板收窄，移动端整块抽屉。
 const asideClass = computed(() =>
   cn(
-    'fixed inset-y-0 left-0 z-40 flex w-[232px] flex-col overflow-y-auto border-r border-border bg-sidebar px-4 pb-5 pt-7 transition-transform duration-200 md:w-[208px] lg:w-[232px] lg:translate-x-0',
+    'fixed inset-y-0 left-0 z-40 flex w-[232px] flex-col border-r border-border bg-sidebar py-5 transition-transform duration-200 md:w-[208px] lg:w-[232px] lg:translate-x-0',
     props.open ? 'translate-x-0' : '-translate-x-full',
   ),
 )
+
+function navClass(active: boolean) {
+  return cn(
+    'relative flex min-w-0 items-center gap-3 rounded-[10px] px-3 py-2 text-[13px] leading-5 transition-colors focus-visible:outline-ring/65',
+    active
+      ? 'bg-primary-soft font-semibold text-accent-foreground before:absolute before:-left-4 before:h-4 before:w-[3px] before:rounded-r-full before:bg-current'
+      : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+  )
+}
 
 const modelCount = computed(() => {
   const models = props.status?.models
@@ -124,77 +98,67 @@ function pageHref(path: string) {
     @click="emit('close')"
   />
   <aside :class="asideClass" aria-label="主要导航">
-    <a href="#overview" class="mb-7 flex items-center gap-2.5 px-2" @click="navigate('overview')">
+    <a href="#overview" class="mx-4 mb-3 flex shrink-0 items-center gap-2.5 rounded-lg px-2" @click="emit('close')">
       <span class="inline-grid size-10 shrink-0 place-items-center rounded-lg bg-primary-soft text-accent-foreground">
-        <svg viewBox="0 0 24 24" class="size-6" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-          <path d="M3 13c2.5 0 3.5-2 6-2s3.5 2 6 2 3.5-2 6-2v5c0 2-2.5 3.5-6 3.5h-6C5.5 19.5 3 18 3 16z" stroke-linejoin="round" />
-          <path d="M8 11V8M12 11V7M16 11V8" stroke-linecap="round" />
-        </svg>
+        <WhaleMark class="size-[34px]" />
       </span>
-      <span class="flex min-w-0 flex-col">
-        <span class="text-[17px] font-semibold leading-tight tracking-tight">WhaleLife</span>
+      <span class="flex min-w-0 flex-col gap-0.5">
+        <span class="text-[20px] font-bold leading-tight tracking-tight">WhaleLife</span>
         <span class="text-[10px] leading-none tracking-[0.08em] text-muted-foreground">鲸鲸的工作空间</span>
       </span>
     </a>
 
-    <template v-for="group in navigation">
-      <p class="px-3 pb-1.5 pt-3 text-[11px] font-semibold uppercase leading-4 tracking-wider text-muted-foreground">
-        {{ group.label }}
-      </p>
-      <nav class="grid gap-1" :aria-label="group.label + '导航'">
-        <a
-          v-for="item in group.items"
-          :key="item.id"
-          :href="'#' + item.id"
-          :aria-current="routeId === item.id ? 'page' : undefined"
-          :class="cn('flex min-w-0 items-center gap-3 rounded-lg px-3 py-2.5 text-[13px] transition-colors', routeId === item.id ? 'bg-primary-soft font-semibold text-accent-foreground' : 'font-normal text-muted-foreground hover:bg-accent hover:text-accent-foreground')"
-          @click="navigate(item.id); emit('close')"
-        >
-          <Icon :name="item.icon" class="size-[18px]" />
-          <span class="truncate">{{ item.label }}</span>
-          <span
-            v-if="item.id === 'models' && modelCount > 0"
-            class="ml-auto rounded-md bg-secondary px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-secondary-foreground"
-          >{{ modelCount }}</span>
-        </a>
-      </nav>
-    </template>
+    <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-3 [scrollbar-color:var(--input)_transparent] [scrollbar-width:thin]">
+      <template v-for="group in navigation" :key="group.label">
+        <p class="px-3 pb-1.5 pt-3 text-[11px] font-semibold leading-4 tracking-wider text-muted-foreground">
+          {{ group.label }}
+        </p>
+        <nav class="grid gap-1" :aria-label="group.label + '导航'">
+          <a
+            v-for="item in group.items"
+            :key="item.id"
+            :href="'#' + item.id"
+            :aria-current="route.id === item.id ? 'page' : undefined"
+            :class="navClass(route.id === item.id)"
+            @click="emit('close')"
+          >
+            <Icon :name="item.icon" class="size-[18px]" />
+            <span class="truncate">{{ item.label }}</span>
+            <span
+              v-if="item.id === 'models' && modelCount > 0"
+              class="ml-auto rounded-md bg-secondary px-1.5 text-[10px] font-medium tabular-nums text-secondary-foreground"
+            >{{ modelCount }}</span>
+          </a>
+        </nav>
+      </template>
 
-    <template v-if="pluginPages.length">
-      <p class="px-3 pb-1.5 pt-3 text-[11px] font-semibold uppercase leading-4 tracking-wider text-muted-foreground">
-        插件页面
-      </p>
-      <nav class="grid gap-1" aria-label="插件页面导航">
-        <a
-          v-for="page in pluginPages"
-          :key="page.key"
-          :href="page.href"
-          :aria-current="page.active ? 'page' : undefined"
-          :class="cn('flex min-w-0 items-center gap-3 rounded-lg px-3 py-2.5 text-[13px] transition-colors', page.active ? 'bg-primary-soft font-semibold text-accent-foreground' : 'font-normal text-muted-foreground hover:bg-accent hover:text-accent-foreground')"
-          @click="emit('close')"
-        >
-          <Icon name="puzzle" class="size-[18px]" />
-          <span class="truncate">{{ page.title }}</span>
-        </a>
-      </nav>
-    </template>
+      <template v-if="pluginPages.length">
+        <p class="px-3 pb-1.5 pt-3 text-[11px] font-semibold leading-4 tracking-wider text-muted-foreground">
+          插件页面
+        </p>
+        <nav class="grid gap-1" aria-label="插件页面导航">
+          <a
+            v-for="page in pluginPages"
+            :key="page.key"
+            :href="page.href"
+            :aria-current="page.active ? 'page' : undefined"
+            :class="navClass(page.active)"
+            @click="emit('close')"
+          >
+            <Icon name="puzzle" class="size-[18px]" />
+            <span class="truncate">{{ page.title }}</span>
+          </a>
+        </nav>
+      </template>
+    </div>
 
-    <div class="mt-auto flex flex-col gap-3 border-t border-border pt-4">
-      <a
-        id="switch-legacy-console-sidebar"
-        href="/"
-        @click="switchLegacy"
-        class="flex items-center gap-2 rounded-lg px-2 py-2 text-[12px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
-      >返回旧版控制台</a>
-      <ThemeToggle />
-      <div class="flex items-center gap-2.5 px-1 text-[11px] leading-none text-muted-foreground">
-        <span class="size-1.5 shrink-0 rounded-full bg-success" />
-        <span class="flex min-w-0 flex-col gap-1">
-          <span class="truncate">本地工作空间</span>
-          <span class="truncate text-[10px]">WhaleLife · 控制台</span>
-        </span>
-        <Icon name="lock" class="ml-auto size-3.5" />
-      </div>
+    <div class="mx-4 flex shrink-0 items-center gap-2.5 border-t border-border px-2 pt-4 text-[11px] leading-none text-muted-foreground">
+      <span class="size-1.5 shrink-0 rounded-full bg-success" />
+      <span class="flex min-w-0 flex-col gap-1">
+        <span class="truncate">本地工作空间</span>
+        <span class="truncate text-[10px]">WhaleLife · 控制台</span>
+      </span>
+      <Icon name="lock" class="ml-auto size-3.5" />
     </div>
   </aside>
 </template>

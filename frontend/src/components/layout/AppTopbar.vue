@@ -7,7 +7,7 @@
 import { computed } from 'vue'
 import Icon from '@/components/ui/Icon.vue'
 import ThemeToggle from './ThemeToggle.vue'
-import { route } from '@/lib/router'
+import { navigation, route } from '@/lib/router'
 import { requestConsoleSwitch } from '@/lib/console-switch'
 import { sharedConsoleSwitch } from '@/lib/console-switch-state'
 import { hasUnsentDrafts, NUDGE_STORAGE_KEY, pendingNudgesAtRisk, PENDING_SHARED_KEY, pendingRoundsAtRisk, sessionNudgesMemory, sessionPendingMemory } from '@/lib/chat-drafts'
@@ -18,6 +18,11 @@ const props = withDefaults(defineProps<{ status?: any; degraded?: string }>(), {
   degraded: "",
 })
 const emit = defineEmits<{ (event: "toggle-sidebar"): void; (event: "refresh"): void }>()
+
+const routeGroup = computed(() => {
+  const id = route.value.id === 'plugin-page' ? 'plugins' : route.value.id
+  return navigation.find(group => group.items.some(item => item.id === id))?.label
+})
 
 const online = computed(() => props.status?.core === "running")
 const connectionText = computed(() => {
@@ -68,7 +73,7 @@ function switchLegacy(event: MouseEvent) {
         <Icon name="menu" class="size-[18px]" />
       </button>
       <nav class="flex min-w-0 items-center gap-2 text-xs text-muted-foreground" aria-label="面包屑">
-        <span class="hidden shrink-0 sm:inline">工作空间</span>
+        <span class="hidden shrink-0 sm:inline">{{ routeGroup }}</span>
         <span class="hidden shrink-0 text-border sm:inline">/</span>
         <strong class="min-w-0 truncate font-medium text-foreground" :title="route.label">{{ route.label }}</strong>
       </nav>
@@ -97,7 +102,7 @@ function switchLegacy(event: MouseEvent) {
       >
         <Icon name="refresh" />
       </button>
-      <div class="lg:hidden">
+      <div>
         <ThemeToggle compact />
       </div>
       <span

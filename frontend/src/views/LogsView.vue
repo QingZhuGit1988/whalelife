@@ -14,6 +14,7 @@ import ConfirmBar from '@/components/ui/ConfirmBar.vue'
 import Icon from '@/components/ui/Icon.vue'
 import Input from '@/components/ui/Input.vue'
 import Switch from '@/components/ui/Switch.vue'
+import { filterLogLines, parseLogLine } from '@/lib/log-lines'
 
 // 协议以 core/web.ts 的 /ws/logs（约 842-877 行）为准：连接后先把 logger.lines 的历史逐条
 // 回放，随后每条新日志推送 { type: "log", line }；客户端缓冲超过 1MiB 时服务端会主动断开。
@@ -24,11 +25,15 @@ const BASE_DELAY = 1000
 const MAX_DELAY = 10000
 const STICK_THRESHOLD = 48
 const LOG_BOX_ID = "whalelife-log-box"
+const levels = ["", "INFO", "WARN", "ERROR"]
 
 type ConnectionState = "connecting" | "open" | "closed"
+type LogLine = ReturnType<typeof parseLogLine> & { id: number }
 
-const lines = ref<string[]>([])
-const shown = ref<string[]>([])
+let nextLineId = 0
+const lines = ref<LogLine[]>([])
+const shown = ref<LogLine[]>([])
+const level = ref("")
 const filter = ref("")
 const autoRefresh = ref(true)
 const connection = ref<ConnectionState>("connecting")
@@ -48,11 +53,7 @@ let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 let flushRaf = 0
 let pending: string[] = []
 
-const filtered = computed(() => {
-  const keyword = filter.value.trim().toLowerCase()
-  if (!keyword) return shown.value
-  return shown.value.filter((line) => line.toLowerCase().includes(keyword))
-})
+const filtered = computed(() => filterLogLines(shown.value, level.value, filter.value))
 const pausedCount = computed(() => Math.max(lines.value.length - shown.value.length, 0))
 const connectionLabel = computed(() => {
   if (connection.value === "open") return "已连接"
@@ -70,7 +71,7 @@ const connectionDot = computed(() => {
   return "bg-destructive"
 })
 const emptyText = computed(() => {
-  if (shown.value.length) return "没有匹配该关键字的日志。"
+  if (shown.value.length) return "没有符合筛选条件的日志。"
   if (lines.value.length) return "已暂停追加，点击「继续」查看缓存的日志。"
   return "暂无日志，等待主干写入…"
 })
@@ -109,17 +110,18 @@ function acceptLine(line: string) {
   return true
 }
 
-function trimBuffer(target: string[], tracked: boolean) {
+function trimBuffer(target: LogLine[], tracked: boolean) {
   const removed = target.splice(0, target.length - MAX_LINES)
   if (!tracked) return
-  for (const line of removed) {
-    const count = seen.get(line) ?? 0
-    if (count <= 1) seen.delete(line)
-    else seen.set(line, count - 1)
+  for (const { raw } of removed) {
+    const count = seen.get(raw) ?? 0
+    if (count <= 1) seen.delete(raw)
+    else seen.set(raw, count - 1)
   }
 }
 
-function appendLine(line: string) {
+function appendLine(raw: string) {
+  const line = { id: nextLineId++, ...parseLogLine(raw) }
   lines.value.push(line)
   if (lines.value.length > MAX_LINES) trimBuffer(lines.value, true)
   if (!autoRefresh.value) return
@@ -220,6 +222,7 @@ function clearView() {
 }
 
 function onFilterChange() {
+  stick.value = true
   void nextTick(() => {
     if (!disposed) scrollToBottom(true)
   })
@@ -260,10 +263,10 @@ onUnmounted(() => {
   <PageHeader
     eyebrow="管理"
     title="运行日志"
-    description="主干与插件的运行记录通过 /ws/logs 实时推送；断线后按 1 秒到 10 秒退避自动重连。"
+    description="实时查看主干与插件的运行记录。暂停时仍会缓存最近 2000 条。"
   >
     <template #actions>
-      <Badge :variant="connectionVariant">
+      <Badge :variant="connectionVariant" title="通过 /ws/logs 实时推送，断线后每隔 1 到 10 秒自动重连。">
         <i :class="connectionDot" class="size-1.5 shrink-0 rounded-full" aria-hidden="true" />
         {{ connectionLabel }}
       </Badge>
@@ -277,26 +280,50 @@ onUnmounted(() => {
   </PageHeader>
 
   <Card>
-    <CardContent class="flex flex-col gap-3 pt-5">
+    <CardContent class="flex flex-col gap-3 p-4">
       <div class="flex flex-wrap items-center gap-3">
-        <div class="min-w-[200px] flex-1">
+        <div class="relative min-w-0 flex-1">
+          <Icon name="search" class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <Input
             v-model="filter"
             type="search"
+            aria-label="搜索日志"
             placeholder="筛选日志关键字…"
-            class="h-8 text-xs"
+            class="pl-9 text-xs"
             @update:model-value="onFilterChange"
           />
         </div>
-        <label class="flex shrink-0 cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+        <div
+          role="group"
+          aria-label="日志级别"
+          class="order-last flex w-full items-center gap-0.5 rounded-full bg-muted p-1 sm:order-none sm:w-auto"
+        >
+          <button
+            v-for="option in levels"
+            :key="option"
+            type="button"
+            :aria-pressed="level === option"
+            :class="level === option ? 'bg-card text-accent-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
+            class="flex h-7 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full px-1.5 text-xs font-medium transition-colors sm:flex-none sm:px-3"
+            @click="level = option; onFilterChange()"
+          >
+            <i
+              v-if="option"
+              aria-hidden="true"
+              :class="option === 'INFO' ? 'bg-sky-500' : option === 'WARN' ? 'bg-amber-500' : 'bg-rose-500'"
+              class="size-1.5 shrink-0 rounded-full"
+            />
+            {{ option || "全部" }}
+          </button>
+        </div>
+        <label
+          class="flex shrink-0 cursor-pointer items-center gap-2 text-xs text-muted-foreground"
+          title="重新开启时补齐缓存的日志并滚动到底部"
+        >
           <Switch :model-value="autoRefresh" @update:model-value="setAutoRefresh" />
           <span>自动刷新</span>
         </label>
       </div>
-
-      <p class="text-[11px] leading-normal text-muted-foreground">
-        关闭自动刷新后暂停追加但继续在后台缓存，重新打开会补齐并滚到底；本地最多保留最近 2000 行。
-      </p>
 
       <ConfirmBar
         v-if="clearConfirm"
@@ -312,15 +339,23 @@ onUnmounted(() => {
       <div class="relative">
         <div
           :id="LOG_BOX_ID"
-          class="max-h-[60vh] min-h-[240px] overflow-auto overscroll-contain rounded-lg border border-border bg-muted/50 p-3 font-mono text-[11px] leading-relaxed text-foreground"
+          class="h-[calc(100dvh-25rem)] max-h-[60vh] min-h-40 overflow-auto overscroll-contain rounded-lg border border-white/10 bg-[#171923] p-4 font-mono text-[12px] leading-5 text-[#dce2ef] [color-scheme:dark] [scrollbar-color:#505974_transparent] [scrollbar-width:thin] md:h-[calc(100dvh-20rem)]"
           role="log"
           tabindex="0"
           aria-label="运行日志"
           @scroll="onScroll"
         >
-          <p v-if="!filtered.length" class="text-muted-foreground">{{ emptyText }}</p>
-          <p v-for="(line, index) in filtered" :key="index" class="whitespace-pre-wrap break-all tabular-nums">
-            {{ line }}
+          <p v-if="!filtered.length" class="text-[#a1adc7]">{{ emptyText }}</p>
+          <p
+            v-for="line in filtered"
+            :key="line.id"
+            class="whitespace-pre-wrap tabular-nums [overflow-wrap:anywhere]"
+          >
+            <span v-if="line.timestamp" class="text-[#a1adc7]">{{ line.timestamp + " " }}</span><span
+              v-if="line.level"
+              :data-level="line.level"
+              class="font-semibold text-[#c4b5fd] data-[level=INFO]:text-[#7dd3fc] data-[level=WARN]:text-[#fcd179] data-[level=ERROR]:text-[#ff909d]"
+            >{{ "[" + line.level + "] " }}</span>{{ line.message }}
           </p>
         </div>
         <Button

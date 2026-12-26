@@ -77,7 +77,8 @@ function parseHash(hash: string): RouteId {
 
 export const rawHash = ref(typeof window === "undefined" ? "" : window.location.hash)
 
-export const routeId = ref<RouteId>(parseHash(rawHash.value))
+// 页面、面包屑与侧栏都从同一份实际 hash 推导，避免维护两份可写的路由状态。
+export const routeId = computed(() => parseHash(rawHash.value))
 
 export const route = computed<NavItem>(() => {
   if (routeId.value === "plugin-page") {
@@ -111,25 +112,24 @@ export const marketTarget = computed<string>(() => {
 })
 
 export function navigate(id: RouteId) {
-  const next = "#" + id
-  if (window.location.hash !== next) window.location.hash = next
-  rawHash.value = next
-  routeId.value = id
+  navigateHash(id)
 }
 
 export function navigateHash(hash: string) {
   const next = hash.startsWith("#") ? hash : "#" + hash
   if (window.location.hash !== next) window.location.hash = next
-  rawHash.value = next
-  routeId.value = parseHash(next)
+  syncHash()
+}
+
+function syncHash() {
+  rawHash.value = window.location.hash
 }
 
 export function startRouter() {
-  const sync = () => {
-    rawHash.value = window.location.hash
-    routeId.value = parseHash(window.location.hash)
+  const events = ["hashchange", "popstate", "pageshow"]
+  for (const event of events) window.addEventListener(event, syncHash)
+  syncHash()
+  return () => {
+    for (const event of events) window.removeEventListener(event, syncHash)
   }
-  window.addEventListener("hashchange", sync)
-  sync()
-  return () => window.removeEventListener("hashchange", sync)
 }

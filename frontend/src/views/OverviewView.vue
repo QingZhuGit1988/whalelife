@@ -7,19 +7,18 @@
 import { computed } from 'vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import StatCard from '@/components/layout/StatCard.vue'
+import WhaleMark from '@/components/layout/WhaleMark.vue'
 import Button from '@/components/ui/Button.vue'
 import Badge from '@/components/ui/Badge.vue'
 import Card from '@/components/ui/Card.vue'
 import CardHeader from '@/components/ui/CardHeader.vue'
 import CardTitle from '@/components/ui/CardTitle.vue'
-import CardDescription from '@/components/ui/CardDescription.vue'
 import CardContent from '@/components/ui/CardContent.vue'
 import CardFooter from '@/components/ui/CardFooter.vue'
 import Icon from '@/components/ui/Icon.vue'
 import { navigate } from '@/lib/router'
 
 const props = withDefaults(defineProps<{ status?: any }>(), { status: null })
-const emit = defineEmits<{ (event: "refresh"): void }>()
 
 // 规范 3.3：数值一律 tabular-nums，未知值统一显示破折号，不猜测数据。
 function formatBytes(bytes: unknown) {
@@ -69,11 +68,16 @@ const clock = computed(() => {
 })
 
 const rows = computed(() => [
-  { label: "核心状态", value: props.status?.core === "running" ? "运行中" : "未连接" },
-  { label: "本地时钟", value: clock.value },
-  { label: "当前人格", value: personaName.value },
-  { label: "使用权限", value: permission.value },
-  { label: "记忆更新时间", value: formatTime(props.status?.memory?.updatedAt) },
+  {
+    icon: "grid", label: "核心状态",
+    value: props.status?.core === "running" ? "运行中" : "未连接",
+    badge: props.status?.core === "running" ? "success" as const : "outline" as const,
+  },
+  { icon: "persona", label: "当前人格", value: personaName.value },
+  { icon: "lock", label: "使用权限", value: permission.value },
+  { icon: "database", label: "记忆存储", value: props.status?.memory ? formatBytes(props.status.memory.bytes) : "—" },
+  { icon: "refresh", label: "记忆更新时间", value: formatTime(props.status?.memory?.updatedAt) },
+  { icon: "monitor", label: "本地时钟", value: clock.value },
 ])
 
 // 插件状态一律显示中文，未知状态不猜测含义。
@@ -109,14 +113,10 @@ function pluginTone(plugin: any) {
 <template>
   <PageHeader eyebrow="工作空间" title="概览" description="本机模型、人格、插件与记忆的当前状态。">
     <template #actions>
-      <Button variant="outline" size="sm" @click="emit('refresh')">
-        <Icon name="refresh" />刷新状态
-      </Button>
-      <Button size="sm" @click="navigate('chat')"><Icon name="chat" />开始聊天</Button>
+      <Button size="sm" class="dark:text-background" @click="navigate('chat')"><Icon name="chat" />开始聊天</Button>
     </template>
   </PageHeader>
 
-  <!-- 统计卡：移动端 2 列，桌面 4 列（容器查询，不依赖视口） -->
   <section class="@container mb-5">
     <div class="grid grid-cols-2 gap-3 @2xl:grid-cols-4 @4xl:gap-4">
       <StatCard label="模型连接" :value="models.length" hint="已配置的模型条目" icon="cube" />
@@ -132,92 +132,127 @@ function pluginTone(plugin: any) {
   </section>
 
   <section class="@container">
-    <div class="grid grid-cols-1 gap-4 @3xl:grid-cols-2">
-      <Card>
-        <CardHeader>
-          <CardTitle>服务状态</CardTitle>
-          <CardDescription>主干自检结果，刷新后即时更新。</CardDescription>
+    <div class="grid gap-5 @3xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+      <div class="flex min-w-0 flex-col gap-5">
+        <section class="relative isolate overflow-hidden rounded-xl border border-border bg-linear-to-br from-card to-primary-soft p-5 sm:p-7 dark:to-primary/20">
+          <WhaleMark class="pointer-events-none absolute right-2 bottom-2 -z-10 size-16 -rotate-6 text-accent-foreground opacity-50 sm:right-5 sm:bottom-4 sm:size-24" />
+          <p class="text-[10px] font-semibold tracking-[0.16em] text-accent-foreground">HELLO, WHALELIFE</p>
+          <h2 class="mt-2 text-lg font-semibold tracking-tight">欢迎回到鲸鲸的工作空间</h2>
+          <p class="mt-2 text-[13px] leading-relaxed text-muted-foreground sm:pr-16">
+            {{ models.length ? "为不同的任务搭配模型，或继续上次的对话。" : "接入模型，选好人格，开始第一段对话。" }}
+          </p>
+          <div class="mt-5 flex flex-wrap gap-2.5 pr-12 sm:pr-20">
+            <Button class="max-sm:gap-1 max-sm:px-2 dark:text-background" @click="navigate('models')"><Icon name="plus" />管理模型</Button>
+            <Button variant="outline" class="max-sm:gap-1 max-sm:px-2" @click="navigate('chat')">
+              开始聊天<Icon name="chevron-down" class="-rotate-90" />
+            </Button>
+          </div>
+        </section>
+
+        <Card class="flex-1">
+          <CardHeader class="flex-row items-center justify-between border-b border-border py-4">
+            <CardTitle class="text-base">模型服务</CardTitle>
+            <Button v-if="models.length" variant="ghost" size="sm" class="h-auto px-0 text-accent-foreground" @click="navigate('models')">
+              查看全部模型<Icon name="chevron-down" class="-rotate-90" />
+            </Button>
+          </CardHeader>
+          <CardContent v-if="!models.length" class="flex flex-col items-center justify-center gap-2.5 pt-4 text-center">
+            <span class="grid size-10 place-items-center rounded-xl bg-primary-soft text-accent-foreground">
+              <Icon name="cube" class="size-5" />
+            </span>
+            <p class="text-xs text-muted-foreground">尚未配置模型服务</p>
+            <Button variant="outline" size="sm" @click="navigate('models')">去配置</Button>
+          </CardContent>
+          <CardContent v-else class="flex flex-col justify-center py-2">
+            <ul class="divide-y divide-border">
+              <li
+                v-for="model in models.slice(0, 4)"
+                :key="model.id"
+                class="flex min-w-0 items-center gap-3 py-3"
+              >
+                <Icon name="cube" class="text-accent-foreground" />
+                <span class="min-w-0 truncate text-[13px] font-medium" :title="model.id">{{ model.id }}</span>
+                <span v-if="model.model && model.model !== model.id" class="ml-auto min-w-0 max-w-1/2 truncate font-mono text-xs text-muted-foreground" :title="model.model">
+                  {{ model.model }}
+                </span>
+              </li>
+            </ul>
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card class="min-w-0">
+        <CardHeader class="flex-row items-center justify-between border-b border-border py-4">
+          <CardTitle class="text-base">工作空间状态</CardTitle>
+          <Badge variant="secondary">本地</Badge>
         </CardHeader>
-        <CardContent>
-          <dl class="divide-y divide-border">
-            <div
-              v-for="row in rows"
-              :key="row.label"
-              class="flex items-baseline justify-between gap-4 py-2.5 first:pt-0 last:pb-0"
-            >
-              <dt class="shrink-0 text-xs text-muted-foreground">{{ row.label }}</dt>
-              <dd class="min-w-0 break-all text-right text-[13px] font-medium tabular-nums">{{ row.value }}</dd>
-            </div>
-          </dl>
+        <CardContent class="flex flex-col py-2">
+          <ul class="flex flex-1 flex-col divide-y divide-border">
+            <li v-for="row in rows" :key="row.label" class="flex flex-1 items-center gap-2.5 py-2.5">
+              <span class="grid size-8 shrink-0 place-items-center rounded-lg bg-primary-soft text-accent-foreground">
+                <Icon :name="row.icon" class="size-[17px]" />
+              </span>
+              <span class="shrink-0 text-xs text-secondary-foreground">{{ row.label }}</span>
+              <Badge v-if="row.badge" :variant="row.badge" class="ml-auto rounded-full px-2.5 py-1">
+                <i class="size-1.5 rounded-full bg-current" aria-hidden="true" />{{ row.value }}
+              </Badge>
+              <span v-else class="ml-auto min-w-0 text-right text-[13px] font-medium tabular-nums [overflow-wrap:anywhere]">{{ row.value }}</span>
+            </li>
+          </ul>
         </CardContent>
       </Card>
+    </div>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>模型服务</CardTitle>
-          <CardDescription>文本模型由主干统一配置，插件按配置 ID 读取。</CardDescription>
+    <div class="mt-5 grid gap-5 @3xl:grid-cols-2">
+      <Card class="min-w-0">
+        <CardHeader class="flex-row items-center justify-between">
+          <CardTitle class="text-base">插件</CardTitle>
+          <Badge variant="secondary">{{ plugins.length }}</Badge>
         </CardHeader>
         <CardContent>
-          <p v-if="!models.length" class="text-xs text-muted-foreground">尚未配置模型服务。</p>
+          <p v-if="!plugins.length" class="py-2.5 text-xs text-muted-foreground">尚未安装插件。</p>
           <ul v-else class="divide-y divide-border">
-            <li
-              v-for="model in models"
-              :key="model.id + model.model"
-              class="flex min-w-0 items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
-            >
-              <span class="min-w-0 truncate text-[13px] font-medium" :title="model.id">{{ model.id }}</span>
-              <span v-if="model.model && model.model !== model.id" class="min-w-0 max-w-1/2 truncate font-mono text-[11px] text-muted-foreground" :title="model.model">
-                {{ model.model }}
-              </span>
+            <li v-for="plugin in plugins.slice(0, 6)" :key="plugin.id" class="flex items-center gap-3 py-2.5">
+              <Icon name="puzzle" class="text-accent-foreground" />
+              <span class="min-w-0 flex-1 truncate text-[13px] font-medium">{{ plugin.name || plugin.id }}</span>
+              <Badge :variant="pluginTone(plugin)" class="rounded-full py-1">{{ pluginLabel(plugin) }}</Badge>
             </li>
           </ul>
         </CardContent>
         <CardFooter>
-          <Button variant="ghost" size="sm" @click="navigate('models')">
-            查看全部模型<Icon name="chevron-down" class="-rotate-90" />
+          <Button variant="ghost" size="sm" class="-ml-3 text-accent-foreground" @click="navigate('store')">
+            浏览插件商店<Icon name="chevron-down" class="-rotate-90" />
           </Button>
         </CardFooter>
       </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>插件</CardTitle>
-          <CardDescription>已安装插件在独立子进程中运行，故障只切割自身。</CardDescription>
+      <Card class="min-w-0">
+        <CardHeader class="flex-row items-center justify-between">
+          <CardTitle class="text-base">插件页面</CardTitle>
+          <Badge variant="secondary">{{ pages.length }}</Badge>
         </CardHeader>
         <CardContent>
-          <p v-if="!plugins.length" class="text-xs text-muted-foreground">尚未安装插件。</p>
+          <p v-if="!pages.length" class="py-2.5 text-xs text-muted-foreground">暂无可用的插件页面。</p>
           <ul v-else class="divide-y divide-border">
-            <li
-              v-for="plugin in plugins.slice(0, 6)"
-              :key="plugin.id"
-              class="flex min-w-0 items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
-            >
-              <span class="min-w-0 truncate text-[13px] font-medium">{{ plugin.name || plugin.id }}</span>
-              <Badge :variant="pluginTone(plugin)">{{ pluginLabel(plugin) }}</Badge>
+            <li v-for="page in pages.slice(0, 6)" :key="page.path">
+              <a
+                :href="'#extension:' + encodeURIComponent(page.path)"
+                :title="page.path"
+                class="flex items-center gap-3 rounded-lg py-2.5 text-[13px] font-medium hover:text-accent-foreground"
+              >
+                <Icon name="grid" class="text-accent-foreground" />
+                <span class="min-w-0 flex-1 truncate">{{ page.title || page.name || page.owner }}</span>
+                <Badge v-if="page.settings" variant="secondary" class="rounded-full py-1">设置</Badge>
+                <Icon name="chevron-down" class="-rotate-90 text-muted-foreground" />
+              </a>
             </li>
           </ul>
         </CardContent>
         <CardFooter>
-          <Button variant="ghost" size="sm" @click="navigate('plugins')">
+          <Button variant="ghost" size="sm" class="-ml-3 text-accent-foreground" @click="navigate('plugins')">
             插件管理<Icon name="chevron-down" class="-rotate-90" />
           </Button>
         </CardFooter>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>插件页面</CardTitle>
-          <CardDescription>插件通过 iframe 挂载在控制台内，样式与主干隔离。</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <p v-if="!pages.length" class="text-xs text-muted-foreground">没有注册任何插件页面。</p>
-          <ul v-else class="grid gap-2">
-            <li v-for="page in pages.slice(0, 6)" :key="page.path || page.id" class="min-w-0">
-              <span class="block truncate text-[13px] font-medium">{{ page.title || page.name || page.path }}</span>
-              <span class="block break-all font-mono text-[11px] text-muted-foreground">{{ page.path }}</span>
-            </li>
-          </ul>
-        </CardContent>
       </Card>
     </div>
   </section>

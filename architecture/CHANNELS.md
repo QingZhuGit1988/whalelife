@@ -94,7 +94,53 @@ await channel.send({ peer, messageId, text: descriptor }, options);
 
 用户在主干开启渠道思考显示（`channel_reasoning_visible`，默认关闭），且适配器注册时设定 `receiveReplyReasoning: true` 后，普通入站回复首次调用 `send` 时，可以收到可选的 `message.reasoning`。它是模型在生成最终答复时返回的思考文本。适配器可提供本地开关，单独显示这段文字；`message.text` 始终是最终答复。旧宿主、缺少文本的模型、用过临时工具或包含入站图片的轮次均省略该字段。
 
-`receive` 和 `openTurn` 共用此行为。工具调用、因补充输入而作废的候选及同一轮的其他模型请求不向渠道投递思考。该字段仅在首次投递期间经内存传给注册账号，主干的渠道结果、回执、聊天历史和重试只含最终答复；开启完整诊断时，模型原始响应仍按既有诊断设置记录。插件应将思考与原有正文的发送确认分开，避免把思考写进其消息台账或因展示失败重发已确认的正文。
+`receive` 和 `openTurn` 共用此行为。工具调用、因补充输入而作废的候选及同一轮的其他模型请求不通过这个最终投递字段传递思考。该字段仅在首次投递期间经内存传给注册账号，主干的渠道结果、回执、聊天历史和重试只含最终答复；开启完整诊断时，模型原始响应仍按既有诊断设置记录。插件应将思考与原有正文的发送确认分开，避免把思考写进其消息台账或因展示失败重发已确认的正文。
+
+### 渠道回合实时进度
+
+`handle.supportsProgress === true` 时，`receive` 和 `openTurn` 的第二个参数可传 `onProgress(events)`。宿主只回调首次发起这轮入站的插件。每次调用用独立的预览区，避免同一会话的不同渠道共用预览。没有回调时沿用原有流程。重复入站、直接发送和投递重试都不订阅或回放进度。
+
+**最小接入示例**。下方的 `draw` 由插件实现，只更新当前界面的临时显示。正式消息仍由已注册适配器的 `send` 处理。这里用 `receive` 演示单条消息，需要轮内补充时可把同一组选项交给 `openTurn`，通过返回的句柄追加消息并等待 `turn.result()`。
+
+```ts
+import type { ChannelHandle, ChannelInputOptions, ChannelProgressEvent, IncomingMessageData } from "whalelife";
+
+export async function receiveWithPreview(
+  handle: ChannelHandle, message: IncomingMessageData,
+  draw: (event: ChannelProgressEvent) => void, showReasoning = false,
+) {
+  if (!handle.supportsProgress) return handle.receive(message);
+  let closed = false;
+  const options: ChannelInputOptions = {
+    includeReasoning: showReasoning,
+    onProgress(events) {
+      if (!closed) for (const event of events) draw(event);
+    },
+  };
+  try {
+    return await handle.receive(message, options);
+  } finally {
+    closed = true;
+    try { draw({ type: "reset" }); } catch { /* 界面已关闭，仍返回真实投递结果。 */ }
+  }
+}
+```
+
+| 事件 `type` | 界面处理 |
+| --- | --- |
+| `chunk` | 按从 1 开始的模型请求序号 `round` 追加 `text`。不要将工具前的文字拼进最终答复。 |
+| `reasoning` | 按 `round` 分开显示。通常追加 `text`，遇到 `replace: true` 则整段替换，空字符串也有效。 |
+| `tool` | 以本轮内的 `stepId` 更新同一步，显示 `name` 和可选的注册动作名 `label`。状态为 `started`、`completed`、`failed` 或 `skipped`。跳过可直接出现。完成只表示调用返回成功，业务结果由工具负责。 |
+| `reset` | 清掉失效的候选正文和思考，保留已发生的动作。补充消息可能使旧候选作废。 |
+| `end` | `completed`、`failed` 或 `cancelled` 表示生成结束。实际送达状态以 `receive` 或 `turn.result()` 为准。 |
+
+**隐私与投递**
+
+- 思考预览需要同时满足用户开启主干的渠道思考显示、适配器声明 `receiveReplyReasoning: true`、本次传入 `includeReasoning: true`。默认不订阅思考。只展示模型实际返回的文本。实时预览可能早于工具选择或用户补充，已交给界面的片段不能收回。关闭开关会阻止后续思考推送，界面应清空原预览。原有首次投递的 `message.reasoning` 仍按上一节处理。
+- 带渠道图片、实际引入插件临时参考资料或使用临时工具后，后续模型请求不再展示正文和思考增量。工具只展示本轮步骤及注册信息。主干不提供参数、搜索词、网址、工具原文、原始调用 ID 或错误详情，未知工具名用占位符。原 `tool/called` 事件、临时回执和历史记录的 ID 不变。
+- 进度可能被替换、撤回或省略。不要外发、记入日志、存到插件公开服务属性、聊天记录或记忆，也不要据此触发工具、投递、重试或生成第二个请求。主干不把进度另存到历史或档案，既有模型诊断设置保持原样。
+
+**通信与失败处理**。宿主按顺序合并相邻片段，通常约每 80 毫秒发送一批，收尾时可立即推送。同轮最多一个展示回调在途。回调应快速返回，耗时渲染自行排队。待发超过 65,536 个 UTF-16 代码单元或 256 个事件时，宿主清空积压、发出 `reset` 并停止增量，正式回复仍照常投递。展示回调抛错、拒绝或长时间不返回时可停止展示。排队取消、重复请求、插件停用等情况可能没有 `end`。插件应在取到正式结果、请求失败或界面关闭时自行结束预览，忽略迟到批次。
 
 ### 临时出站回执的展示
 

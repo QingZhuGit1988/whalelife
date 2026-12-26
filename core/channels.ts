@@ -17,6 +17,8 @@ import { channelImageFingerprint, containsAttachedImageBytes, snapshotChannelIma
 import { normalizeSenderProfile } from "./sender-profile.ts";
 import { channelFailureReason } from "./channel-errors.ts";
 import { inspectDeliveryBatch } from "./channel-inspection.ts";
+import { ChannelProgress } from "./channel-progress.ts";
+import type { ChannelInputOptions } from "./plugin-api.ts";
 
 export type { DeliveryDisplay } from "./plugin-api.ts";
 export type ChannelDeliveryRef = DeliveryReference & { plugin: string; channel: string; account: string };
@@ -32,6 +34,7 @@ export type ChannelRoute = {
   describeImages?: (messageId: string, images: ChannelImage[], signal: AbortSignal) => Promise<string>;
   onReasoning?: (text: string, round: number, replace?: boolean) => void;
   includeFinalReasoning?: true;
+  progress?: ChannelProgress;
   persona: string;
   permission: Permission;
   signal?: AbortSignal;
@@ -73,12 +76,13 @@ export type RebindOptions = {
   sessionId?: string;
 };
 export interface ChannelHandle {
+  readonly supportsProgress?: true;
   readonly supportsSenderProfile?: true;
   readonly supportsImageInput?: true;
   readonly supportsConfirmedText?: true;
   currentPersona?(): string;
-  receive(message: IncomingMessage, options?: ReceiveOptions): Promise<ChannelResult>;
-  openTurn?(message: IncomingMessage, options?: ReceiveOptions): Promise<ChannelTurn>;
+  receive(message: IncomingMessage, options?: ChannelInputOptions): Promise<ChannelResult>;
+  openTurn?(message: IncomingMessage, options?: ChannelInputOptions): Promise<ChannelTurn>;
   bind(peer: string, sessionId: string): Promise<string>;
   rebind(peer: string, options: RebindOptions): Promise<string>;
   retry(peer: string, messageId: string, options?: ReceiveOptions & { direction?: "in" | "out" }): Promise<ChannelResult>;
@@ -251,13 +255,20 @@ export class Channels {
     if (!["off", "ask", "full"].includes(permission)) throw Error("渠道权限无效");
     return { persona, permission: permission as Permission };
   }
-  private route(reg: Registration, peer: string, message?: IncomingMessage, signal?: AbortSignal): ChannelRoute {
+  private route(reg: Registration, peer: string, message?: IncomingMessage, signal?: AbortSignal, options?: ChannelInputOptions): ChannelRoute {
     const describe = reg.adapter.describeImages;
+    const include = message && reg.adapter.receiveReplyReasoning === true && this.config.channel_reasoning_visible === true;
+    const visible = include && options?.includeReasoning === true ? () => this.config.channel_reasoning_visible === true : undefined;
+    const progress = typeof options?.onProgress === "function"
+      ? new ChannelProgress(options.onProgress, () => !reg.controller.signal.aborted, visible) : undefined;
     return {
       channel: reg.adapter.id, account: reg.adapter.account, peer,
       sender: message?.sender, messageId: message?.messageId,
       ...(message?.senderProfile && { senderProfile: message.senderProfile }),
-      ...(message && reg.adapter.receiveReplyReasoning === true && this.config.channel_reasoning_visible === true && { includeFinalReasoning: true }),
+      ...(include && { includeFinalReasoning: true }),
+      ...(progress && { progress }),
+      ...(progress && visible && { onReasoning: (text: string, round: number, replace?: boolean) =>
+        progress.push({ type: "reasoning", text, round, ...(replace && { replace: true as const }) }) }),
       ...(message?.images?.length && { images: message.images }),
       ...(message && describe && { describeImages: async (messageId: string, images: ChannelImage[], signal: AbortSignal) => {
         this.alive(reg, signal);
@@ -578,7 +589,7 @@ export class Channels {
     return this.result(id, sent);
     });
   }
-  private incoming(reg: Registration, input: IncomingMessage | SendMessage, options: ChannelSendOptions, direction: "in" | "out") {
+  private incoming(reg: Registration, input: IncomingMessage | SendMessage, options: ChannelSendOptions & ChannelInputOptions, direction: "in" | "out") {
     this.alive(reg, options.signal);
     this.validateInput(input);
     // Hold only in this invocation. Duplicates and retries must never supply a new history body.
@@ -593,7 +604,7 @@ export class Channels {
     const message = { peer, sender: sender ?? reg.adapter.account, senderProfile, messageId, text, images };
     const { fingerprint } = inputIdentity(sender, text, images);
     const signal = AbortSignal.any([reg.controller.signal, ...(options.signal ? [options.signal] : [])]);
-    const route = this.sessions.captureRoute(peer, this.route(reg, peer, message, signal));
+    const route = this.sessions.captureRoute(peer, this.route(reg, peer, message, signal, direction === "in" ? options : undefined));
     const outgoingIdentity = direction === "out" ? this.sessions.captureOutgoingIdentity(route) : undefined;
     return this.single(reg, peer, messageId, direction, fingerprint, () => this.operation(reg, signal, () => this.lease(reg, peer, async () => {
       const id = await this.resolve(reg, peer);
@@ -626,14 +637,15 @@ export class Channels {
           response = await generate!(text);
         } catch (error: any) {
           receipt = { ...receipt, status: "generation_failed", error: turn?.transient ? "临时资料处理失败，原始错误未保存"
-            : images?.length ? channelFailureReason(error, this.sessions.services.logger?.secrets) : error.message,
+            : route.progress && signal.aborted ? "本轮已取消" : images?.length ? channelFailureReason(error, this.sessions.services.logger?.secrets) : error.message,
             ...(turn?.transient ? { transient: true } : {}) };
           await this.save(id, route, receipt);
           return this.result(id, receipt);
         }
       }
       // A reply addressed to the user is conversation, even if temporary tools informed it.
-      receipt = { ...receipt, status: "generated", text: response, ...(turn?.transient && { private_errors: true }),
+      // A cancelled preview or a later delivery retry can echo the display in an error.
+      receipt = { ...receipt, status: "generated", text: response, ...((turn?.transient || route.progress) && { private_errors: true }),
         ...(confirmedText !== undefined && { confirmation_only: true }) };
       await this.save(id, route, receipt);
       return this.deliver(reg, id, route, receipt, signal, { turn, confirmedText, sanitizedErrors });
@@ -655,7 +667,7 @@ export class Channels {
       text: messageText(input.text, images), ...(images.length > 0 && { images }) };
   }
   /** Explicit input group. Admission is separate from waiting for its final delivery. */
-  private openTurn(reg: Registration, input: IncomingMessage, options: ReceiveOptions): Promise<ChannelTurn> {
+  private openTurn(reg: Registration, input: IncomingMessage, options: ChannelInputOptions): Promise<ChannelTurn> {
     this.alive(reg, options.signal);
     const message = this.turnMessage(input);
     const key = this.key(reg, message.peer), groupKey = hash([key, message.messageId, "in"]);
@@ -673,7 +685,7 @@ export class Channels {
     // Strongly retain RPC-origin signals until the whole turn ends, not merely until openTurn returns.
     const sourceSignals = [reg.controller.signal, failure.signal, ...(options.signal ? [options.signal] : [])];
     const signal = AbortSignal.any(sourceSignals);
-    const route = this.sessions.captureRoute(message.peer, this.route(reg, message.peer, message, signal));
+    const route = this.sessions.captureRoute(message.peer, this.route(reg, message.peer, message, signal, options));
     delete message.images;
     const checkMember = (value: IncomingMessage) => {
       const next = this.turnMessage(value);
@@ -723,7 +735,7 @@ export class Channels {
             toolTurn = turn;
             failureStage = "生成或会话记录阶段";
             const response = await generate(message.text);
-            receipt = { ...receipt, status: "generated", text: response, ...(turn.transient ? { private_errors: true } : {}) };
+            receipt = { ...receipt, status: "generated", text: response, ...((turn.transient || route.progress) && { private_errors: true }) };
             failureStage = "回复回执保存阶段";
             await this.save(id, route, receipt);
             failureStage = "最终回复投递阶段";
@@ -740,6 +752,7 @@ export class Channels {
             catch { receipt = { ...receipt, status: "uncertain", error: "执行或回执记录中断；已发生动作待核对，不会自动重放" }; }
             return this.result(id, receipt);
           }))))).finally(() => {
+            route.progress?.releaseUnused();
             inbox.closeInput(); inbox.releaseImages(); delete route.images; sourceSignals.length = 0;
             groups.delete(groupKey);
             if (!groups.size) this.inputTurns.delete(reg);
@@ -829,6 +842,7 @@ export class Channels {
     if (this.registrations.has(key)) throw Error("渠道账号已注册");
     const reg = { adapter: { ...adapter }, owner, controller: new AbortController() } as Registration;
     const handle: ChannelHandle = {
+      supportsProgress: true,
       supportsSenderProfile: true,
       supportsImageInput: true,
       supportsConfirmedText: true,

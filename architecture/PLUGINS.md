@@ -717,6 +717,12 @@ export function apply(ctx: Context) {
 
 渠道 handle 的 `supportsImageInput === true` 表示这三个入口都可以携带临时图片。主模型明确不支持图片输入时，主干才调用适配器可选的 `describeImages`，并在原轮使用描述继续回复。[入站临时图片与示例](CHANNELS.md#入站临时图片)
 
+### 渠道回合实时进度
+
+聊天界面可检测 `handle.supportsProgress === true`，给 `receive` 或 `openTurn` 传可选的 `onProgress` 批量回调，展示正文、模型返回的思考、工具步骤、候选撤回和生成结束。旧宿主继续按原方式接收最终回复。每轮进度只交给发起方，不要从公共事件或磁盘拼接其他会话的过程。
+
+只有主干开关、适配器和本轮都同意时才展示思考。临时资料原文不开放。预览只能用于本地显示，不能触发外发或重试。正式投递仍走适配器的 `send`。详见[渠道回合实时进度与最小示例](CHANNELS.md#渠道回合实时进度)。
+
 ### 渠道轮内追加（2026-11-08兼容新增）
 
 渠道handle可选提供 `openTurn(message, {signal?}) -> Promise<ChannelTurn>`。插件先检测 `typeof channel.openTurn === "function"`；旧宿主降级为原 `receive` 逐条独立处理，或在必须依赖追加时提示能力缺失。普通 `receive`、`run/runTransient`、`enqueue/enqueueTransient` 保持原行为，不自动合并消息。

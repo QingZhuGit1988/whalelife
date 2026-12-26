@@ -469,7 +469,15 @@ export class Sessions {
   dispatchIncoming<T>(id: string, route: ChannelRoute, run: (generate: (text: string) => Promise<string>, turn: ToolTurn) => Promise<T>, input?: TurnInput): Promise<T> {
     const captured = this.captureRoute(id, route);
     const turn: ToolTurn = { transient: false };
-    return this.dispatch(id, captured.signal, () => run(text => this.runChat(id, text, () => {}, captured.signal!, undefined, captured.persona, captured, false, turn, input), turn), { wait: true });
+    const generate = (text: string, signal = captured.signal!) =>
+      this.runChat(id, text, () => {}, signal, undefined, captured.persona, captured, false, turn, input);
+    const progress = captured.progress;
+    // Duplicate receipts never call generate, so they cannot attach to a live preview.
+    const start = progress ? (text: string) => {
+      input?.setResetHandler(() => progress.push({ type: "reset" }));
+      return progress.observe(captured.signal!, signal => generate(text, signal));
+    } : generate;
+    return this.dispatch(id, captured.signal, () => run(start, turn), { wait: true });
   }
   private async runChat(
     id: string,
@@ -935,6 +943,7 @@ export class Sessions {
       };
       // Completion is the model's decision; cancellation, permissions and context capacity still apply.
       let receivedResponse = false;
+      let privatePreview = false;
       for (let round = 0; ; round++) {
         turn.round = round + 1;
         while (input?.hasPending()) await consumeInput();
@@ -976,8 +985,14 @@ export class Sessions {
           }
         }
         diagnostics?.event("context.change", { operation: "refresh", source: "clock", after: requestTime, round: turn.round });
-        const stream = activeTools.length && !literalExample ? new ToolProtocolStream(onChunk) : undefined;
         const showReasoning = !transient && !turn.transient && !isolated && !channelPictures.length;
+        // A temporary reference may later leave the request to make room,
+        // but previous model outputs can still depend on it.
+        const progress = route?.progress;
+        if (progress && (reference || !showReasoning)) privatePreview = true;
+        const displayChunk = progress && !privatePreview
+          ? (text: string) => progress.push({ type: "chunk", round: round + 1, text }) : onChunk;
+        const stream = activeTools.length && !literalExample ? new ToolProtocolStream(displayChunk) : undefined;
         // Mark image requests before sending. A provider may reject the first
         // attempt and continue with a temporary caption instead of a reply.
         if (round === initialRound && sampleKey && !transient)
@@ -988,9 +1003,9 @@ export class Sessions {
           reply = await llm.chat({
             provider: activeTools.length ? glmToolProvider(p.provider) : p.provider, messages, tools: activeTools,
             includePerformance: true,
-            onChunk: channelPictures.length ? undefined : stream?.push ?? onChunk, signal: requestSignal,
+            onChunk: channelPictures.length ? undefined : stream?.push ?? displayChunk, signal: requestSignal,
             ...(layout === "claude" && frame.volatileStart !== undefined ? { cacheVolatileStart: frame.volatileStart } : {}),
-            ...(showReasoning && route?.onReasoning && {
+            ...(showReasoning && !privatePreview && route?.onReasoning && {
               onReasoning: (text: string, replace?: boolean) => route.onReasoning!(text, round + 1, replace),
             }),
             ...(channelPictures.length && { privateChannelImages: true }),
@@ -1109,11 +1124,17 @@ export class Sessions {
           const toolSignal = mediaSignals.length ? AbortSignal.any([signal, ...mediaSignals]) : signal;
           toolSignal.throwIfAborted();
           const toolOrigin = (registrations ?? tools.entries)?.get(call.name)?.origin;
+          // Only host-offered metadata; never forward model call IDs, args, results or errors.
+          const known = progress && offeredNames.has(call.name);
+          const step = progress && { type: "tool" as const, round: round + 1, stepId: `${round + 1}-${index + 1}`,
+            name: known ? call.name : "[未注册工具]", ...(known && toolOrigin?.action && { label: toolOrigin.action }) };
           let result;
           superseded ||= input?.hasPending() ?? false;
           const factWrite = FACT_WRITE_TOOLS.has(call.name);
           // Also guard calls already in this batch or returned despite the narrower tool list.
-          if (superseded || (factWriteRejected && factWrite)) {
+          const skipped = superseded || (factWriteRejected && factWrite);
+          if (step && !skipped) progress.push({ ...step, status: "started" });
+          if (skipped) {
             result = superseded
               ? { ok: false, executed: false, reason: "user_input_appended",
                   result: "未执行：用户补充了消息，请结合补充内容重新判断是否仍需调用此工具。" }
@@ -1151,6 +1172,7 @@ export class Sessions {
               tool: turn.transient && !toolOrigin ? "[未注册工具]" : call.name, error: result.result,
               ...(turn.transient ? {} : { arguments: call.arguments }) });
           }
+          if (step) progress.push({ ...step, status: skipped ? "skipped" : result.ok ? "completed" : "failed" });
           if (!superseded && !result.ok && factWrite && !factWriteRejected) {
             // Keep the original scoped tools, including any plugin's completion action.
             factWriteRejected = true;
@@ -1244,7 +1266,7 @@ export class Sessions {
       // Host-owned file diagnostics contain no message text, attachment or absolute path.
       // Keep them even when the exception itself must be hidden for a private turn.
       const storage = storageFailureDetails(error);
-      const reportedError = channelPictures.length || route?.images?.length
+      const reportedError = route?.progress && signal.aborted ? Error("本轮已取消") : channelPictures.length || route?.images?.length
         ? channelFailureReason(error, logger.secrets) : error;
       diagnostics?.event("execution.error", { error: reportedError, ...(storage ? { storage } : {}) });
       await execution?.write("error", { round: turn.round,

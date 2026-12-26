@@ -465,6 +465,13 @@ function errorText(caught: any, fallback: string) {
   return message || fallback
 }
 
+// 主干兼容旧版用语。只替换模型选择提示，保留发送结果和重试警告。
+function chatModelHint(message: string) {
+  return message
+    .replace("请先在模型配置中为人格选择可用的对话模型", "请在「使用配置」中为当前人格选择对话模型。没有可选模型时，先到「模型服务」添加或启用模型")
+    .replace("请先在模型配置中选择已启用的对话模型", "请在「使用配置」中选择对话模型。没有可选模型时，先到「模型服务」添加或启用模型")
+}
+
 function reasoningText(rounds: ReasoningRound[]) {
   return rounds
     .filter((round) => round.visible)
@@ -1110,7 +1117,7 @@ function finishTurn(data: any) {
 
 function failTurn(data: any) {
   const pending = pendingSend.value
-  const message = typeof data.error === "string" && data.error ? data.error : "发送失败"
+  const message = typeof data.error === "string" && data.error ? chatModelHint(data.error) : "发送失败"
   if (!pending) {
     turnError.value = message
     return
@@ -1274,7 +1281,7 @@ async function loadContext(targetId = sessionId.value) {
     measure()
   } catch (caught: any) {
     if (disposed || seq !== contextSeq || targetId !== sessionId.value) return
-    contextError.value = errorText(caught, "读取上下文失败")
+    contextError.value = chatModelHint(errorText(caught, "读取上下文失败"))
     await nextTick()
     measure()
   } finally {
@@ -1769,7 +1776,7 @@ onUnmounted(() => {
     <div
       v-if="personaError"
       role="alert"
-      class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive"
+      class="mx-auto mb-3 flex w-full max-w-4xl flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive"
     >
       <span class="min-w-0 break-all">{{ personaError }}</span>
       <Button variant="outline" size="sm" :disabled="personaLoading" @click="loadActivePersona">
@@ -1779,7 +1786,7 @@ onUnmounted(() => {
 
     <form
       v-if="renameOpen && sessionId"
-      class="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs"
+      class="mx-auto mb-3 flex w-full max-w-4xl flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs"
       @submit.prevent="submitSessionRename"
     >
       <label for="whalelife-chat-rename" class="shrink-0 font-medium text-foreground">会话名称</label>
@@ -1802,7 +1809,7 @@ onUnmounted(() => {
 
     <div
       v-if="sessionId"
-      class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-border bg-card px-3 py-2 text-xs"
+      class="mx-auto mb-3 flex w-full max-w-4xl flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-border bg-card px-3 py-2 text-xs"
       :title="contextTitle"
     >
       <template v-if="contextError && !contextMeter">
@@ -1869,7 +1876,7 @@ onUnmounted(() => {
     <div
       v-if="errorBanner"
       role="alert"
-      class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive"
+      class="mx-auto mb-3 flex w-full max-w-4xl flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive"
     >
       <span class="min-w-0 break-all">{{ errorBanner }}</span>
       <Button variant="outline" size="sm" @click="retry"><Icon name="refresh" />重试</Button>
@@ -1878,7 +1885,7 @@ onUnmounted(() => {
     <section
       :ref="setPanelEl"
       :style="panelStyle"
-      class="flex min-h-0 flex-col overflow-hidden rounded-xl border border-border bg-card"
+      class="mx-auto flex min-h-0 w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-border bg-card"
     >
       <div
         :ref="setScrollEl"

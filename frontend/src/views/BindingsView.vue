@@ -305,7 +305,8 @@ onMounted(loadAll)
       <Button variant="outline" size="sm" :disabled="loading" @click="loadAll">
         <Icon name="refresh" />刷新
       </Button>
-      <Button size="sm" :disabled="saving || !dirty" @click="save">
+      <Button v-if="config && dirty" variant="ghost" size="sm" :disabled="loading || saving" @click="loadConfig">放弃改动</Button>
+      <Button size="sm" :disabled="loading || saving || !config || !dirty" @click="save">
         <Icon name="check" />{{ saving ? '保存中…' : '保存配置' }}
       </Button>
     </template>
@@ -419,12 +420,6 @@ onMounted(loadAll)
               </div>
             </div>
           </CardContent>
-          <CardFooter class="justify-end">
-            <Button variant="ghost" size="sm" :disabled="saving" @click="loadConfig">放弃改动</Button>
-            <Button size="sm" :disabled="saving || !dirty" @click="save">
-              <Icon name="check" />{{ saving ? '保存中…' : '保存配置' }}
-            </Button>
-          </CardFooter>
         </Card>
 
         <Card>

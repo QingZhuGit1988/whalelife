@@ -23,6 +23,7 @@ import Select from '@/components/ui/Select.vue'
 import Switch from '@/components/ui/Switch.vue'
 import Textarea from '@/components/ui/Textarea.vue'
 import { api, post } from '@/lib/api'
+import { navigate } from '@/lib/router'
 import {
   MODEL_TYPES,
   PROTOCOLS,
@@ -90,6 +91,8 @@ const saving = ref(false)
 const error = ref('')
 const notice = ref('')
 const modelFilter = ref('')
+const purposeFilter = ref('')
+const refreshBlocked = ref(false)
 
 let loadSeq = 0
 let keySeq = 0
@@ -233,16 +236,40 @@ function canonicalState() {
 }
 
 const dirty = computed(() => !!config.value && canonicalState() !== baseline.value)
+// 无效的 JSON 或数字还没写入模型对象。跳转和刷新也不能静默丢掉这些输入。
+const hasDraft = computed(() => dirty.value || !!(modelParamsError.value || modelDimensionsError.value || modelContextError.value))
+watch(hasDraft, (pending) => {
+  if (!pending) refreshBlocked.value = false
+})
+
+// 用途数只统计所选连接中的模型。正在编辑的卡片保留在界面上，不改变筛选统计。
+const purposeOptions = computed(() => {
+  const counts = new Map<string, number>()
+  let total = 0
+  for (const model of models.value) {
+    if (modelFilter.value && model.provider !== modelFilter.value) continue
+    total++
+    counts.set(model.type, (counts.get(model.type) ?? 0) + 1)
+  }
+  return [
+    { value: '', label: '全部', count: total },
+    ...MODEL_TYPES.map((type) => ({ value: type, label: typeLabels[type], count: counts.get(type) ?? 0 })),
+  ]
+})
 const filteredModels = computed(() => {
-  const filter = modelFilter.value
-  if (!filter) return models.value
-  const editing = editingModelKey.value
-  return models.value.filter((model) => model.provider === filter || model.uiKey === editing)
+  const provider = modelFilter.value
+  const purpose = purposeFilter.value
+  if (!provider && !purpose) return models.value
+  return models.value.filter((model) =>
+    model.uiKey === editingModelKey.value ||
+    ((!provider || model.provider === provider) && (!purpose || model.type === purpose))
+  )
 })
-const revisionShort = computed(() => {
-  const revision = config.value?.revision ?? ''
-  return revision ? revision.slice(0, 12) : '—'
-})
+
+function clearFilters() {
+  modelFilter.value = ''
+  purposeFilter.value = ''
+}
 
 function clearProviderEditorState() {
   editingProviderKey.value = ''
@@ -274,7 +301,7 @@ function applySnapshot(data: ConfigSnapshot) {
   bindings.value = { ...(data?.bindings ?? {}) }
   personaModels.value = personaDraft(data)
   baseline.value = canonicalState()
-  modelFilter.value = ''
+  clearFilters()
   providerErrors.value = {}
   modelFormErrors.value = {}
   deleteProviderKey.value = ''
@@ -287,6 +314,7 @@ function applySnapshot(data: ConfigSnapshot) {
 
 async function load() {
   const seq = ++loadSeq
+  refreshBlocked.value = false
   resetModelList()
   loading.value = true
   error.value = ''
@@ -317,6 +345,17 @@ async function load() {
     if (seq === loadSeq) loading.value = false
   }
 }
+
+function refresh() {
+  if (loading.value || saving.value) return
+  if (hasDraft.value) {
+    refreshBlocked.value = true
+    return
+  }
+  void load()
+}
+
+defineExpose({ refresh })
 
 async function discard() {
   if (saving.value) return
@@ -489,7 +528,7 @@ function purposeWarning(model: ModelRow) {
 }
 
 const hiddenSettingChanges = computed(() => {
-  if (!modelFilter.value) return 0
+  if (!modelFilter.value && !purposeFilter.value) return 0
   const visible = new Set(filteredModels.value)
   return models.value.filter((model) =>
     !visible.has(model) && (purposeWarning(model) || (model.type === 'chat' && willClearReasoning(model)))
@@ -894,14 +933,12 @@ function applyPresetAsNewDraft(key: string) {
 
 // 内置模板新建：与插件预设共用同一套草稿流程，只是来源换成主干内置模板。
 function templateLabel(template: ProviderTemplate) {
+  if (template.types.length === MODEL_TYPES.length) return template.label
   const typesText = template.types.map((type) => typeLabels[type] ?? type).join('/')
   return template.label + (typesText ? '（' + typesText + '）' : '')
 }
 
-const templateOptions = [
-  { value: '', label: '从模板新建连接…' },
-  ...PROVIDER_TEMPLATES.map((template) => ({ value: template.id, label: templateLabel(template) })),
-]
+const templateOptions = PROVIDER_TEMPLATES.map((template) => ({ value: template.id, label: templateLabel(template) }))
 
 function applyTemplateAsNewDraft(id: string) {
   selectedTemplateId.value = id
@@ -966,7 +1003,7 @@ function applyTemplateAsNewDraft(id: string) {
 function addModel() {
   if (saving.value) return
   if (!providers.value.length) {
-    error.value = '请先新增一个模型连接，再添加模型。'
+    error.value = '请先添加服务商连接，再添加模型。'
     return
   }
   const preferred =
@@ -993,6 +1030,9 @@ function addModel() {
 }
 
 function openModelEditor(model: ModelRow, removeOnCancel: boolean) {
+  // 新增或校验失败时，收起编辑器后也应能找到刚处理的模型。
+  if (modelFilter.value && modelFilter.value !== model.provider) modelFilter.value = ''
+  if (purposeFilter.value && purposeFilter.value !== model.type) purposeFilter.value = ''
   editingModelKey.value = model.uiKey
   editingModelSnapshot.value = cloneModelRow(model)
   editingModelRemoveOnCancel.value = removeOnCancel
@@ -1058,7 +1098,7 @@ function confirmDeleteModel(model: ModelRow) {
   if (editingModelKey.value === key) closeModelEditor()
   deleteModelKey.value = ''
   notice.value = model.saved
-    ? '已移除模型并清空相关绑定引用，保存配置后生效。'
+    ? '已移除模型，保存配置后将取消相关的默认模型和人格模型设置。'
     : '已移除未保存的模型草稿。'
 }
 
@@ -1090,6 +1130,7 @@ function setModelProvider(model: ModelRow, value: string) {
 function setModelType(model: ModelRow, value: string) {
   if (model.type === value) return
   model.type = value
+  if (purposeFilter.value && purposeFilter.value !== value) purposeFilter.value = ''
   model.purposeEdited = true
   delete modelFormErrors.value[model.uiKey]
 }
@@ -1257,7 +1298,7 @@ function applyCompatResult(model: ModelRow, result: CompatResult) {
   })
   result.applied = true
   delete modelFormErrors.value[model.uiKey]
-  notice.value = '已将兼容性探测结果写入当前模型草稿，请点击「保存配置」落盘生效。'
+  notice.value = '已将兼容性探测结果填入当前模型草稿，点击「保存配置」后生效。'
 }
 
 function clearModelCompatibility(model: ModelRow) {
@@ -1515,7 +1556,7 @@ async function probeCompatibility(model: ModelRow) {
         ...(compatibility.request_field ? { request_field: compatibility.request_field } : {}),
       })
       result.applied = true
-      notice.value = '兼容性探测通过，已自动填入当前模型草稿，请点击「保存配置」落盘。'
+      notice.value = '兼容性探测通过，已自动填入当前模型草稿，点击「保存配置」后生效。'
     }
     compatResults.value[key] = result
   } catch (caught: any) {
@@ -1612,37 +1653,44 @@ onMounted(load)
   <PageHeader
     eyebrow="工作空间"
     title="模型服务"
-    description="统一维护模型连接、模型条目与密钥；密钥只保存在主干，浏览器只读取是否已保存。"
+    description="第 1 步添加服务商，第 2 步选择模型。API 密钥只保存在运行 WhaleLife 的主机上。"
   >
     <template #actions>
-      <Badge v-if="dirty" variant="warning">有未保存改动</Badge>
-      <Badge variant="secondary" class="font-mono tabular-nums" :title="config?.revision ?? ''">
-        revision {{ revisionShort }}
-      </Badge>
-      <Button variant="outline" size="sm" :disabled="loading || saving" @click="load">
-        <Icon name="refresh" />刷新
+      <span v-if="hasDraft" class="text-xs text-muted-foreground">请先保存或取消改动</span>
+      <Button
+        variant="outline"
+        size="sm"
+        :disabled="loading || saving || hasDraft"
+        @click="navigate('bindings')"
+      >
+        前往使用配置<Icon name="chevron-down" class="-rotate-90" />
       </Button>
     </template>
   </PageHeader>
 
   <Alert v-if="error" tone="danger" role="alert" class="mb-4 break-all">{{ error }}</Alert>
   <Alert v-if="notice" tone="success" role="status" class="mb-4 break-all">{{ notice }}</Alert>
+  <Alert v-if="refreshBlocked && hasDraft" tone="warning" class="mb-4">
+    模型服务有未保存的输入，已保留当前内容。请先保存或取消改动，再刷新。
+  </Alert>
 
-  <div v-if="loading && !config" class="text-sm text-muted-foreground">正在读取模型配置…</div>
+  <div v-if="loading" class="mb-4 text-sm text-muted-foreground">正在读取模型配置…</div>
 
-  <template v-else-if="config">
-    <section class="@container">
+  <template v-if="config">
+    <section class="@container" :inert="loading">
       <div class="mb-3 flex flex-wrap items-end justify-between gap-3">
         <div class="min-w-0">
-          <h2 class="text-lg font-semibold leading-snug tracking-tight">模型连接</h2>
-          <p class="mt-0.5 text-xs leading-normal text-muted-foreground">
-            连接描述服务地址、协议与密钥；删除连接前需先移除引用它的模型。
+          <h2 class="text-base font-semibold leading-snug">1. 服务商连接</h2>
+          <p class="mt-1 text-xs leading-relaxed text-muted-foreground">
+            填写服务商的 API 地址和密钥，多个模型可以共用一个连接。
           </p>
         </div>
         <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div class="w-full sm:w-56">
+          <div class="w-full sm:w-72">
             <Select
               aria-label="从模板新建连接"
+              placeholder="从模板新建连接…"
+              content-class="min-w-[min(19rem,calc(100vw-1rem))] max-h-[var(--reka-select-content-available-height)]"
               :model-value="selectedTemplateId"
               :disabled="saving || loading"
               @update:model-value="applyTemplateAsNewDraft"
@@ -1658,7 +1706,7 @@ onMounted(load)
               :options="newPresetOptions"
             />
           </div>
-          <Button size="sm" variant="outline" :disabled="saving || loading" @click="addProvider">
+          <Button :disabled="saving || loading" class="dark:text-background" @click="addProvider">
             <Icon name="plus" />新增连接
           </Button>
         </div>
@@ -1916,36 +1964,28 @@ onMounted(load)
       </div>
 
       <Card v-else>
-        <CardContent class="flex flex-col items-center gap-2 py-12 text-center">
-          <span class="grid size-11 place-items-center rounded-lg bg-muted text-muted-foreground">
-            <Icon name="cube" class="size-5" />
+        <CardContent class="flex flex-col items-center gap-2 py-7 text-center">
+          <span class="mb-1 grid size-10 place-items-center rounded-xl bg-primary-soft text-accent-foreground">
+            <Icon name="sliders" class="size-5" />
           </span>
-          <p class="text-sm font-semibold">还没有模型连接</p>
-          <p class="max-w-[40ch] text-xs leading-relaxed text-muted-foreground">
-            新增一个连接并填写 API 地址与密钥后，就可以添加模型、获取模型列表并测试连通性。
+          <p class="text-sm font-semibold">还没有服务商连接</p>
+          <p class="text-balance text-xs leading-relaxed text-muted-foreground">
+            选择模板快速填入地址，或点击「新增连接」手动填写。
           </p>
-          <Button
-            size="sm"
-            class="mt-1"
-            :disabled="saving || loading"
-            @click="addProvider"
-          >
-            <Icon name="plus" />新增连接
-          </Button>
         </CardContent>
       </Card>
     </section>
 
-    <section class="@container mt-6">
+    <section class="@container mt-7" :inert="loading">
       <div class="mb-3 flex flex-wrap items-end justify-between gap-3">
         <div class="min-w-0">
-          <h2 class="text-lg font-semibold leading-snug tracking-tight">模型条目</h2>
-          <p class="mt-0.5 text-xs leading-normal text-muted-foreground">
-            每条模型引用一个连接；删除已保存的模型会同步清空用途绑定与人格覆盖中的引用。
+          <h2 class="text-base font-semibold leading-snug">2. 模型列表</h2>
+          <p class="mt-1 text-xs leading-relaxed text-muted-foreground">
+            从服务商选择模型并测试连接，保存后到「使用配置」指定默认对话模型。
           </p>
         </div>
         <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div class="w-full sm:w-60">
+          <div class="w-full sm:w-72">
             <Select
               v-model="modelFilter"
               aria-label="按连接筛选"
@@ -1954,13 +1994,34 @@ onMounted(load)
             />
           </div>
           <Button
-            size="sm"
+            class="dark:text-background"
             :disabled="saving || loading || !providers.length"
             @click="addModel"
           >
             <Icon name="plus" />新增模型
           </Button>
         </div>
+      </div>
+
+      <div
+        v-if="models.length"
+        role="group"
+        aria-label="按用途筛选"
+        class="mb-3 flex flex-wrap gap-1.5"
+      >
+        <button
+          v-for="option in purposeOptions"
+          :key="option.value"
+          type="button"
+          :data-value="option.value"
+          :aria-pressed="purposeFilter === option.value"
+          :disabled="saving || loading"
+          class="flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed"
+          :class="purposeFilter === option.value ? 'bg-primary-soft text-accent-foreground' : 'text-muted-foreground hover:bg-card hover:text-foreground'"
+          @click="purposeFilter = option.value"
+        >
+          {{ option.label }}<span class="tabular-nums">{{ option.count }}</span>
+        </button>
       </div>
 
       <div
@@ -2032,7 +2093,7 @@ onMounted(load)
                   label="所属连接"
                   required
                   :for="'model-provider-' + model.uiKey"
-                  :hint="providers.length ? '模型必须引用一个已启用的连接。' : '请先新增模型连接。'"
+                  :hint="providers.length ? '请选择已启用的服务商连接。' : '请先添加服务商连接。'"
                 >
                   <Select
                     :id="'model-provider-' + model.uiKey"
@@ -2477,50 +2538,36 @@ onMounted(load)
       </div>
 
       <Card v-else>
-        <CardContent class="flex flex-col items-center gap-2 py-12 text-center">
-          <span class="grid size-11 place-items-center rounded-lg bg-muted text-muted-foreground">
+        <CardContent class="flex flex-col items-center gap-2 py-7 text-center">
+          <span class="mb-1 grid size-10 place-items-center rounded-xl bg-primary-soft text-accent-foreground">
             <Icon name="cube" class="size-5" />
           </span>
           <p class="text-sm font-semibold">
-            {{ models.length ? "该连接下没有模型条目" : "还没有模型条目" }}
+            {{ models.length ? "没有符合筛选条件的模型" : "还没有添加模型" }}
           </p>
-          <p class="max-w-[40ch] text-xs leading-relaxed text-muted-foreground">
-            {{
-              !providers.length
-                ? "请先在上方新增模型连接，再添加模型并测试连通性。"
-                : models.length
-                  ? "切换到「全部连接」查看其他模型，或为当前连接新增模型。"
-                  : "添加模型后可以获取模型列表、测试连通性并探测兼容性。"
-            }}
+          <p v-if="!models.length" class="text-balance text-xs leading-relaxed text-muted-foreground">
+            {{ providers.length ? "点击「新增模型」，选择服务商和模型用途。" : "先添加服务商连接，再选择要使用的模型。" }}
           </p>
           <Button
-            v-if="models.length && modelFilter"
+            v-else
             variant="outline"
             size="sm"
             class="mt-1"
-            @click="modelFilter = ''"
+            @click="clearFilters"
           >查看全部模型</Button>
-          <Button
-            v-else-if="providers.length"
-            size="sm"
-            class="mt-1"
-            :disabled="saving || loading"
-            @click="addModel"
-          >
-            <Icon name="plus" />新增模型
-          </Button>
         </CardContent>
       </Card>
     </section>
 
     <div
+      v-if="dirty"
       class="sticky bottom-0 z-10 mt-6 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-border bg-card/95 px-4 py-3 backdrop-blur"
     >
       <Alert v-if="hiddenSettingChanges" tone="warning" class="w-full break-all">
-        保存时将清除 {{ hiddenSettingChanges }} 个未显示模型的不兼容设置，切回「全部连接」可核对详情。
+        保存时将清除 {{ hiddenSettingChanges }} 个未显示模型的不兼容设置，请清除筛选后核对。
       </Alert>
       <div class="mr-auto flex min-w-0 flex-wrap items-center gap-2">
-        <Badge v-if="dirty" variant="warning">有未保存改动</Badge>
+        <Badge variant="warning">有未保存改动</Badge>
         <span class="min-w-0 text-[11px] leading-normal text-muted-foreground">
           保存后新配置将用于下一次请求。
         </span>
@@ -2531,7 +2578,7 @@ onMounted(load)
         :disabled="saving || loading || !dirty"
         @click="discard"
       >放弃改动</Button>
-      <Button size="sm" :disabled="saving || loading || !dirty" @click="save">
+      <Button size="sm" class="dark:text-background" :disabled="saving || loading || !dirty" @click="save">
         <Icon name="check" />{{ saving ? "保存中…" : "保存配置" }}
       </Button>
     </div>

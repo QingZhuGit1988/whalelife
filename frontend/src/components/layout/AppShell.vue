@@ -4,7 +4,7 @@
   Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
 -->
 <script setup vapor lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref, useTemplateRef } from 'vue'
 import AppSidebar from './AppSidebar.vue'
 import AppTopbar from './AppTopbar.vue'
 import OverviewView from '@/views/OverviewView.vue'
@@ -29,6 +29,16 @@ const emit = defineEmits<{ (event: "refresh"): void }>()
 
 // 规范 5.1：移动端侧边栏转为抽屉，由 topbar 的汉堡按钮控制。
 const sidebarOpen = ref(false)
+const modelsPage = useTemplateRef<{ refresh(): void }>('modelsPage')
+const pluginsPage = useTemplateRef<{ refresh(): void }>('pluginsPage')
+
+// 手动刷新也重读当前页面的专用数据。保存后的 status 通知只刷新全局状态。
+function refreshCurrentPage() {
+  emit('refresh')
+  modelsPage.value?.refresh()
+  pluginsPage.value?.refresh()
+}
+
 let stopRouter = () => {}
 
 onMounted(() => {
@@ -45,16 +55,16 @@ onUnmounted(() => stopRouter())
         :status="status"
         :degraded="degraded"
         @toggle-sidebar="sidebarOpen = !sidebarOpen"
-        @refresh="emit('refresh')"
+        @refresh="refreshCurrentPage"
       />
-      <main id="content" tabindex="-1" class="mx-auto w-full max-w-[1440px] flex-1 p-4 lg:p-6 xl:p-8">
+      <main id="content" tabindex="-1" class="console-container flex-1 py-4 lg:py-6 xl:py-8">
         <OverviewView v-if="route.id === 'overview'" :status="status" />
-        <ModelServicesView v-else-if="route.id === 'models'" @refresh="emit('refresh')" />
+        <ModelServicesView v-else-if="route.id === 'models'" ref="modelsPage" @refresh="emit('refresh')" />
         <BindingsView v-else-if="route.id === 'bindings'" :status="status" @refresh="emit('refresh')" />
         <PersonasView v-else-if="route.id === 'personas'" @refresh="emit('refresh')" />
         <MemoryView v-else-if="route.id === 'memory'" />
         <ChatView v-else-if="route.id === 'chat'" :status="status" />
-        <PluginsView v-else-if="route.id === 'plugins'" :status="status" @refresh="emit('refresh')" />
+        <PluginsView v-else-if="route.id === 'plugins'" ref="pluginsPage" :status="status" @refresh="emit('refresh')" />
         <LogsView v-else-if="route.id === 'logs'" />
         <PluginStoreView v-else-if="route.id === 'store'" @refresh="emit('refresh')" />
         <SystemSettingsView v-else-if="route.id === 'system'" @refresh="emit('refresh')" />

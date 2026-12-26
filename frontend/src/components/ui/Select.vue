@@ -18,6 +18,8 @@ const props = defineProps<{
   modelValue?: string
   disabled?: boolean
   class?: string
+  placeholder?: string
+  contentClass?: string
   options: readonly { value: string; label: string; detail?: string; disabled?: boolean }[]
 }>()
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
@@ -27,7 +29,7 @@ const items = computed(() => props.options.map((item, index) => ({
   ...item, key: index + ':' + item.value,
 })))
 const selected = computed(() => items.value.find((item) => item.value === (props.modelValue ?? '')))
-const title = computed(() => [selected.value?.label, selected.value?.detail].filter(Boolean).join(' · '))
+const title = computed(() => [selected.value?.label, selected.value?.detail].filter(Boolean).join(' · ') || props.placeholder || '')
 function choose(key: string) {
   const item = items.value.find((entry) => entry.key === key)
   if (!props.disabled && item && !item.disabled && item.value !== props.modelValue) {
@@ -63,7 +65,7 @@ onMounted(() => {
     >
       <SelectValue class="flex min-w-0 flex-1 items-center gap-2">
         <span ref="label" class="min-w-0 truncate" :class="{ 'max-w-2/3 shrink-0': selected?.detail }">
-          {{ selected?.label || modelValue || '暂无选项' }}
+          {{ selected?.label || modelValue || placeholder || '暂无选项' }}
         </span>
         <span v-if="selected?.detail" class="min-w-0 truncate text-xs text-muted-foreground">{{ selected.detail }}</span>
       </SelectValue>
@@ -76,7 +78,7 @@ onMounted(() => {
         @escape-key-down.prevent="open = false"
         :side-offset="5"
         :collision-padding="8"
-        class="z-50 max-h-[min(20rem,var(--reka-select-content-available-height))] w-[var(--reka-select-trigger-width)] min-w-[min(14rem,calc(100vw-1rem))] max-w-[calc(100vw-1rem)] overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-lg"
+        :class="cn('z-50 max-h-[min(20rem,var(--reka-select-content-available-height))] w-[var(--reka-select-trigger-width)] min-w-[min(14rem,calc(100vw-1rem))] max-w-[calc(100vw-1rem)] overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-lg', contentClass)"
       >
         <SelectViewport class="min-h-0 p-1">
           <SelectItem

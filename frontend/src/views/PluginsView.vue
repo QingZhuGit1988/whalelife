@@ -39,6 +39,7 @@ import {
   type MarketPermissionView,
 } from '@/lib/marketplace'
 import { navigate, navigateHash } from '@/lib/router'
+import { pageHash, primaryPluginPage, type PluginPageEntry } from '@/lib/plugin-pages'
 import PluginTimeoutsDialog from '@/components/PluginTimeoutsDialog.vue'
 import PluginHibernationDialog from '@/components/PluginHibernationDialog.vue'
 import PackageProgressBar from '@/components/PackageProgressBar.vue'
@@ -57,15 +58,6 @@ type CommunityPlanEntry = {
   version?: string
   installedVersion?: string
   repository?: string
-}
-
-type PluginPageEntry = {
-  owner: string
-  path: string
-  title?: string
-  name?: string
-  settings?: boolean
-  navigation?: boolean
 }
 
 type PluginGroup = {
@@ -165,19 +157,8 @@ const activePluginIds = computed(() =>
   new Set(plugins.value.filter((plugin) => plugin?.status === "active").map((plugin) => String(plugin.id))),
 )
 
-function pagesForPlugin(pluginId: string): PluginPageEntry[] {
-  return pages.value.filter((page) => page?.owner === pluginId && typeof page?.path === "string" && page.path.startsWith("/plugins/"))
-}
-
 function primaryPageForPlugin(plugin: any): PluginPageEntry | null {
-  if (!plugin?.id) return null
-  const own = pagesForPlugin(String(plugin.id))
-  if (!own.length) return null
-  return own.find((page) => page.settings) ?? own.find((page) => page.navigation) ?? own[0] ?? null
-}
-
-function pageHash(path: string): string {
-  return "#extension:" + encodeURIComponent(path)
+  return primaryPluginPage(pages.value, plugin?.id)
 }
 
 function pluginHashLink(id: string): string {
@@ -530,6 +511,8 @@ onMounted(() => {
   void refreshHibernationState()
 })
 
+defineExpose({ refresh: refreshHibernationState })
+
 function pluginBadgeLabel(plugin: any) {
   return hibernationStateLabel(hibernationPluginOf(plugin.id), label(plugin))
 }
@@ -548,13 +531,12 @@ function pluginMemoryText(id: string) {
   <PageHeader
     eyebrow="管理"
     title="插件管理"
-    description="每个插件在独立子进程中运行；停用或故障只切割自身，不影响核心聊天与记忆。"
+    description="查看插件的运行状态，管理插件设置与权限。"
   >
     <template #actions>
       <Badge variant="secondary">
         <span class="tabular-nums">{{ plugins.length }}</span> 个插件
       </Badge>
-      <Button variant="outline" size="sm" @click="emit('refresh'); void refreshHibernationState()"><Icon name="refresh" />刷新</Button>
       <PluginHibernationDialog :status="status" @saved="emit('refresh'); void refreshHibernationState()" />
       <Button
         id="plugin-timeouts-open"
@@ -574,21 +556,22 @@ function pluginMemoryText(id: string) {
 
   <section class="@container mb-6">
     <Card>
-      <CardHeader>
+      <CardHeader class="pb-5">
         <div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
-          <div class="min-w-0">
+          <div class="grid min-w-0 gap-1">
             <CardTitle>AI 商店权限</CardTitle>
             <CardDescription>
-              按申请插件分别设置自主安装与自主更新授权；默认每次确认。AI 商店的申请在这里查看并处理，手动插件商店保持不变。
+              查看插件发起的安装和更新申请。默认每次都需你确认，也可以单独为插件授权。
             </CardDescription>
           </div>
           <Button
             variant="outline"
             size="sm"
             :aria-expanded="marketOpen"
+            :aria-label="marketOpen ? '收起权限面板' : '查看申请与授权（AI 商店权限）'"
             @click="toggleMarketplace"
           >
-            <Icon name="lock" />{{ marketOpen ? '收起权限面板' : 'AI 商店权限' }}
+            <Icon name="lock" />{{ marketOpen ? '收起权限面板' : '查看申请与授权' }}
             <span
               v-if="marketView?.requests?.filter((item) => marketRequestPending(item)).length"
               class="ml-1 rounded-full bg-destructive px-1.5 text-[11px] leading-4 text-white tabular-nums"
@@ -912,31 +895,35 @@ function pluginMemoryText(id: string) {
     <Card>
       <CardHeader>
         <CardTitle>插件页面</CardTitle>
-        <CardDescription>插件经 ctx.web.page 注册的页面，以 iframe 挂载在控制台内，点击可直接打开。</CardDescription>
+        <CardDescription>打开插件提供的设置或工具页面。</CardDescription>
       </CardHeader>
       <CardContent>
         <p v-if="!pages.length" class="text-xs text-muted-foreground">没有注册任何插件页面。</p>
-        <ul v-else class="divide-y divide-border">
+        <ul v-else class="grid gap-3 @2xl:grid-cols-2 @5xl:grid-cols-3">
           <li
             v-for="page in pages"
             :key="page.path"
-            class="py-1.5 first:pt-0 last:pb-0"
+            class="min-w-0"
           >
             <a
               :href="pageHash(page.path)"
-              class="flex min-w-0 items-center justify-between gap-3 rounded-lg px-2 py-2 transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              :title="page.path"
+              class="flex h-full min-w-0 items-center gap-3 rounded-xl border border-border p-3 transition-colors hover:border-primary/30 hover:bg-accent/60"
               @click.prevent="openPage(page.path)"
             >
-              <div class="min-w-0">
-                <p class="text-[13px] font-medium text-foreground [overflow-wrap:anywhere]">{{ page.title || page.name || page.path }}</p>
-                <p class="break-all font-mono text-[11px] text-muted-foreground">{{ page.path }}</p>
+              <span class="grid size-9 shrink-0 place-items-center rounded-lg bg-primary-soft text-accent-foreground">
+                <Icon :name="page.settings ? 'sliders' : 'grid'" />
+              </span>
+              <div class="min-w-0 flex-1">
+                <p class="truncate text-[13px] font-medium">{{ page.title || page.name || page.owner }}</p>
+                <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                  <Badge v-if="page.settings" variant="secondary">设置</Badge>
+                  <Badge v-if="page.navigation" variant="outline">导航</Badge>
+                  <Badge v-if="!activePluginIds.has(page.owner)" variant="outline">未运行</Badge>
+                  <span class="min-w-0 truncate text-xs text-muted-foreground">{{ page.owner }}</span>
+                </div>
               </div>
-              <div class="flex shrink-0 items-center gap-1.5">
-                <Badge v-if="page.settings" variant="secondary">设置</Badge>
-                <Badge v-if="page.navigation" variant="outline">导航</Badge>
-                <Badge v-if="!activePluginIds.has(page.owner)" variant="outline">未运行</Badge>
-                <Icon name="chevron-down" class="size-4 -rotate-90 text-muted-foreground" />
-              </div>
+              <Icon name="chevron-down" class="-rotate-90 text-muted-foreground" />
             </a>
           </li>
         </ul>

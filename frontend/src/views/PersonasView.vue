@@ -1919,7 +1919,7 @@ onMounted(async () => {
   </Card>
 
   <div class="@container">
-    <section class="grid grid-cols-1 gap-6 @3xl:grid-cols-[260px_minmax(0,1fr)]" aria-label="人格列表与编辑">
+    <section class="grid grid-cols-1 gap-6 @3xl:grid-cols-[minmax(260px,30%)_minmax(0,1fr)]" aria-label="人格列表与编辑">
       <Card class="self-start">
         <CardHeader>
           <CardTitle>全部人格</CardTitle>
@@ -2050,7 +2050,7 @@ onMounted(async () => {
             <Button
               variant="ghost"
               size="sm"
-              class="text-destructive hover:text-destructive"
+              class="text-destructive hover:text-destructive dark:text-rose-300 dark:hover:text-rose-200 dark:disabled:opacity-75"
               :disabled="saving || targetDeleting || dirty || !promptReady || selected.id === activePersona || personas.length <= 1"
               @click="requestDeleteSelected"
             >

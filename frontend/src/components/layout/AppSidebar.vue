@@ -16,8 +16,8 @@ const emit = defineEmits<{ (event: "close"): void }>()
 // 规范 4.1：桌面固定 w-[232px]，平板收窄，移动端整块抽屉。
 const asideClass = computed(() =>
   cn(
-    'fixed inset-y-0 left-0 z-40 flex w-[232px] flex-col border-r border-border bg-sidebar py-5 transition-transform duration-200 md:w-[208px] lg:w-[232px] lg:translate-x-0',
-    props.open ? 'translate-x-0' : '-translate-x-full',
+    'fixed inset-y-0 left-0 z-40 flex w-[232px] flex-col border-r border-border bg-sidebar py-5 max-lg:transition-transform max-lg:duration-200 md:max-lg:w-[208px]',
+    !props.open && 'max-lg:-translate-x-full',
   ),
 )
 
@@ -25,7 +25,7 @@ function navClass(active: boolean) {
   return cn(
     'relative flex min-w-0 items-center gap-3 rounded-[10px] px-3 py-2 text-[13px] leading-5 transition-colors focus-visible:outline-ring/65',
     active
-      ? 'bg-primary-soft font-semibold text-accent-foreground before:absolute before:-left-4 before:h-4 before:w-[3px] before:rounded-r-full before:bg-current'
+      ? 'bg-primary-soft font-semibold text-accent-foreground'
       : 'text-muted-foreground hover:bg-muted hover:text-foreground',
   )
 }

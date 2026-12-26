@@ -14,6 +14,23 @@ const templates = await import(new URL("../frontend/src/lib/provider-templates.t
 const settingsSync = await import(new URL("../frontend/src/lib/settings-sync.ts", import.meta.url).href);
 const sessionInit = await import(new URL("../frontend/src/lib/legacy-session.ts", import.meta.url).href);
 
+test("概览和插件管理按所属插件选择同一入口，设置优先，其次导航，保留嵌套路径", async () => {
+  const { primaryPluginPage, pageHash } = await import(new URL("../frontend/src/lib/plugin-pages.ts", import.meta.url).href);
+  const pages = [
+    { owner: "sample/child", path: "/plugins/sample/child/settings", settings: true },
+    { owner: "sample", path: "https://unused.invalid", settings: true },
+    { owner: "sample", path: "/plugins/sample/report" },
+    { owner: "sample", path: "/plugins/sample/page", navigation: true },
+    { owner: "sample", path: "/plugins/sample/settings", settings: true },
+  ];
+  assert.equal(primaryPluginPage(pages, "sample"), pages[4]);
+  assert.equal(primaryPluginPage(pages.slice(0, 4), "sample"), pages[3]);
+  assert.equal(primaryPluginPage(pages.slice(0, 3), "sample"), pages[2]);
+  assert.equal(primaryPluginPage(pages.slice(0, 2), "sample"), null);
+  assert.equal(primaryPluginPage(pages, "unknown"), null);
+  assert.equal(pageHash(primaryPluginPage(pages, "sample/child").path), "#extension:%2Fplugins%2Fsample%2Fchild%2Fsettings");
+});
+
 test("新版下拉菜单去除重复名称，保留同名选项的 ID、停用标识和真实空值", async () => {
   const { namedOptions, modelSelectOptions } = await import(new URL("../frontend/src/lib/select-options.ts", import.meta.url).href);
   assert.deepEqual(namedOptions([{ id: "id", name: "id" }, { id: "two", name: "会话" }]), [

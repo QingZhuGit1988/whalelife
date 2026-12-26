@@ -224,9 +224,17 @@ export function bindBindings(app) {
   const sessionSelect = document.querySelector("#active-session");
   const applySession = document.querySelector("#apply-session");
   if (sessionSelect && applySession) {
+    if (app.sessionFollowPaused) {
+      // 原会话若已删除，不要默认选中列表中的另一个会话。
+      sessionSelect.value = app.state.session;
+      document.querySelector("#session-switch-error").textContent = sessionSelect.value
+        ? "有未发图片，当前窗口仍停在原会话。点击「切换会话」切回原会话后即可继续发送。"
+        : "原会话已不在列表中。请先处理未发图片，再选择其他会话。";
+      applySession.disabled = app.state.chatBusy || !sessionSelect.value;
+    }
     sessionSelect.onchange = () => {
       app.bindingsDirty = true;
-      applySession.disabled = app.state.chatBusy || !sessionSelect.value || sessionSelect.value === app.state.session;
+      applySession.disabled = app.state.chatBusy || !sessionSelect.value || (sessionSelect.value === app.state.session && !app.sessionFollowPaused);
     };
     applySession.onclick = async () => {
       if (applySession.disabled) return;

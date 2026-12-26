@@ -336,6 +336,28 @@ test("current session changes only after explicit apply; rejected switches keep 
   assert.doesNotMatch(renderBindings(app), /name="timezone"|id="timezone-options"/);
 });
 
+test("暂停自动跟随时可主动切回原会话，选择本身不提交", async () => {
+  const app = uiFixture();
+  app.state.session = "one";
+  app.sessionFollowPaused = true;
+  const switches: string[] = [];
+  app.toast = () => {};
+  app.useSession = async (id: string) => switches.push(id);
+  await withBindingForm(app, async (_form, _values, nodes) => {
+    const select = nodes["#active-session"], apply = nodes["#apply-session"];
+    assert.match(nodes["#session-switch-error"].textContent, /未发图片/);
+    assert.equal(select.value, "one");
+    assert.equal(apply.disabled, false);
+    select.value = "two";
+    select.onchange();
+    select.value = "one";
+    select.onchange();
+    assert.deepEqual(switches, []);
+    await apply.onclick();
+    assert.deepEqual(switches, ["one"]);
+  });
+});
+
 test("busy chat blocks persona changes even if a disabled selector is bypassed", async () => {
   const app = uiFixture();
   app.state.chatBusy = true;

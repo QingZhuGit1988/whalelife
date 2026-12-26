@@ -156,6 +156,52 @@ const pageOf = (items: unknown[], start: number, total = 41) => ({
   items, start, end: start + items.length, total, hasMore: start > 0,
   positions: items.map((_, i) => start + i),
 });
+
+test("自动同步时保留原会话的未发图片，移除后才能跟随另一窗口", async () => {
+  const storage = new Map<string, string>();
+  const { app, sent } = openPage(storage, {
+    page: url => url === "/api/session/current" ? { id: "B" } : pageOf([], 0, 0),
+  });
+  const notices: string[] = [];
+  app.toast = (message: string) => notices.push(message);
+  app.sessionReady = true;
+  app.state.pendingImages.push(image);
+  await app.syncSession();
+  await app.reconcileSession();
+  assert.equal(app.state.session, "A");
+  assert.equal(app.composerImages()[0], image);
+  assert.equal(app.sessionFollowPaused, true);
+  assert.match(notices.at(-1)!, /未发图片/);
+  app.sendMessage();
+  assert.equal(sent.length, 0);
+  assert.equal(storage.size, 0);
+  app.state.pendingImages.pop();
+  await app.reconcileSession();
+  assert.equal(app.state.session, "B");
+  assert.equal(app.sessionFollowPaused, false);
+  assert.equal(app.composerImages().length, 0);
+  assert.equal(sent.length, 0);
+});
+
+test("跟随请求在途时开始解码也暂停切换，原会话恢复后可以继续", async () => {
+  let current = "B";
+  const { app, sent } = openPage(new Map(), {
+    page: url => url === "/api/session/current" ? { id: current } : pageOf([], 0, 0),
+  });
+  const syncing = app.syncSession({ id: "B" }, { adopt: true });
+  app.state.decodingBySession.A = 1;
+  await syncing;
+  assert.equal(app.state.session, "A");
+  assert.equal(app.sessionFollowPaused, true);
+  app.state.pendingImages.push(image);
+  delete app.state.decodingBySession.A;
+  current = "A";
+  await app.reconcileSession();
+  assert.equal(app.sessionFollowPaused, false);
+  assert.equal(app.composerImages()[0], image);
+  assert.equal(sent.length, 0);
+});
+
 const latest = (start = 1) => pageOf(Array.from({ length: 40 }, (_, i) => ({
   ...delivered, id: "recent" + i, external_message_id: "web_recent" + i,
 })), start, start + 40);

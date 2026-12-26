@@ -2344,6 +2344,10 @@ html:has(#store-drawer[open]) { overflow: hidden; }
 .toast.error {
   background: #a74557;
 }
+/* 对话页的提示避开图片移除键和发送按钮，恢复跟随时也不遮挡输入区。 */
+body:has(#chat-form) .toast {
+  bottom: min(280px, 40vh);
+}
 dialog {
   border: 1px solid var(--line);
   border-radius: 17px;

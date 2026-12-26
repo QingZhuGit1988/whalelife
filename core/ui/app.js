@@ -98,6 +98,7 @@ class ConsoleApp {
   sessionSync = 0;
   sessionReady = false;
   sessionChanging = false;
+  sessionFollowPaused = false;
   pinnedPlugins = readPinnedPlugins();
   state = {
     page: "overview",
@@ -527,6 +528,14 @@ class ConsoleApp {
     }
     if (sequence !== this.sessionSync || this.state.chatBusy) return;
     this.sessionReady = true;
+    // 在真正更换会话前检查，连请求在途时才粘贴的图也要留在原会话。
+    if (this.state.session && this.state.session !== id && (!input || options.adopt) && this.hasUnsentImages()) {
+      this.sessionFollowPaused = true;
+      this.state.sessions = choices.items;
+      this.toast("其他窗口已切换会话。为保留未发图片，已暂停自动切换。请移除图片，或在「使用配置」切回原会话后发送。", true);
+      return;
+    }
+    this.sessionFollowPaused = false;
     if (this.state.session !== id) {
       // 回填或取回的文字也属于原会话。手动切换和跟随其他窗口共用这条路径。
       const drafts = this.chatDrafts ||= new Map();
@@ -1143,6 +1152,7 @@ class ConsoleApp {
    */
   async reconcileSession() {
     if (!this.state.session || this.state.chatBusy || this.sessionChanging) return;
+    const sequence = this.sessionSync;
     let current = null;
     try {
       const value = await api("/api/session/current");
@@ -1150,8 +1160,13 @@ class ConsoleApp {
     } catch {
       return;
     }
-    if (!current || current === this.state.session) return;
+    if (!current || sequence !== this.sessionSync || this.sessionChanging || this.state.chatBusy) return;
+    if (current === this.state.session) {
+      this.sessionFollowPaused = false;
+      return;
+    }
     await this.syncSession({ id: current }, { adopt: true });
+    if (this.state.session !== current) return;
     if (this.state.page === "chat") this.render();
     this.toast("其他窗口已切换会话，这里已跟着换过来");
   }
@@ -1162,7 +1177,7 @@ class ConsoleApp {
       await this.load();
       if (this.state.page === "memory") await loadMemory(this);
       this.render(extensionActiveKey(this.state.status, this.state.page).startsWith("plugin:"));
-      this.toast("状态已刷新");
+      if (!this.sessionFollowPaused) this.toast("状态已刷新");
     } catch (error) {
       this.toast(error.message, true);
     } finally {
@@ -1512,12 +1527,15 @@ class ConsoleApp {
   composerImages() {
     return [...(this.state.pendingImages || [])];
   }
+  hasUnsentImages() {
+    return this.composerImages().length > 0 || this.state.decodingBySession?.[this.state.session] > 0;
+  }
   // 换版会整页跳转。待确认的附件、补充消息和后来写的草稿可能同时丢失，逐项提示。
   switchLoss() {
     const items = [];
     const box = $("chat-input");
     const text = (box && box.value) || this.state.chatDraft || "";
-    if (String(text).trim() || this.composerImages().length ||
+    if (String(text).trim() || this.hasUnsentImages() ||
         (this.chatDrafts && [...this.chatDrafts.values()].some(value => String(value || "").trim()))) {
       items.push("未发送的配文或图片");
     }
@@ -1744,6 +1762,8 @@ class ConsoleApp {
   sendMessage() {
     const text = ($("chat-input")?.value || "").trim();
     const session = this.state.session;
+    if (this.sessionFollowPaused)
+      return this.toast("其他窗口已切换会话，请先到「使用配置」切回原会话，或移除图片后刷新。", true);
     // 图还在解码：这一发既等不到它，换空数组又会把它判死。勘 2026-12-10
     if (this.state.decodingBySession?.[session] > 0) return this.toast("图片还在处理，转完再发", true);
     const images = this.composerImages();
@@ -1863,6 +1883,8 @@ class ConsoleApp {
       button.onclick = () => {
         this.state.pendingImages.splice(Number(button.dataset.drop), 1);
         this.renderPendingImages();
+        if (this.sessionFollowPaused && !this.hasUnsentImages())
+          this.reconcileSession().catch(error => this.toast(error.message, true));
       };
     });
   }

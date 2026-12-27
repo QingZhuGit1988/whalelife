@@ -80,7 +80,7 @@ test("overview saves the startup switch immediately and restores its value after
 
 // Import the browser renderer without a DOM or network so these fixtures can
 // exercise the same filtering and escaping used by the actual settings page.
-const { visibleModels, templatesFor, renderModels, bindModels, syncModelBinding } = await import(
+const { visibleModels, templatesFor, renderModels, bindModels } = await import(
   new URL("../core/ui/models.js", import.meta.url).href
 );
 
@@ -776,12 +776,12 @@ test("the repair dialog escapes legacy names and backend diagnostic text", () =>
 });
 
 async function settingsController(app: any, api: (path: string, next?: any) => Promise<unknown>) {
-  const { renderOverviewSummary } = await import(new URL("../core/ui/views.js", import.meta.url).href);
+  const { renderOverviewSummary, syncBindingEditors } = await import(new URL("../core/ui/views.js", import.meta.url).href);
   const source = await readFile(new URL("../core/ui/app.js", import.meta.url), "utf8");
   const controller = source.slice(source.indexOf("class ConsoleApp {"), source.indexOf("const app = new ConsoleApp();"));
   const notices: string[] = [];
   const prototype = runInNewContext(controller + "\nConsoleApp.prototype", {
-    api, renderOverviewSummary, syncModelBinding, $: () => ({ open: false }), refreshBindingSession: (ui: any) => ui.refreshSessionList(),
+    api, renderOverviewSummary, syncBindingEditors, $: () => ({ open: false }), refreshBindingSession: (ui: any) => ui.refreshSessionList(),
   });
   Object.setPrototypeOf(app, prototype);
   app.authenticated = true;
@@ -923,6 +923,108 @@ for (const isNew of [false, true]) test(
     });
   },
 );
+
+test("保存使用配置只推进同版本人格草稿，保留正文版本、输入和其他窗口的冲突", async () => {
+  const app = appFor(fixture(), "chat");
+  const before = app.state.config;
+  before.personas = [{ id: "a", name: "甲" }, { id: "b", name: "乙" }];
+  before.activePersona = "a";
+  const draft = { name: "甲", model: "", configRevision: before.revision, revision: "file-a", prompt: "还没写完", dirty: true };
+  app.state.personaDrafts = { a: draft, b: { ...draft, configRevision: "stale" } };
+  await settingsController(app, async (_path, input) =>
+    input ? { ...input, revision: input.revision === before.revision ? "confirmed" : "other-save" } : {});
+  const next = structuredClone(before);
+  next.activePersona = "b";
+  await app.saveConfig(next, { bindingsOnly: true });
+  assert.equal(draft.configRevision, "confirmed");
+  assert.equal(draft.revision, "file-a");
+  assert.equal(draft.prompt, "还没写完");
+  assert.equal(app.state.personaDrafts.b.configRevision, "stale");
+  await app.saveConfig({ ...next, revision: "confirmed" });
+  assert.equal(app.state.config.revision, "other-save");
+  assert.equal(draft.configRevision, "confirmed");
+});
+
+for (const alsoBind of [false, true]) test(
+  "渠道思考开关保存后" + (alsoBind ? "再更换绑定" : "直接返回") + "，模型草稿可继续保存",
+  async t => {
+    const { bindBindings } = await import(new URL("../core/ui/views.js", import.meta.url).href);
+    const app = appFor(fixture(), "chat");
+    const original = app.state.config;
+    const toggle: any = { checked: true };
+    const nodes: Record<string, any> = {
+      "#channel-reasoning": toggle, "#channel-reasoning-error": {},
+      "#bindings-form": { querySelector: () => ({}) },
+    };
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, "document", previous);
+      else Reflect.deleteProperty(globalThis, "document");
+    });
+    Object.defineProperty(globalThis, "document", { configurable: true, value: { querySelector: (s: string) => nodes[s] } });
+    t.mock.method(globalThis, "fetch", async (url: string, opts: RequestInit) => {
+      assert.equal(url, "/api/config/channel-reasoning");
+      assert.deepEqual(JSON.parse(String(opts.body)), { revision: original.revision, enabled: true });
+      return Response.json({ ...original, revision: "toggle", channelReasoningVisible: true });
+    });
+    const writes: any[] = [];
+    await settingsController(app, async (_path, input) => {
+      if (!input) return {};
+      writes.push(input);
+      return { ...input, revision: "saved-" + writes.length };
+    });
+    await withFormData(async () => {
+      const { form, draft } = formHarness(app);
+      form.values.set("parametersText", '{"temperature":0.82}');
+      form.oninput();
+      app.state.page = "bindings";
+      bindBindings(app);
+      await toggle.onchange();
+      assert.equal(app.state.config.channelReasoningVisible, true);
+      assert.equal(draft.revision, "toggle");
+      assert.equal(writes.length, 0);
+      if (alsoBind) {
+        const next = app.configDraft();
+        next.bindings.chat = "shared-chat";
+        await app.saveConfig(next, { bindingsOnly: true });
+      }
+      app.state.page = "models";
+      const editor = formHarness(app);
+      assert.equal(editor.draft, draft);
+      assert.equal(draft.parametersText, '{"temperature":0.82}');
+      await editor.form.onsubmit({ preventDefault() {} });
+      const saved = writes.at(-1);
+      assert.equal(saved.revision, alsoBind ? "saved-1" : "toggle");
+      assert.equal(saved.bindings.chat, alsoBind ? "shared-chat" : "deepseek-chat");
+      assert.equal(saved.models[0].parameters.temperature, 0.82);
+      assert.equal(saved.channelReasoningVisible, true);
+    });
+  },
+);
+
+test("开关回执晚于手动刷新，只撤销本次保存的版本提示，不打断模型输入", async () => {
+  const { syncBindingEditors } = await import(new URL("../core/ui/views.js", import.meta.url).href);
+  for (const elsewhere of [false, true]) {
+    const app = appFor(fixture(), "chat");
+    app.state.page = "models";
+    const before = app.state.config, { draft } = formHarness(app);
+    Object.assign(draft, { dirty: true, repair: true, model: "草稿" });
+    app.state.config = { ...before, revision: elsewhere ? "other" : "toggle", channelReasoningVisible: true };
+    const html = renderModels(app);
+    assert.match(html, /data-model-revision-warning/);
+    assert.match(html, /旧记录已保留/);
+    const query = app.content.querySelector;
+    let removed = false;
+    app.content.querySelector = (key: string) => key === "[data-model-revision-warning]"
+      ? { remove() { removed = true; } } : query(key);
+    app.render = () => assert.fail("刷新已呈现版本提示，迟到的回执不应重绘编辑器");
+    syncBindingEditors(app, before, "toggle");
+    assert.equal(removed, !elsewhere);
+    assert.equal(draft.revision, elsewhere ? before.revision : "toggle");
+    assert.equal(draft.model, "草稿");
+    assert.match(renderModels(app), /旧记录已保留/);
+  }
+});
 
 test("另一窗口已经修改配置时，迟到的绑定回执不能给旧模型草稿换上新版本", async () => {
   const app = appFor(fixture(), "chat"), original = structuredClone(app.state.config);

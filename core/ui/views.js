@@ -13,6 +13,8 @@ import {
   sessionName,
 } from "./api.js";
 import { icon, whale } from "./icons.js";
+import { syncModelBinding } from "./models.js";
+import { syncPersonaBinding } from "./personas.js";
 import { bindManagementIcons } from "./plugin-store.js";
 import { renderContextMeter } from "./context.js";
 import { bindHostUpdate, hostUpdateContent } from "./host-updates.js";
@@ -232,6 +234,16 @@ export function renderBindings(app) {
     </div>
   </div><p id="bindings-error" class="form-error" role="alert"></p></form>${channelSetting}`;
 }
+// 只有本窗口的绑定或渠道显示开关可以沿用原草稿。其他保存可能修改了编辑对象本身。
+export function syncBindingEditors(app, before, savedRevision) {
+  const { config, modelDraft, modelSaving, page } = app.state;
+  const confirmed = config.revision === savedRevision;
+  if (confirmed && before.revision !== savedRevision) syncPersonaBinding(app, before);
+  if (modelSaving || !modelDraft || modelDraft.revision === config.revision) return;
+  if (confirmed && modelDraft.revision === before.revision) syncModelBinding(app, before);
+  else if (page === "models" && !app.content.querySelector("[data-model-revision-warning]")) app.render();
+}
+
 export function bindBindings(app) {
   app.bindingsDirty = false;
   // 版本跟随表单。后台同步拿到的新版本不能替旧选项通过冲突检查。
@@ -240,14 +252,16 @@ export function bindBindings(app) {
   if (channelToggle) channelToggle.onchange = async () => {
     const errorBox = document.querySelector("#channel-reasoning-error");
     const enabled = channelToggle.checked;
-    const revision = app.state.config.revision;
+    const before = app.state.config;
+    const revision = before.revision;
     errorBox.textContent = "";
     channelToggle.disabled = true;
     try {
       const config = await api("/api/config/channel-reasoning", { enabled, revision });
       if (app.state.config.revision === revision) app.state.config = config;
       if (formRevision === revision) formRevision = config.revision;
-      channelToggle.checked = config.channelReasoningVisible === true;
+      channelToggle.checked = app.state.config.channelReasoningVisible === true;
+      syncBindingEditors(app, before, config.revision);
       app.toast("渠道思考显示设置已保存");
     } catch (error) {
       channelToggle.checked = app.state.config.channelReasoningVisible === true;

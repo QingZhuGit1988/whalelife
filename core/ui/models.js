@@ -268,6 +268,8 @@ export function syncModelBinding(app, before) {
   // 原地同步使用标记，避免在用户连续输入时替换编辑器、丢失光标。
   const form = app.content.querySelector("#connection-form");
   if (!form) return;
+  // 手动刷新可能先读到了本次写入。确认后只撤掉版本提示，保留旧连接的修复说明。
+  app.content.querySelector("[data-model-revision-warning]")?.remove();
   const use = form.querySelector("#setting-use");
   if (use) use.checked = d.use;
   for (const row of app.content.querySelectorAll("[data-edit-model]"))
@@ -568,7 +570,7 @@ function renderEditor(app, d) {
   return `<form id="connection-form"><header class="connection-editor-header"><div><h2>${e(d.providerName || "新服务连接")}</h2><p>${e(d.base_url || "填写下面的连接设置")}</p></div><div class="row"><button type="button" class="btn link" data-probe-draft ${supported ? "" : "disabled"}>${icon("bolt")}测试当前模型</button><button type="submit" class="btn primary" id="connection-save" ${d.dirty && !app.state.modelSaving ? "" : "disabled"}>${icon("check")}保存</button></div></header>
     <div class="connection-settings"><div class="settings-section-title"><h3>设置</h3><span id="draft-state">${d.dirty ? "有未保存的修改" : "已保存"}</span></div>
     ${d.repair ? '<div class="configuration-warning repair-note">旧记录已保留。请选择正确的服务类型并填写该服务的 Key；旧 DeepSeek 密钥不会转移到新地址。</div>' : ""}
-    ${d.revision !== app.state.config.revision ? '<div class="configuration-warning repair-note">已保存的配置发生了变化。当前未保存的内容仍保留；请先放弃修改，再根据最新配置重新编辑。</div>' : ""}
+    ${d.revision !== app.state.config.revision ? '<div class="configuration-warning repair-note" data-model-revision-warning>已保存的配置发生了变化。当前未保存的内容仍保留；请先放弃修改，再根据最新配置重新编辑。</div>' : ""}
     <div class="service-notice">${icon("info")}<p>${d.preset
       ? `预设由插件 <bdi>${e(d.preset.owner)}</bdi> 提供，请核对服务地址后再填写密钥。${d.preset.note ? `<br>插件说明 · ${e(d.preset.note)}` : ""}`
       : e(t?.note || "选择要连接的服务，然后填写实际模型名称。")}</p></div>

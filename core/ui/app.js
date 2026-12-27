@@ -5,7 +5,7 @@
 import { api, escapeHTML as e, availableModels } from "./api.js";
 import { icon, whale } from "./icons.js";
 import { renderRich, detailsState, applyDetailsState, hasVisibleText, avatarLabel } from "./rich.js";
-import { renderModels, bindModels, syncModelBinding } from "./models.js";
+import { renderModels, bindModels } from "./models.js";
 import { renderPersonas, bindPersonas } from "./personas.js";
 import { watchEditors } from "./persona-transfer.js";
 import { renderMemory, bindMemory, loadMemory } from "./memory.js";
@@ -20,6 +20,7 @@ import {
   bindOverview,
   renderBindings,
   bindBindings,
+  syncBindingEditors,
   refreshBindingSession,
   renderPlugins,
   bindPlugins,
@@ -1303,12 +1304,8 @@ class ConsoleApp {
         if (this.state.config === current) this.state.config = latest;
       }
       // 只沿用本窗口刚确认的绑定修改。状态栏刷新较慢时，编辑器也能立即保存。
-      const { config, modelDraft } = this.state;
-      if (bindingsOnly && !this.state.modelSaving && modelDraft && modelDraft.revision !== config.revision) {
-        if (modelDraft.revision === next.revision && before.revision === next.revision &&
-            config.revision === result.revision) syncModelBinding(this, before);
-        else if (this.state.page === "models") this.render();
-      }
+      if (bindingsOnly && before.revision === next.revision)
+        syncBindingEditors(this, before, result.revision);
       await this.refreshStatus();
       this.toast("配置已保存，将用于下一次请求");
     } catch {

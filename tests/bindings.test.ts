@@ -5,6 +5,7 @@ import { temporaryDirectory } from "./temporary-directory.ts";
 import { join } from "node:path";
 import { Logger } from "../core/logger.ts";
 import { ModelConfig, resolveChatModel } from "../core/model-config.ts";
+import { PersonaFiles } from "../core/persona-config.ts";
 
 const { renderBindings, bindBindings } = await import(
   new URL("../core/ui/views.js", import.meta.url).href
@@ -414,6 +415,120 @@ function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
+}
+
+for (const change of ["仅模型", "同时换人格", "另一窗口改人格", "只改正文文件"]) {
+  test(`使用配置保存后原地同步人格编辑器，保留输入和正文冲突检查（${change}）`, async t => {
+    const { bindPersonas, syncPersonaBinding } = await import(new URL("../core/ui/personas.js", import.meta.url).href);
+    const { manager, config, root, input } = await fixture();
+    await mkdir(join(root, "memory/personas"), { recursive: true });
+    const path = join(root, "memory/personas/whale.md");
+    await writeFile(path, "原文");
+    const file = await new PersonaFiles(root, config).get("whale");
+    const before = manager.snapshot(), app = uiFixture(), s = app.state;
+    const draft = { ...file, name: "鲸鲸", model: "", configRevision: before.revision, dirty: false };
+    const drafts = { whale: draft, new: { configRevision: before.revision, dirty: true }, helper: { configRevision: "older", dirty: true } };
+    Object.assign(s, { page: "personas", config: before, personaSelection: "whale", personaDrafts: drafts });
+    const name = { value: draft.name }, model = { value: "" }, prompt = { value: file.prompt, selectionStart: 1 };
+    const error = { textContent: "" }, status = { textContent: "" }, label = { textContent: "鲸鲸" };
+    const button = { disabled: true, dataset: {}, addEventListener() {} };
+    const start = { hidden: false, addEventListener() {} };
+    const form: any = {
+      elements: Object.assign([name, model, prompt, button], { name, model, prompt }),
+      querySelector: (key: string) => key === "#persona-error" ? error : key === "#persona-save-state" ? status : null,
+    };
+    const nodes: any = { "#persona-form": form, "[data-new-persona]": {}, ".page-heading strong": label,
+      "[data-delete-persona]": button, "[data-test-persona]": start, "[data-delete-hint]": {} };
+    const rows = before.personas.map(p => {
+      const badge = { textContent: "" };
+      return { dataset: { persona: p.id }, badge, querySelector: () => badge };
+    });
+    app.content = { querySelector: (key: string) => nodes[key], querySelectorAll: () => rows };
+    app.render = () => assert.fail("不得替换用户正在输入的表单");
+    app.refreshStatus = async () => {};
+    app.toast = () => {};
+    bindPersonas(app);
+    if (change !== "仅模型") {
+      prompt.value = "手写草稿";
+      form.oninput();
+    }
+    const edit = { ...input(), activePersona: change === "仅模型" ? "whale" : "helper" };
+    edit.bindings.chat = "chat-two";
+    s.config = await manager.save(edit);
+    syncPersonaBinding(app, before);
+    assert.equal(s.personaSelection, "whale");
+    assert.equal(s.personaDrafts.whale, draft);
+    assert.equal(draft.configRevision, s.config.revision);
+    assert.equal(drafts.new.configRevision, s.config.revision);
+    assert.equal(drafts.helper.configRevision, "older");
+    assert.equal(draft.revision, file.revision);
+    assert.equal(prompt.selectionStart, 1);
+    assert.equal(label.textContent, change === "仅模型" ? "鲸鲸" : "研究助手");
+    assert.equal(button.disabled, change === "仅模型");
+    assert.equal(start.hidden, change !== "仅模型");
+    if (change === "仅模型") {
+      prompt.value = "手写草稿";
+      form.oninput();
+    } else {
+      assert.equal(rows[0].badge.textContent, "未启用");
+      assert.equal(rows[1].badge.textContent, "当前聊天人格");
+      assert.equal(status.textContent, "有未保存的修改");
+    }
+    assert.equal(draft.prompt, "手写草稿");
+    if (change === "另一窗口改人格")
+      await manager.savePersona({ ...file, name: "改名后的鲸鲸", prompt: "外部新正文", configRevision: s.config.revision });
+    if (change === "只改正文文件") await writeFile(path, "外部新正文");
+    let writes = 0, statusCode = 200;
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(url, "/api/persona/config");
+      writes++;
+      try {
+        return Response.json(await manager.savePersona(JSON.parse(String(init.body))));
+      } catch (err: any) {
+        statusCode = err.status;
+        return Response.json({ error: err.message }, { status: statusCode });
+      }
+    });
+    app.render = () => {};
+    await form.onsubmit({ preventDefault() {}, submitter: { value: "save" } });
+    assert.equal(writes, 1);
+    assert.equal(manager.snapshot().activePersona, edit.activePersona);
+    assert.equal(manager.snapshot().bindings.chat, "chat-two");
+    if (change === "另一窗口改人格" || change === "只改正文文件") {
+      assert.equal(statusCode, 409);
+      assert.match(error.textContent, /其他窗口/);
+      assert.equal(s.personaDrafts.whale.prompt, "手写草稿");
+      assert.equal(await readFile(path, "utf8"), "外部新正文");
+    } else {
+      assert.equal(statusCode, 200);
+      assert.equal(error.textContent, "");
+      assert.equal(await readFile(path, "utf8"), "手写草稿");
+    }
+  });
+}
+
+for (const local of [true, false]) {
+  test(`读取人格正文期间只允许已确认的本窗口绑定更新配置版本（${local ? "本窗口" : "其他窗口"}）`, async t => {
+    const { renderPersonas, bindPersonas, syncPersonaBinding } = await import(new URL("../core/ui/personas.js", import.meta.url).href);
+    const app = uiFixture(), s = app.state, before = s.config;
+    s.page = "personas";
+    const reading = deferred<void>(), reply = deferred<Response>(), loaded = deferred<void>();
+    app.load = async () => {};
+    app.render = () => loaded.resolve();
+    app.content = { querySelector: (key: string) => key === "[data-new-persona]" ? {} : null, querySelectorAll: () => [] };
+    t.mock.method(globalThis, "fetch", async () => { reading.resolve(); return reply.promise; });
+    renderPersonas(app);
+    bindPersonas(app);
+    await reading.promise;
+    s.config = { ...before, revision: "revision-two", activePersona: "helper" };
+    if (local) syncPersonaBinding(app, before);
+    reply.resolve(Response.json({ id: "whale", prompt: "原文", revision: "body-one" }));
+    await loaded.promise;
+    assert.equal(s.personaSelection, "whale");
+    assert.equal(s.personaDrafts.whale.configRevision, local ? "revision-two" : before.revision);
+    assert.equal(s.personaDrafts.whale.revision, "body-one");
+    assert.equal(renderPersonas(app).includes("配置已有更新"), !local);
+  });
 }
 
 async function pendingPersona(t: TestContext) {

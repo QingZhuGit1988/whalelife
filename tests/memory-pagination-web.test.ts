@@ -75,7 +75,7 @@ test("knowledge actions bind the displayed source and text even when plugin even
   assert.deepEqual((await list("three")).map((row: any) => row.text), [music.text]);
 });
 
-test("restoring a pre-share backup cannot turn an old tab's selection into a local same-ID share", async t => {
+test("restoring a pre-share backup cannot redirect an old tab's actions to a local same-ID record", async t => {
   const app = await knowledgeHost(t), engine = app.memoryEngine;
   const base = "http://127.0.0.1:" + (app.web.server.address() as any).port;
   const login = await fetch(base + "/api/login", { method: "POST", body: "{}" });
@@ -101,18 +101,31 @@ test("restoring a pre-share backup cannot turn an old tab's selection into a loc
   const local = (await engine.inspect("b", "", false, { limit: 25 })).items;
   assert.deepEqual(local.map((row: { text: string }) => row.text), [music.text]);
   const old = { id: "b", record_id: selected.id, action: "share", space_id: second.id };
-  const stale = await post("knowledge", old);
-  assert.equal(stale.status, 400);
-  assert.match((await stale.json()).error, /刷新/);
-  for (const fields of [
-    { source_session: "b" }, { record_revision: local[0].record_revision },
-    { source_session: "a", record_revision: selected.record_revision },
-    { source_session: "b", record_revision: selected.record_revision },
-  ]) assert.equal((await post("knowledge", { ...old, ...fields })).status, 400);
+  const before = await Promise.all([engine.state("a"), engine.state("b")]);
+  for (const action of ["share", "archive", "pin", "restore", "unpin", "undo"]) {
+    const stale = await post("knowledge", { ...old, action });
+    assert.equal(stale.status, 400, action);
+    assert.match((await stale.json()).error, /刷新/);
+    for (const fields of [
+      { source_session: "b" }, { record_revision: local[0].record_revision },
+      { source_session: "a", record_revision: selected.record_revision },
+      { source_session: "b", record_revision: selected.record_revision },
+    ]) assert.equal((await post("knowledge", { ...old, action, ...fields })).status, 400, action);
+  }
+  assert.deepEqual(await Promise.all([engine.state("a"), engine.state("b")]), before);
+  const recall = async () => (await engine.search("b", "吉他", { persistTrace: false })).items;
+  assert.equal((await recall())[0].text, music.text);
   assert.deepEqual((await engine.inspect("c")).items, []);
   assert.deepEqual((await engine.search("c", "吉他", { persistTrace: false })).items, []);
-  assert.equal((await post("knowledge", { ...old, action: "pin" })).status, 200);
-  assert.equal((await post("knowledge", { ...old, source_session: "b", record_revision: local[0].record_revision })).status, 200);
+  const own = { ...old, source_session: "b", record_revision: local[0].record_revision };
+  for (const action of ["pin", "unpin", "archive", "restore", "share"]) {
+    assert.equal((await post("knowledge", { ...own, action })).status, 200, action);
+    const record = (await engine.state("b")).records.find((row: { id: string }) => row.id === music.id)!;
+    assert.equal(record.pinned, action === "pin");
+    assert.equal(record.status, action === "archive" ? "archived" : "active");
+    if (action === "archive") assert.deepEqual(await recall(), []);
+    if (action === "restore") assert.equal((await recall())[0].text, music.text);
+  }
   assert.deepEqual((await engine.inspect("c")).items.map((row: { text: string }) => row.text), [music.text]);
 });
 

@@ -1075,8 +1075,8 @@ export class MemoryEngine {
     // The console always supplies a preview object, even for an old tab.
     // Restoring a backup can remove all evidence of a previous same-ID share.
     // Only direct host operations without a UI selection omit the object.
-    if (action === "share" && target !== undefined && (!source || !revision))
-      throw Error("无法确认要分享的记忆，请刷新整个控制台页面，重新选择后再分享。");
+    if (target !== undefined && (!source || !revision))
+      throw Error("无法确认所选记忆，请刷新整个控制台页面，重新选择后再操作。");
     if (source !== undefined && source !== id) throw Error("共享记录只读，请在原会话中操作");
     const checkTarget = async (s: ReturnType<typeof initial>, spaces?: any[]) => {
       const records = (await this.candidates(id, undefined, undefined, s)).filter(x => x.id === recordId);
@@ -1086,8 +1086,8 @@ export class MemoryEngine {
         if (source !== id || revision !== recordRevision(records[0]))
           throw Error("记忆已变化，请刷新后重试");
       } else {
-        // An older tab sends only an ID and can still show records from a
-        // space left in another window. Check references, not current membership.
+        // Direct host calls without a preview still reject ambiguous references,
+        // including those in a space the session has since left.
         const allSpaces = spaces ?? (await this.spaceData()).spaces;
         if (allSpaces.some((space: any) =>
           space.refs.some((ref: any) => ref.session !== id && ref.record === recordId)))

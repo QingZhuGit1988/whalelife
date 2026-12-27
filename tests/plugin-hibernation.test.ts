@@ -615,7 +615,7 @@ test("秒级阈值 normalize：合法 idleSeconds 通过，0 / 86401 / 1.5 / 字
   assert.deepEqual(idleThresholdFields(effectiveIdleMs(customMinutes, "a/b")), { idleMinutes: 2, idleSeconds: null });
   // 磁盘形状：秒级阈值与 hibernation 平级，hibernation 里永远只有旧版认识的三个键
   const stored = hibernationToRuntime(normalizeHibernation({ enabled: true, idleMinutes: 5, idleSeconds: 45, alwaysOn: [] }));
-  assert.deepEqual(stored, { hibernation: { enabled: true, idleMinutes: 5, alwaysOn: [] }, idleSeconds: 45 });
+  assert.deepEqual(stored, { hibernation: { enabled: true, idleMinutes: 5, alwaysOn: [] }, idleSeconds: 45, idleSecondsCompatMinutes: 5 });
   assert.deepEqual(hibernationFromRuntime(stored),
     { enabled: true, idleMinutes: 5, idleSeconds: 45, alwaysOn: [], idleMinutesByPlugin: {}, idleSecondsByPlugin: {} });
   assert.equal("idleSeconds" in hibernationFromRuntime({ hibernation: { enabled: true, idleMinutes: 5, alwaysOn: [] } }), false);

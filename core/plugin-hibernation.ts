@@ -143,8 +143,12 @@ export function hibernationFromRuntime(runtime: unknown): HibernationSettings {
   const bag = runtime && typeof runtime === "object" && !Array.isArray(runtime) ? runtime as Record<string, unknown> : {};
   const stored = normalizeHibernation(bag.hibernation);
   const seconds = bag.idleSeconds;
-  const settings = seconds === undefined || seconds === null
-    ? stored : normalizeHibernation({ ...stored, idleSeconds: seconds });
+  // 全局秒数与当时的全局分钟成对（idleSecondsCompatMinutes）：旧版只改 hibernation.idleMinutes，
+  // 改过之后残留的秒数就对不上，作废——别让它重新取得优先权。没有配对记录的旧数据照旧认秒数。
+  const compat = bag.idleSecondsCompatMinutes;
+  const settings = seconds !== undefined && seconds !== null && validIdleSecondsValue(seconds) &&
+      (compat === undefined || compat === stored.idleMinutes)
+    ? normalizeHibernation({ ...stored, idleSeconds: seconds as number }) : stored;
   const overrides = normalizeIdleOverrides(bag.idleMinutesByPlugin);
   const secondsByPlugin: Record<string, number> = { ...overrides.idleSecondsByPlugin };
   const raw = bag.idleSecondsByPlugin;
@@ -170,10 +174,15 @@ export function hibernationToRuntime(settings: HibernationSettings) {
   const stored: {
     hibernation: typeof hibernation;
     idleSeconds?: number;
+    idleSecondsCompatMinutes?: number;
     idleMinutesByPlugin?: Record<string, PluginIdleMode>;
     idleSecondsByPlugin?: Record<string, number>;
   } = { hibernation };
-  if (settings.idleSeconds !== undefined) stored.idleSeconds = settings.idleSeconds;
+  if (settings.idleSeconds !== undefined) {
+    stored.idleSeconds = settings.idleSeconds;
+    // 跟当时的全局分钟成对：旧版改过全局分钟后（hibernation.idleMinutes 变了），这份秒数就不再认。
+    stored.idleSecondsCompatMinutes = settings.idleMinutes;
+  }
   if (Object.keys(overrides).length) stored.idleMinutesByPlugin = overrides;
   if (Object.keys(seconds).length) stored.idleSecondsByPlugin = seconds;
   return stored;

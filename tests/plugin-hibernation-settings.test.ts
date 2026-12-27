@@ -223,13 +223,25 @@ test("全局秒级阈值：保存读回、缺省沿用现存、显式 null 清�
   assert.deepEqual((await disk()).plugin_runtime.hibernation, { enabled: true, idleMinutes: 5, alwaysOn: [] });
   assert.equal((await disk()).plugin_runtime.idleSeconds, 5);
   assert.equal(applied.at(-1)!.idleSeconds, 5);
-  // 旧页面（不带 idleSeconds）保存：照常 200，沿用现存的秒级阈值，不被清空
-  const legacy = await request({ revision: seconds.value.revision, enabled: true, idleMinutes: 10, alwaysOn: [] });
+  // 全局秒数与当时的全局分钟成对落盘：旧版改过 hibernation.idleMinutes 就能看出这份秒数过期
+  assert.equal((await disk()).plugin_runtime.idleSecondsCompatMinutes, 5);
+  // 旧页面（不带 idleSeconds）只切开关、时间没动：照常 200，沿用现存的秒级阈值
+  const legacy = await request({ revision: seconds.value.revision, enabled: false, idleMinutes: 5, alwaysOn: [] });
   assert.equal(legacy.status, 200);
   assert.equal(legacy.value.idleSeconds, 5);
   assert.equal((await disk()).plugin_runtime.idleSeconds, 5);
+  // 旧页面明确改了全局分钟（5→10）：那一处的秒数作废，按新选的 10 分钟生效
+  const legacyMinutes = await request({ revision: legacy.value.revision, enabled: true, idleMinutes: 10, alwaysOn: [] });
+  assert.equal(legacyMinutes.status, 200);
+  assert.equal("idleSeconds" in legacyMinutes.value, false);
+  assert.equal("idleSeconds" in (await disk()).plugin_runtime, false);
+  assert.equal("idleSecondsCompatMinutes" in (await disk()).plugin_runtime, false);
+  // 重新设 5 秒，再验显式 null 清除
+  const again = await request({ revision: legacyMinutes.value.revision, enabled: true, idleMinutes: 10, idleSeconds: 5, alwaysOn: [] });
+  assert.equal(again.status, 200);
+  assert.equal(again.value.idleSeconds, 5);
   // 显式 null 表示清除，回落到分钟
-  const cleared = await request({ revision: legacy.value.revision, enabled: true, idleMinutes: 10, idleSeconds: null, alwaysOn: [] });
+  const cleared = await request({ revision: again.value.revision, enabled: true, idleMinutes: 10, idleSeconds: null, alwaysOn: [] });
   assert.equal(cleared.status, 200);
   assert.equal("idleSeconds" in cleared.value, false);
   assert.equal("idleSeconds" in (await disk()).plugin_runtime, false);
@@ -283,4 +295,55 @@ test("单插件自定义秒级阈值：秒数存平级字段、兼容分钟留�
   for (const idleSecondsByPlugin of [{ test: 0 }, { test: 86401 }, { test: 1.5 }, { test: "45" }, { "../test": 30 }, { web: 30 }])
     assert.equal((await request({ revision: minutes.value.revision, enabled: true, idleMinutes: 5, alwaysOn: [], idleMinutesByPlugin: {}, idleSecondsByPlugin })).status,
       idleSecondsByPlugin && ("web" in idleSecondsByPlugin) ? 404 : 400, JSON.stringify(idleSecondsByPlugin));
+});
+
+test("旧页面改单插件分钟/档位或移除覆盖：那一处的秒数作废，没动的那一处照旧保留", async (t) => {
+  const { request } = await apiFixture(t, defaults);
+  const { revision } = (await request()).value;
+  const two = await request({ revision, enabled: true, idleMinutes: 5, alwaysOn: [],
+    idleMinutesByPlugin: { test: { mode: "custom", idleMinutes: 1 }, "test/child": { mode: "custom", idleMinutes: 1 } },
+    idleSecondsByPlugin: { test: 17, "test/child": 45 } });
+  assert.equal(two.status, 200);
+  assert.deepEqual(two.value.idleSecondsByPlugin, { test: 17, "test/child": 45 });
+  // 旧页面（不带 idleSecondsByPlugin）只动 test 的分钟（1→2）：test 的秒数作废，test/child 没动，45 秒留着
+  const partial = await request({ revision: two.value.revision, enabled: true, idleMinutes: 5, alwaysOn: [],
+    idleMinutesByPlugin: { test: { mode: "custom", idleMinutes: 2 }, "test/child": { mode: "custom", idleMinutes: 1 } } });
+  assert.equal(partial.status, 200);
+  assert.deepEqual(partial.value.idleSecondsByPlugin, { "test/child": 45 });
+  assert.deepEqual(partial.value.idleMinutesByPlugin, { test: { mode: "custom", idleMinutes: 2 }, "test/child": { mode: "custom", idleMinutes: 1 } });
+  // 旧页面把 test/child 改成「跟随全局」（移除覆盖）：它的秒数也作废
+  const removed = await request({ revision: partial.value.revision, enabled: true, idleMinutes: 5, alwaysOn: [],
+    idleMinutesByPlugin: { test: { mode: "custom", idleMinutes: 2 } } });
+  assert.equal(removed.status, 200);
+  assert.deepEqual(removed.value.idleSecondsByPlugin, {});
+  // 旧页面把 test 改成「出厂默认」（档位变了）：秒数同样作废
+  const thirds = await request({ revision: removed.value.revision, enabled: true, idleMinutes: 5, alwaysOn: [],
+    idleMinutesByPlugin: { test: { mode: "custom", idleMinutes: 1 } }, idleSecondsByPlugin: { test: 17 } });
+  assert.equal(thirds.status, 200);
+  const pluginMode = await request({ revision: thirds.value.revision, enabled: true, idleMinutes: 5, alwaysOn: [],
+    idleMinutesByPlugin: { test: { mode: "plugin" } } });
+  assert.equal(pluginMode.status, 200);
+  assert.deepEqual(pluginMode.value.idleSecondsByPlugin, {});
+  assert.deepEqual(pluginMode.value.idleMinutesByPlugin, { test: { mode: "plugin" } });
+});
+
+test("回退 0.1.38 改过全局分钟后再升级：残留的全局秒数作废，没改过的照旧认", async (t) => {
+  // 旧版只写 hibernation.idleMinutes / idleMinutesByPlugin；平级的 idleSeconds 与配对分钟都对不上
+  const afterRollback = { ...timeouts,
+    hibernation: { enabled: true, idleMinutes: 9, alwaysOn: [] },
+    idleSeconds: 20, idleSecondsCompatMinutes: 5,
+    idleMinutesByPlugin: { test: { mode: "custom", idleMinutes: 7 }, "test/child": { mode: "custom", idleMinutes: 1 } },
+    idleSecondsByPlugin: { test: 17, "test/child": 45 } };
+  const first = await apiFixture(t, undefined, afterRollback);
+  const read = (await first.request()).value;
+  assert.equal(read.idleMinutes, 9);
+  assert.equal("idleSeconds" in read, false);
+  assert.deepEqual(read.idleMinutesByPlugin, afterRollback.idleMinutesByPlugin);
+  // test 的兼容分钟被旧版改成 7（17 秒过期）；test/child 的兼容分钟还是 1，45 秒仍有效
+  assert.deepEqual(read.idleSecondsByPlugin, { "test/child": 45 });
+  // 对照：旧版没动全局分钟（还是 5），全局秒数照旧认
+  const untouched = await apiFixture(t, undefined, { ...afterRollback, hibernation: { enabled: true, idleMinutes: 5, alwaysOn: [] } });
+  const keep = (await untouched.request()).value;
+  assert.equal(keep.idleSeconds, 20);
+  assert.equal(keep.idleMinutes, 5);
 });

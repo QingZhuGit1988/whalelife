@@ -836,8 +836,13 @@ export class ModelConfig {
         ? { ...disk.plugin_runtime } : {};
       const stored = hibernationToRuntime(settings);
       runtime.hibernation = stored.hibernation;
-      if (stored.idleSeconds === undefined) delete runtime.idleSeconds;
-      else runtime.idleSeconds = stored.idleSeconds;
+      if (stored.idleSeconds === undefined) {
+        delete runtime.idleSeconds;
+        delete runtime.idleSecondsCompatMinutes;
+      } else {
+        runtime.idleSeconds = stored.idleSeconds;
+        runtime.idleSecondsCompatMinutes = stored.idleSecondsCompatMinutes;
+      }
       if (stored.idleMinutesByPlugin) runtime.idleMinutesByPlugin = stored.idleMinutesByPlugin;
       else delete runtime.idleMinutesByPlugin;
       if (stored.idleSecondsByPlugin) runtime.idleSecondsByPlugin = stored.idleSecondsByPlugin;

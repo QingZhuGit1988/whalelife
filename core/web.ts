@@ -8,6 +8,7 @@ import { clock, timezone } from "./time.ts";
 import { mkdir, open, readFile, realpath, rm } from "node:fs/promises";
 import { resolve as resolvePath, relative as relativePath, sep as pathSep } from "node:path";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { WebSocketServer, WebSocket } from "ws";
 import { Channels, type ChannelDeliveryRef } from "./channels.ts";
 import { TurnInput } from "./turn-input.ts";
@@ -479,20 +480,33 @@ export async function startWeb(config: any, services: any, runtime: any) {
               (!Number.isSafeInteger(input.idleSeconds) || input.idleSeconds < 1 || input.idleSeconds > 86400)) ||
             Object.keys(input).some(key => !["revision", "enabled", "idleMinutes", "idleSeconds", "alwaysOn", "idleMinutesByPlugin", "idleSecondsByPlugin"].includes(key)))
           return send(400, { error: "插件休眠设置格式无效。" });
-        // 单插件闲置时间可以不传（老页面）：沿用现存的覆盖，不清空；形状和数值由同一份 normalize 校验。
-        // 全局秒级阈值：只带 idleMinutes 的老请求照常 200；按施工单，缺省与 null 都表示不设（回落到分钟）。
-        // 不带 idleSeconds 的老页面（现在的页面也没有这个字段）：沿用现存的秒级阈值，不清空；显式 null 才表示清除。
-        const idleSeconds = input.idleSeconds === undefined
-          ? (current.idleSeconds === undefined ? {} : { idleSeconds: current.idleSeconds })
-          : input.idleSeconds === null ? {} : { idleSeconds: input.idleSeconds };
-        // 单插件秒数（idleSecondsByPlugin）同样：老页面不带就沿用现存的；转成平级存法由 normalize 做。
-        const idleSecondsByPlugin = input.idleSecondsByPlugin === undefined ? current.idleSecondsByPlugin : input.idleSecondsByPlugin;
+        // 旧页面（请求里既没有 idleSeconds 也没有 idleSecondsByPlugin）分不清「只切开关」和「改了时间」：
+        // 跟现存配置对得上的那一处保留原来的秒数（只切开关、改常驻都不算改时间）；改过分钟、改过档位
+        // 或移除了覆盖，那一处的秒数作废，按新选择生效。新版页面两个字段都带（null = 回到分钟），照它提交。
+        // 单插件闲置时间可以不传（更老的页面）：沿用现存的覆盖，不清空；形状和数值由同一份 normalize 校验。
+        const submitted = input.idleMinutesByPlugin === undefined ? current.idleMinutesByPlugin : input.idleMinutesByPlugin;
+        let idleSeconds: number | undefined;
+        let idleSecondsByPlugin: Record<string, number>;
+        if (input.idleSeconds === undefined && input.idleSecondsByPlugin === undefined) {
+          idleSeconds = input.idleMinutes === current.idleMinutes ? current.idleSeconds : undefined;
+          idleSecondsByPlugin = {};
+          for (const [id, seconds] of Object.entries(current.idleSecondsByPlugin ?? {})) {
+            const before = (current.idleMinutesByPlugin as Record<string, unknown> | undefined)?.[id];
+            const after = (submitted as Record<string, unknown> | undefined)?.[id];
+            if (isDeepStrictEqual(after, before)) idleSecondsByPlugin[id] = seconds as number;
+          }
+        } else {
+          idleSeconds = input.idleSeconds === undefined ? current.idleSeconds
+            : input.idleSeconds === null ? undefined : input.idleSeconds as number;
+          idleSecondsByPlugin = input.idleSecondsByPlugin === undefined
+            ? { ...(current.idleSecondsByPlugin ?? {}) } : input.idleSecondsByPlugin;
+        }
         let settings;
         try {
           settings = normalizeHibernation({ enabled: input.enabled, idleMinutes: input.idleMinutes,
-            ...idleSeconds,
+            ...(idleSeconds === undefined ? {} : { idleSeconds }),
             alwaysOn: input.alwaysOn,
-            idleMinutesByPlugin: input.idleMinutesByPlugin === undefined ? current.idleMinutesByPlugin : input.idleMinutesByPlugin,
+            idleMinutesByPlugin: submitted,
             idleSecondsByPlugin });
         } catch (error) {
           return send(400, { error: (error as Error).message });

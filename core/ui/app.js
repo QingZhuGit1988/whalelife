@@ -1671,6 +1671,17 @@ class ConsoleApp {
   }
   savePendingAttachments(newest) {
     const entries = this.state.pendingAttachmentsBySession;
+    // 一条待确认都没有了：直接删键，别再写 "{}"——会话存储被别的数据占满时，
+    // 连两个字节也写不进去，会把 saveFailed 重新立起来，发送成功后警告一直挂着。勘 2026-12-27
+    if (!Object.values(entries).some((list) => (list || []).length)) {
+      try {
+        sessionStorage.removeItem(pendingAttachmentsKey);
+        this.pendingAttachmentsSaveFailed = false;
+      } catch {
+        this.pendingAttachmentsSaveFailed = true;
+      }
+      return;
+    }
     const imageRounds = Object.values(entries).flat().reverse()
       .filter(entry => entry.images.length)
       .sort((a, b) => b.at - a.at || Number(b === newest) - Number(a === newest));
@@ -1793,7 +1804,9 @@ class ConsoleApp {
         ? '<p class="pending-note" role="alert">这一轮的图只在当前页面有效，刷新后无法恢复</p>'
         : '<p class="pending-note" role="alert">这一轮的图未能保存，刷新后无法恢复</p>')
       .join("");
-    const warning = (this.pendingAttachmentsSaveFailed
+    const anyPending = Object.values(this.state.pendingAttachmentsBySession || {})
+      .some((list) => (list || []).length);
+    const warning = (this.pendingAttachmentsSaveFailed && anyPending
       ? '<p class="pending-note" role="alert">待确认附件未能保存，刷新前请处理。</p>' : "") + inflightWarning;
     let banner = $("pending-attachments");
     if (!list.length && !warning) {

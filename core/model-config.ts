@@ -831,11 +831,13 @@ export class ModelConfig {
       } catch (error) {
         throw new ModelConfigError((error as Error).message);
       }
-      // 旧版严格检查 hibernation 的键：这里只写它认识的三个；单插件闲置时间与它平级存放，旧版会忽略。
+      // 旧版严格检查 hibernation 的键：这里只写它认识的三个；秒级阈值与单插件闲置时间跟它平级存放，旧版会忽略。
       const runtime: Record<string, unknown> = disk.plugin_runtime && typeof disk.plugin_runtime === "object" && !Array.isArray(disk.plugin_runtime)
         ? { ...disk.plugin_runtime } : {};
       const stored = hibernationToRuntime(settings);
       runtime.hibernation = stored.hibernation;
+      if (stored.idleSeconds === undefined) delete runtime.idleSeconds;
+      else runtime.idleSeconds = stored.idleSeconds;
       if (stored.idleMinutesByPlugin) runtime.idleMinutesByPlugin = stored.idleMinutesByPlugin;
       else delete runtime.idleMinutesByPlugin;
       disk.plugin_runtime = runtime;

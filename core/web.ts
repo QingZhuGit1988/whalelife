@@ -475,12 +475,20 @@ export async function startWeb(config: any, services: any, runtime: any) {
         if (!input || typeof input.revision !== "string" || typeof input.enabled !== "boolean" ||
             !Number.isSafeInteger(input.idleMinutes) || !Array.isArray(input.alwaysOn) ||
             !input.alwaysOn.every(validPluginId) ||
-            Object.keys(input).some(key => !["revision", "enabled", "idleMinutes", "alwaysOn", "idleMinutesByPlugin"].includes(key)))
+            (input.idleSeconds !== undefined && input.idleSeconds !== null &&
+              (!Number.isSafeInteger(input.idleSeconds) || input.idleSeconds < 1 || input.idleSeconds > 86400)) ||
+            Object.keys(input).some(key => !["revision", "enabled", "idleMinutes", "idleSeconds", "alwaysOn", "idleMinutesByPlugin"].includes(key)))
           return send(400, { error: "插件休眠设置格式无效。" });
         // 单插件闲置时间可以不传（老页面）：沿用现存的覆盖，不清空；形状和数值由同一份 normalize 校验。
+        // 全局秒级阈值：只带 idleMinutes 的老请求照常 200；按施工单，缺省与 null 都表示不设（回落到分钟）。
+        // 不带 idleSeconds 的老页面（现在的页面也没有这个字段）：沿用现存的秒级阈值，不清空；显式 null 才表示清除。
+        const idleSeconds = input.idleSeconds === undefined
+          ? (current.idleSeconds === undefined ? {} : { idleSeconds: current.idleSeconds })
+          : input.idleSeconds === null ? {} : { idleSeconds: input.idleSeconds };
         let settings;
         try {
           settings = normalizeHibernation({ enabled: input.enabled, idleMinutes: input.idleMinutes,
+            ...idleSeconds,
             alwaysOn: input.alwaysOn,
             idleMinutesByPlugin: input.idleMinutesByPlugin === undefined ? current.idleMinutesByPlugin : input.idleMinutesByPlugin });
         } catch (error) {

@@ -9,7 +9,9 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { boot } from "../core/index.ts";
-import { maxConcurrentWakes, PluginWakeQueue } from "../core/plugin-hibernation.ts";
+import { maxConcurrentWakes, PluginWakeQueue, effectiveIdleMs, effectiveIdleMinutes, hibernationFromRuntime, hibernationToRuntime,
+  normalizeHibernation, normalizeIdleOverrides, pluginHibernationDeclaration,
+  type HibernationSettings } from "../core/plugin-hibernation.ts";
 import type { Runtime } from "../core/runtime.ts";
 import type { Tools } from "../core/tools.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
@@ -35,14 +37,14 @@ function tool(name: string, body = "return process.pid;", danger = "safe") {
 }
 
 // Every activation and invocation leaves a separate mark, including failed starts.
-async function fixture(t: TestContext, plugins: Fixture[], enable = true) {
+async function fixture(t: TestContext, plugins: Fixture[], enable = true, hibernation: HibernationSettings = settings) {
   const root = await temporaryDirectory("whale-hibernation-");
   let host: Awaited<ReturnType<typeof boot>> | undefined;
   t.after(async () => { await host?.close(); });
   await mkdir(join(root, "config"));
   await writeFile(join(root, "config", "config.json"), JSON.stringify({
     log: { level: "error" }, web: { port: 0, open_browser_on_start: false },
-    plugin_runtime: enable ? { hibernation: settings } : {},
+    plugin_runtime: enable ? hibernationToRuntime(hibernation) : {},
     providers: [], models: [], model_bindings: {},
     personas: { a: { name: "A", file: "a.md" } },
     channels: { web: { persona: "a", permission: "full" } }, memory: { root: "memory", budget_tokens: 6000 },
@@ -560,4 +562,104 @@ test("单插件闲置时间三档：跟随全局 / 出厂默认 / 自定义，�
   await runtime.setHibernation({ ...settings, idleMinutesByPlugin: {} });
   await f.idle();
   assert.equal(snapshot("factory").state, "sleeping");
+});
+
+test("秒级阈值 normalize：合法 idleSeconds 通过，0 / 86401 / 1.5 / 字符串拒，缺省不出现该键", () => {
+  assert.deepEqual(normalizeHibernation({ enabled: true, idleMinutes: 5, idleSeconds: 30, alwaysOn: [] }),
+    { enabled: true, idleMinutes: 5, idleSeconds: 30, alwaysOn: [], idleMinutesByPlugin: {} });
+  // 缺省与 null 都不设秒级阈值，配置形状跟旧版完全一致
+  assert.equal("idleSeconds" in normalizeHibernation({ enabled: true, idleMinutes: 5 }), false);
+  assert.equal("idleSeconds" in normalizeHibernation({ enabled: true, idleMinutes: 5, idleSeconds: null }), false);
+  for (const idleSeconds of [0, 86401, 1.5, "30"])
+    assert.throws(() => normalizeHibernation({ enabled: true, alwaysOn: [], idleSeconds }), /空闲秒数（1–86400）须为整数/);
+  // 单插件自定义：秒与分钟二选一
+  assert.deepEqual(normalizeIdleOverrides({ "a/b": { mode: "custom", idleSeconds: 45 } }),
+    { "a/b": { mode: "custom", idleSeconds: 45 } });
+  for (const idleSeconds of [0, 86401, 1.5, "45"])
+    assert.throws(() => normalizeIdleOverrides({ "a/b": { mode: "custom", idleSeconds } }), /插件休眠设置无效/);
+  assert.throws(() => normalizeIdleOverrides({ "a/b": { mode: "custom", idleMinutes: 1, idleSeconds: 45 } }), /插件休眠设置无效/);
+  // plugin.yaml 的出厂声明
+  assert.deepEqual(pluginHibernationDeclaration({ idleSeconds: 30 }), { idleSeconds: 30 });
+  assert.deepEqual(pluginHibernationDeclaration({ idleMinutes: 2 }), { idleMinutes: 2 });
+  for (const idleSeconds of [0, 86401, 1.5, "30"])
+    assert.throws(() => pluginHibernationDeclaration({ idleSeconds }), /hibernation\.idleSeconds 须为 1–86400 的整数/);
+  assert.throws(() => pluginHibernationDeclaration({ idleMinutes: 1, extra: 2 }), /只支持 idleMinutes \/ idleSeconds/);
+  // effectiveIdleMs 优先级：custom 覆盖 > 出厂声明 > 全局，每一档秒优先于分钟
+  const globalMinutes = normalizeHibernation({ enabled: true, idleMinutes: 5, alwaysOn: [] });
+  assert.equal(effectiveIdleMs(globalMinutes, "a/b"), 300_000);
+  assert.equal(effectiveIdleMs(normalizeHibernation({ enabled: true, idleMinutes: 5, idleSeconds: 45, alwaysOn: [] }), "a/b"), 45_000);
+  assert.equal(effectiveIdleMs(globalMinutes, "a/b", { idleSeconds: 20 }), 300_000, "没选出厂默认时出厂声明不生效");
+  const factory = normalizeHibernation({ enabled: true, idleMinutes: 5, alwaysOn: [], idleMinutesByPlugin: { "a/b": { mode: "plugin" } } });
+  assert.equal(effectiveIdleMs(factory, "a/b", { idleMinutes: 10, idleSeconds: 20 }), 20_000, "出厂档秒优先于分钟");
+  assert.equal(effectiveIdleMs(factory, "a/b", { idleMinutes: 10 }), 600_000, "没有出厂秒时回退出厂分钟");
+  const customSeconds = normalizeHibernation({ enabled: true, idleMinutes: 5, idleSeconds: 45, alwaysOn: [],
+    idleMinutesByPlugin: { "a/b": { mode: "custom", idleSeconds: 3 } } });
+  assert.equal(effectiveIdleMs(customSeconds, "a/b", { idleSeconds: 20 }), 3_000, "自定义秒压过出厂与全局");
+  const customMinutes = normalizeHibernation({ enabled: true, idleMinutes: 5, alwaysOn: [],
+    idleMinutesByPlugin: { "a/b": { mode: "custom", idleMinutes: 2 } } });
+  assert.equal(effectiveIdleMs(customMinutes, "a/b", { idleSeconds: 20 }), 120_000, "自定义分钟同样压过出厂");
+  // 快照用的 effectiveIdleMinutes：秒级配置向上取整到分钟（0.5 分钟会让页面的数字框判无效）
+  assert.equal(effectiveIdleMinutes(customSeconds, "a/b"), 1);
+  assert.equal(effectiveIdleMinutes(normalizeHibernation({ enabled: true, idleMinutes: 5, idleSeconds: 45, alwaysOn: [] }), "a/b"), 1);
+  assert.equal(effectiveIdleMinutes(globalMinutes, "a/b"), 5);
+  // 磁盘形状：秒级阈值与 hibernation 平级，hibernation 里永远只有旧版认识的三个键
+  const stored = hibernationToRuntime(normalizeHibernation({ enabled: true, idleMinutes: 5, idleSeconds: 45, alwaysOn: [] }));
+  assert.deepEqual(stored, { hibernation: { enabled: true, idleMinutes: 5, alwaysOn: [] }, idleSeconds: 45 });
+  assert.deepEqual(hibernationFromRuntime(stored),
+    { enabled: true, idleMinutes: 5, idleSeconds: 45, alwaysOn: [], idleMinutesByPlugin: {} });
+  assert.equal("idleSeconds" in hibernationFromRuntime({ hibernation: { enabled: true, idleMinutes: 5, alwaysOn: [] } }), false);
+  assert.equal("idleSeconds" in hibernationToRuntime(normalizeHibernation({ enabled: true, idleMinutes: 5 })), false);
+});
+
+test("秒级阈值：轮询间隔自适应，1 秒配置把 500ms 夹到 1000ms，没有秒级配置仍是 15000ms", async t => {
+  const f = await fixture(t, [{ id: "quick", setup: tool("quick_ping") }]);
+  const { runtime, snapshot } = f;
+  const poll = () => (runtime as unknown as { idlePollMs(): number }).idlePollMs();
+  assert.equal(poll(), 15_000, "只配了分钟（全局 1 分钟）时保持旧的 15 秒");
+  await runtime.setHibernation({ ...settings, idleSeconds: 1 });
+  assert.equal(poll(), 1_000, "1 秒 / 2 = 500ms，被夹到 1000ms");
+  assert.equal(snapshot("quick").idleSeconds, 1);
+  await runtime.collectIdle(Date.now() + 2000);
+  assert.equal(snapshot("quick").state, "sleeping", "1 秒阈值到点就睡");
+  // 去掉秒级配置：间隔回到 15 秒
+  await runtime.setHibernation({ ...settings, idleMinutesByPlugin: { quick: { mode: "custom", idleMinutes: 1 } } });
+  assert.equal(poll(), 15_000);
+  assert.equal(snapshot("quick").idleSeconds, null);
+});
+
+test("出厂秒级阈值：plugin.yaml 的 hibernation.idleSeconds 进快照、只在选「出厂默认」时生效", async t => {
+  const f = await fixture(t, [
+    { id: "factory", setup: tool("factory_ping"), manifest: { hibernation: { idleSeconds: 40 } } },
+    { id: "plain", setup: tool("plain_ping") },
+  ]);
+  const { runtime, snapshot } = f;
+  assert.equal(snapshot("factory").pluginIdleSeconds, 40);
+  assert.equal(snapshot("factory").pluginIdleMinutes, null);
+  // 出厂秒也参与最小阈值：40 秒 / 2 = 20 秒，仍被 15 秒封顶
+  assert.equal((runtime as unknown as { idlePollMs(): number }).idlePollMs(), 15_000);
+  // 跟随全局时用全局 1 分钟，不上出厂 40 秒
+  assert.equal(snapshot("factory").idleSeconds, null);
+  await runtime.setHibernation({ ...settings, idleMinutesByPlugin: { factory: { mode: "plugin" } } });
+  assert.equal(snapshot("factory").idleSeconds, 40);
+  await f.idle();
+  assert.equal(snapshot("factory").state, "sleeping", "出厂 40 秒生效");
+  assert.equal(snapshot("plain").state, "sleeping");
+});
+
+test("出厂秒级阈值在启动时就收紧轮询（不用等保存设置）", async t => {
+  const f = await fixture(t, [{ id: "boot", setup: tool("boot_ping"), manifest: { hibernation: { idleSeconds: 2 } } }]);
+  const timer = (f.runtime as unknown as { idleTimer?: { _idleTimeout?: number } }).idleTimer;
+  assert.equal(timer?._idleTimeout, 1_000, "装完清单就按出厂 2 秒重排了轮询");
+});
+
+test("秒级阈值从 config.json 读回：plugin_runtime.idleSeconds 平级、出厂秒生效", async t => {
+  const f = await fixture(t, [{ id: "warm", setup: tool("warm_ping") }], true,
+    { enabled: true, idleMinutes: 5, idleSeconds: 2, alwaysOn: [], idleMinutesByPlugin: {} });
+  const { runtime, snapshot } = f;
+  assert.equal(snapshot("warm").idleSeconds, 2);
+  // 2 秒 / 2 = 1000ms，正好落在下限
+  assert.equal((runtime as unknown as { idlePollMs(): number }).idlePollMs(), 1_000);
+  await runtime.setHibernation({ enabled: true, idleMinutes: 5, idleSeconds: 2, alwaysOn: [], idleMinutesByPlugin: {} });
+  await runtime.collectIdle(Date.now() + 2500);
+  assert.equal(snapshot("warm").state, "sleeping");
 });

@@ -441,8 +441,10 @@ test("channel progress resets a streamed candidate and never replays it for dupl
   await until(() => log.events.some(e => e.type === "chunk"));
   assert.equal((await f.handle.openTurn!(first, { onProgress: duplicate.onProgress })).duplicate, true);
   assert.equal((await turn.append(member)).status, "accepted");
+  const repeated = await f.handle.openTurn!(member, { onProgress: duplicate.onProgress });
   gate.resolve();
   assert.equal((await turn.result()).status, "delivery_failed");
+  assert.deepEqual(await repeated.result(), { ...await turn.result(), messageId: member.messageId, duplicate: true });
   await until(() => log.events.at(-1)?.type === "end");
   const before = structuredClone(log.events);
   assert.deepEqual(before, [
@@ -771,9 +773,12 @@ test("input during a tool preserves the completed action and closes every tool-c
   ] } : answer("已保留第一步，按补充结束"));
   f.tool(async () => { entered.resolve(); await gate.promise; return { ok: true, result: "第一步已确认成功" }; });
   const turn = await open(f.handle, message("tool", "执行两步")); await entered.promise;
-  assert.equal((await turn.append(message("tool-more", "不要执行第二步"))).status, "accepted");
+  const member = message("tool-more", "不要执行第二步");
+  assert.equal((await turn.append(member)).status, "accepted");
+  const repeated = await open(f.handle, member);
   gate.resolve();
   assert.equal((await turn.result()).status, "sent");
+  assert.deepEqual(await repeated.result(), { ...await turn.result(), messageId: member.messageId, duplicate: true });
   assert.deepEqual(f.calls.map(call => call[0]), ["first_action"]);
   assert.equal(f.requests.length, 2);
   const next = f.requests[1], results = next.filter(row => row.role === "tool");
@@ -802,6 +807,89 @@ test("closeInput retains accepted additions and automatic finalization closes in
   autoSendGate.resolve(); await automatic.result();
   const rows = (await f.memory.readSession(turn.sessionId)).filter(row => row.type === "message");
   assert.equal(rows.some(row => ["late", "too-late", "after-final", "旧候选"].includes(row.text)), false);
+});
+
+for (const stage of ["generation", "delivery"]) test(`reopening an accepted member during ${stage} follows only the live result`, { timeout: 10000 }, async t => {
+  const f = await fixture(t), model = f.gate(), send = f.gate(), sending = deferred();
+  f.respond(async () => {
+    if (f.requests.length === 1) { await model.promise; return answer("旧候选"); }
+    return answer();
+  });
+  f.send(async () => { sending.resolve(); await send.promise; });
+  const turn = await open(f.handle, message("leader"));
+  await until(() => f.requests.length === 1);
+  const member = { ...message("member", "按这条补充"), images: [picture()] };
+  assert.equal((await turn.append(member)).status, "accepted");
+  if (stage === "delivery") { model.resolve(); await sending.promise; }
+  const interrupted = await f.admin.backup();
+  const [immediate, delayed] = await Promise.all([open(f.handle, member), open(f.handle, member)]);
+  for (const duplicate of [immediate, delayed]) {
+    assert.equal(duplicate.id, turn.id);
+    assert.equal(duplicate.sessionId, turn.sessionId);
+    assert.equal(duplicate.duplicate, true);
+  }
+  assert.equal((await immediate.append(member)).status, "duplicate");
+  assert.equal((await immediate.append(message("unrelated"))).status, "closed");
+  for (const change of [{ sender: "other" }, { text: "不同正文" }, { images: [picture(true)] }])
+    await rejects(() => open(f.handle, { ...member, ...change }), /内容不一致/);
+
+  let settled = false;
+  const waiting = immediate.result().finally(() => { settled = true; });
+  model.resolve(); await sending.promise; await tick();
+  assert.equal(settled, false, "the adapter has not confirmed delivery");
+  const closing = stage === "delivery" ? f.channels.close() : undefined;
+  send.resolve();
+  const sent = await turn.result();
+  await closing;
+  assert.equal(sent.status, "sent");
+  const expected = { ...sent, messageId: member.messageId, duplicate: true };
+  assert.deepEqual(await waiting, expected);
+  assert.deepEqual(await immediate.result(), expected);
+  assert.deepEqual(await delayed.result(), expected);
+  assert.equal(f.channels["inputTurns"].size, 0);
+  assert.deepEqual(f.deliveries.map(row => row.replyTo), ["leader"]);
+  assert.deepEqual((await f.memory.readSession(turn.sessionId)).filter(row => row.type === "message")
+    .map(row => row.text), ["leader", member.text, "最终答案"]);
+
+  // With the same receipts but no running turn, the host must still refuse replay.
+  const fresh = await f.restart("interrupted");
+  await fresh.admin.restore({ id: interrupted.id });
+  const recovered = await (await open(fresh.handle, member)).result();
+  assert.equal(recovered.status, "uncertain");
+  assert.match(recovered.error!, stage === "generation" ? /生成被中断/ : /发送结果未确认/);
+  assert.equal(recovered.deliveryId, sent.deliveryId);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.deliveries.length, 1);
+});
+
+test("an append winning the reservation race still resolves through its leader after completion", { timeout: 10000 }, async t => {
+  const f = await fixture(t), model = f.gate(), read = deferred(), resume = f.gate();
+  f.respond(async () => { await model.promise; return answer(); });
+  const turn = await open(f.handle, message("leader"));
+  await until(() => f.requests.length === 1);
+  const member = message("member");
+  const channelRoute = f.memory.channelRoute.bind(f.memory);
+  let pause = true;
+  f.memory.channelRoute = (async (key, update, selection) => {
+    const result = await channelRoute(key, update, selection);
+    if (pause && typeof selection === "object" && selection.leader && result === undefined) {
+      pause = false; read.resolve(); await resume.promise;
+    }
+    return result;
+  }) as Memory["channelRoute"];
+  const opening = open(f.handle, member);
+  await read.promise;
+  assert.equal((await turn.append(member)).status, "accepted");
+  model.resolve();
+  const sent = await turn.result();
+  assert.equal(sent.status, "sent");
+  resume.resolve();
+  const duplicate = await opening;
+  assert.equal(duplicate.id, turn.id);
+  assert.deepEqual(await duplicate.result(), { ...sent, messageId: member.messageId, duplicate: true });
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.deliveries.length, 1);
+  assert.equal(f.channels["inputTurns"].size, 0);
 });
 
 test("leader and member duplicates share one result and stay linked after a fresh memory/channel instance", { timeout: 10000 }, async t => {
@@ -974,12 +1062,16 @@ test("caller cancellation and adapter disposal reject additions and suppress lat
       return { text: "不能留下的候选", toolCalls: [{ id: "late", name: "first_action", arguments: "{}" }] };
     });
     const turn = await open(f.handle, message(mode), controller.signal); await entered.promise;
-    await turn.append(message(mode + "-accepted", "取消前已接纳"));
+    const accepted = message(mode + "-accepted", "取消前已接纳");
+    await turn.append(accepted);
+    const repeated = await open(f.handle, accepted);
     if (mode === "signal") controller.abort(Error("synthetic cancel")); else f.handle.dispose();
     assert.equal(requestSignal!.aborted, true);
     assert.equal((await turn.append(message(mode + "-late"))).status, "cancelled");
     gate.resolve();
     assert.equal((await turn.result()).status, "generation_failed");
+    assert.deepEqual(await repeated.result(), { ...await turn.result(), messageId: accepted.messageId, duplicate: true });
+    assert.equal(f.channels["inputTurns"].size, 0);
     const rows = await f.memory.readSession(turn.sessionId);
     assert.equal(rows.some(row => row.type === "message" && row.role === "assistant"), false);
     assert.equal(JSON.stringify(rows).includes("不能留下的候选"), false);
@@ -1050,11 +1142,14 @@ test("an isolated installed plugin uses open, append, close and result through t
   const turn = await f.api.open("one", message("rpc-first", "RPC原始输入")); await entered.promise;
   assert.equal(typeof turn.id, "string"); assert.equal(typeof turn.sessionId, "string");
   assert.equal((await f.api.append("one", message("rpc-second", "RPC追加输入"))).status, "accepted");
+  const repeated = await f.api.open("member", message("rpc-second", "RPC追加输入"));
+  assert.equal(repeated.id, turn.id); assert.equal(repeated.duplicate, true);
   await f.api.close("one");
   assert.equal((await f.api.append("one", message("rpc-closed"))).status, "closed");
   gate.resolve();
   const result = await f.api.result("one");
   assert.equal(result.status, "sent"); assert.equal(result.text, "RPC最终回复");
+  assert.deepEqual(await f.api.result("member"), { ...result, duplicate: true, messageId: "rpc-second" });
   assert.equal((await f.api.result("one")).deliveryId, result.deliveryId);
   assert.equal(f.requests.length, 2); assert.match(JSON.stringify(f.requests[1]), /RPC追加输入/);
   const delivered = await f.api.deliveries();

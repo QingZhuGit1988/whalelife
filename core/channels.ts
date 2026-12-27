@@ -101,6 +101,12 @@ type Registration = {
   controller: AbortController;
   handle: ChannelHandle;
 };
+type InputTurnEntry = {
+  fingerprint: string;
+  promise: Promise<ChannelTurn>;
+  /** Only set on the entry that actually started generation and delivery. */
+  completion?: Promise<ChannelResult>;
+};
 type Receipt = {
   type: "channel_receipt";
   channel_key: string;
@@ -170,7 +176,7 @@ export class Channels {
   private registrations = new Map<string, Registration>();
   private removingPersonas = new Set<string>();
   private flights = new Map<string, { fingerprint?: string; promise: Promise<ChannelResult> }>();
-  private inputTurns = new Map<Registration, Map<string, { fingerprint: string; promise: Promise<ChannelTurn> }>>();
+  private inputTurns = new Map<Registration, Map<string, InputTurnEntry>>();
   private transportQueues = new Map<string, Promise<unknown>>();
   private bindingQueue: Promise<unknown> = Promise.resolve();
   private routeOperations = new Map<string, number>();
@@ -673,7 +679,7 @@ export class Channels {
     const key = this.key(reg, message.peer), groupKey = hash([key, message.messageId, "in"]);
     const identity = inputIdentity(message.sender, message.text, message.images);
     const { fingerprint } = identity;
-    const groups = this.inputTurns.get(reg) ?? new Map<string, { fingerprint: string; promise: Promise<ChannelTurn> }>();
+    const groups = this.inputTurns.get(reg) ?? new Map<string, InputTurnEntry>();
     this.inputTurns.set(reg, groups);
     const existing = groups.get(groupKey);
     if (existing) {
@@ -692,28 +698,34 @@ export class Channels {
       if (next.peer !== message.peer || next.sender !== message.sender) throw Error("追加输入必须来自同一渠道对象和发送者");
       return next;
     };
-    const closed = (saved: StoredReceipt): ChannelTurn => ({
-      id: saved.receipt.group_id ?? "turn_" + hash([key, message.messageId]), sessionId: saved.sessionId, duplicate: true,
-      append: async value => {
-        const next = checkMember(value);
-        if (signal.aborted) return { status: "cancelled", messageId: next.messageId };
-        this.alive(reg);
-        const previous = await this.receipt(key, next.messageId, "in");
-        if (previous && previous.receipt.fingerprint !== inputIdentity(next.sender, next.text, next.images).fingerprint) throw Error("相同消息 ID 的内容不一致");
-        const same = next.messageId === message.messageId || (saved.receipt.group_id && saved.receipt.group_id === previous?.receipt.group_id);
-        return { status: previous && same ? "duplicate" : "closed", messageId: next.messageId };
-      },
-      closeInput: async () => {}, result: async () => this.result(saved.sessionId, saved.receipt, true),
-    });
-    let launched = false;
+    const closed = (saved: StoredReceipt): ChannelTurn => {
+      if (saved.receipt.fingerprint !== fingerprint) throw Error("相同消息 ID 的内容不一致");
+      // Pin only the leader's result when the member is reopened. Its first result()
+      // may come after cleanup. A stored group with no live leader is never replayed.
+      const leader = saved.receipt.group_message_id;
+      const completion = leader && groups.get(hash([key, leader, "in"]))?.completion;
+      return {
+        id: saved.receipt.group_id ?? "turn_" + hash([key, message.messageId]), sessionId: saved.sessionId, duplicate: true,
+        append: async value => {
+          const next = checkMember(value);
+          if (signal.aborted) return { status: "cancelled", messageId: next.messageId };
+          this.alive(reg);
+          const previous = await this.receipt(key, next.messageId, "in");
+          if (previous && previous.receipt.fingerprint !== inputIdentity(next.sender, next.text, next.images).fingerprint) throw Error("相同消息 ID 的内容不一致");
+          const same = next.messageId === message.messageId || (saved.receipt.group_id && saved.receipt.group_id === previous?.receipt.group_id);
+          return { status: previous && same ? "duplicate" : "closed", messageId: next.messageId };
+        },
+        closeInput: async () => {},
+        result: async () => completion
+          ? { ...await completion, messageId: message.messageId, duplicate: true }
+          : this.result(saved.sessionId, saved.receipt, true),
+      };
+    };
     const opening = this.operation(reg, signal, () => this.lease(reg, message.peer, async () => {
       const id = await this.resolve(reg, message.peer);
       return this.tracked(id, async () => {
         const previous = await this.receipt(key, message.messageId, "in");
-        if (previous) {
-          if (previous.receipt.fingerprint !== fingerprint) throw Error("相同消息 ID 的内容不一致");
-          return closed(previous);
-        }
+        if (previous) return closed(previous);
         this.alive(reg, signal);
         const groupId = "turn_" + hash([key, message.messageId]);
         let receipt: Receipt = { type: "channel_receipt", channel_key: key, external_message_id: message.messageId,
@@ -723,8 +735,12 @@ export class Channels {
           ...(message.senderProfile && { input_sender_profile: message.senderProfile }), received_at: route.receivedAt };
         const reserved = await this.save(id, route, receipt, "reserve");
         if (reserved) {
-          if (reserved.receipt.fingerprint !== fingerprint) throw Error("相同消息 ID 的内容不一致");
-          return closed(reserved);
+          if (!reserved.receipt.group_message_id) return closed(reserved);
+          // An append won the reservation race. Its raw receipt stays pending
+          // forever, so consult the linked leader just as on the initial read.
+          const linked = await this.receipt(key, message.messageId, "in");
+          if (!linked) throw Error("组回复回执缺失，不能重放");
+          return closed(linked);
         }
         const inbox = new TurnInput({ messageId: message.messageId, text: message.text, images: route.images, senderProfile: message.senderProfile,
           receivedAt: route.receivedAt!, timezone: route.timezone! }, route.signal!);
@@ -759,7 +775,7 @@ export class Channels {
           });
         // The host owns the flight even when the caller has not invoked result() yet.
         void completion.catch(() => {});
-        launched = true;
+        entry.completion = completion;
         return {
           id: groupId, sessionId: id,
           append: async (value: IncomingMessage): Promise<TurnAppendResult> => {
@@ -794,7 +810,7 @@ export class Channels {
       });
     }));
     const promise = opening.finally(() => {
-      if (!launched) {
+      if (!entry.completion) {
         // A duplicate's closed handle can itself be captured by the plugin callback.
         route.progress?.releaseUnused();
         delete route.images;
@@ -802,7 +818,8 @@ export class Channels {
         if (!groups.size) this.inputTurns.delete(reg);
       }
     });
-    groups.set(groupKey, { fingerprint, promise });
+    const entry: InputTurnEntry = { fingerprint, promise };
+    groups.set(groupKey, entry);
     return promise;
   }
   private generate(id: string, text: string, route: ChannelRoute, onChunk: (text: string) => void = () => {}, onContext?: (value: any) => void, expectedPersona?: string, images?: { mimeType: string; data: Uint8Array }[], input?: TurnInput) {

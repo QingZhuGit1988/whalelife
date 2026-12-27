@@ -5,7 +5,7 @@
 import { api, escapeHTML as e, availableModels } from "./api.js";
 import { icon, whale } from "./icons.js";
 import { renderRich, detailsState, applyDetailsState, hasVisibleText, avatarLabel } from "./rich.js";
-import { renderModels, bindModels } from "./models.js";
+import { renderModels, bindModels, syncModelBinding } from "./models.js";
 import { renderPersonas, bindPersonas } from "./personas.js";
 import { watchEditors } from "./persona-transfer.js";
 import { renderMemory, bindMemory, loadMemory } from "./memory.js";
@@ -16,6 +16,7 @@ import { togglePassword } from "./console-access.js";
 import { extensionPage, extensionNavigation, extensionActiveKey, extensionSignature, updateExtensionContent } from "./extensions.js";
 import {
   renderOverview,
+  renderOverviewSummary,
   bindOverview,
   renderBindings,
   bindBindings,
@@ -1282,7 +1283,7 @@ class ConsoleApp {
       ),
     };
   }
-  async saveConfig(next) {
+  async saveConfig(next, { bindingsOnly = false } = {}) {
     const before = this.state.config;
     const result = await api("/api/model-config", next);
     if (this.state.config === before) {
@@ -1301,12 +1302,24 @@ class ConsoleApp {
         const latest = await api("/api/model-config");
         if (this.state.config === current) this.state.config = latest;
       }
+      // 只沿用本窗口刚确认的绑定修改。状态栏刷新较慢时，编辑器也能立即保存。
+      const { config, modelDraft } = this.state;
+      if (bindingsOnly && !this.state.modelSaving && modelDraft && modelDraft.revision !== config.revision) {
+        if (modelDraft.revision === next.revision && before.revision === next.revision &&
+            config.revision === result.revision) syncModelBinding(this, before);
+        else if (this.state.page === "models") this.render();
+      }
       await this.refreshStatus();
       this.toast("配置已保存，将用于下一次请求");
     } catch {
       this.toast("配置已保存，刷新状态失败，请稍后刷新核对，无需重复保存。", true);
     }
-    if (this.state.page === "chat" || (this.state.page === "bindings" && !this.bindingsDirty)) this.render();
+    const { page } = this.state;
+    if (page === "overview") {
+      // 保留概览下方正在编辑的网络、访问设置。
+      const summary = this.content.querySelector("[data-overview-summary]");
+      if (summary) summary.innerHTML = renderOverviewSummary(this);
+    } else if (page === "chat" || (page === "bindings" && !this.bindingsDirty)) this.render();
   }
   toast(message, error = false) {
     clearTimeout(this.toastTimer);

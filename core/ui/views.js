@@ -33,15 +33,13 @@ const activeChat = (app) => {
     (m) => m.id === (persona?.model || app.state.config.bindings.chat),
   );
 };
-export function renderOverview(app) {
+export function renderOverviewSummary(app) {
   const { status: s, config: c } = app.state;
   const chat = activeChat(app);
   const embed = c.models.find((m) => m.id === c.bindings.embedding);
   const extensions = extensionPlugins(s);
   const active = extensions.filter((p) => p.status === "active").length;
-  return `<div class="page-heading"><div><div class="eyebrow">YOUR LOCAL WORKSPACE</div><h1>欢迎回来</h1><p>鲸鲸已就绪。模型、记忆与插件，都在这里。</p></div><div class="heading-actions"><span class="badge green"><i class="status-dot"></i>核心运行中</span></div></div>
- <section class="host-update panel" aria-label="WhaleLife 本体更新" data-host-update>${hostUpdateContent(app)}</section>
- <div class="stats-grid">${[
+  return `<div class="stats-grid">${[
    [
      "可用模型",
      availableModels(c).length + "",
@@ -102,7 +100,13 @@ export function renderOverview(app) {
    )
    .join(
      "",
-   )}<div class="hint" style="margin-top:22px">${icon("info")}<span>连接测试结果可在模型服务页面查看。使用配置只会切换之后发起的请求。</span></div></div></section></div>
+   )}<div class="hint" style="margin-top:22px">${icon("info")}<span>连接测试结果可在模型服务页面查看。使用配置只会切换之后发起的请求。</span></div></div></section></div>`;
+}
+export function renderOverview(app) {
+  const c = app.state.config;
+  return `<div class="page-heading"><div><div class="eyebrow">YOUR LOCAL WORKSPACE</div><h1>欢迎回来</h1><p>鲸鲸已就绪。模型、记忆与插件，都在这里。</p></div><div class="heading-actions"><span class="badge green"><i class="status-dot"></i>核心运行中</span></div></div>
+ <section class="host-update panel" aria-label="WhaleLife 本体更新" data-host-update>${hostUpdateContent(app)}</section>
+ <div data-overview-summary>${renderOverviewSummary(app)}</div>
  <section class="panel startup-preference" aria-labelledby="console-preferences-title"><div class="panel-header"><h2 id="console-preferences-title">控制台设置</h2></div>
  <div class="panel-body"><fieldset data-startup-controls aria-labelledby="console-preferences-title"${app.pendingOpenBrowser !== undefined || app.consoleAccess?.saving ? " disabled" : ""}>
  <div class="pref-row"><div class="pref-info"><label class="pref-title" for="open-browser-on-start">启动时自动打开控制台</label>
@@ -316,7 +320,7 @@ export function bindBindings(app) {
     for (const key of ["chat", "embedding", "rerank", "image", "stt", "tts"])
       next.bindings[key] = data.get("binding_" + key) || null;
     try {
-      await app.saveConfig(next);
+      await app.saveConfig(next, { bindingsOnly: true });
     } catch (error) {
       if (form.isConnected === false) app.toast(error.message, true);
       else errorBox.textContent = error.message;

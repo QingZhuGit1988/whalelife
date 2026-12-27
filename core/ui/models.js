@@ -255,6 +255,26 @@ function selectedDraft(app, models) {
   app.state.modelSelection = selected.id;
   return (app.state.modelDraft = draftFor(app, selected));
 }
+export function syncModelBinding(app, before) {
+  const { config, modelDraft: d, page } = app.state;
+  const selected = config.bindings[d.type];
+  if (d.use === (before.bindings[d.type] === d.id)) d.use = selected === d.id;
+  d.revision = config.revision;
+  // 费用确认和检测结果绑定原版本，更新后不得沿用。
+  d.cacheDiagnostics?.controller?.abort();
+  delete d.cacheDiagnostics;
+  d.compatibilityRun?.abort();
+  if (page !== "models") return;
+  // 原地同步使用标记，避免在用户连续输入时替换编辑器、丢失光标。
+  const form = app.content.querySelector("#connection-form");
+  if (!form) return;
+  const use = form.querySelector("#setting-use");
+  if (use) use.checked = d.use;
+  for (const row of app.content.querySelectorAll("[data-edit-model]"))
+    row.querySelector("[data-current-model]").hidden = row.dataset.editModel !== selected;
+  const panel = form.querySelector(".model-cache");
+  if (panel) panel.innerHTML = cachePanelBody(app, d);
+}
 export function renderModels(app) {
   // A full render replaces the request's form. Stop its diagnostic work as well
   // as rejecting late results; normal diagnostic updates only touch the DOM.
@@ -621,7 +641,7 @@ function renderConnectionModels(app, d) {
   const models = visibleModels(app.state.config, d.type).filter(
     (m) => m.provider === d.providerId,
   );
-  return `<section class="connection-models"><div class="settings-section-title"><h3>已配置的模型 <span class="badge">${models.length}</span></h3><div class="row"><button type="button" class="btn small tonal" data-fetch-models ${!["openai-compatible", "dashscope"].includes(d.protocol) ? 'disabled title="此协议请自定义添加模型，或使用对应插件获取模型列表"' : ""}>${icon("download")}获取模型列表</button><button type="button" class="btn small" data-custom-model>${icon("plus")}自定义模型</button></div></div><div id="model-list-error" class="form-error" role="alert"></div>${d.protocol === "dashscope" ? '<p class="hint">此连接使用百炼原生嵌入接口，获取文本嵌入模型。千问对话和识图模型请在“对话”中配置百炼兼容接口。</p>' : ""}${models.map((m) => `<button type="button" class="configured-model ${d.id === m.id ? "selected" : ""}" data-edit-model="${e(m.id)}"><span><strong>${e(m.name)}</strong><small>${e(m.model)}</small></span><span class="badge ${m.enabled ? "green" : ""}">${m.enabled ? "已启用" : "已停用"}</span>${app.state.config.bindings[d.type] === m.id ? '<span class="badge">当前使用</span>' : ""}<span class="btn small link">编辑 ${icon("sliders")}</span></button>`).join("") || '<p class="muted">填写下方连接后，获取模型列表并勾选添加，也可手动填写模型。</p>'}</section>`;
+  return `<section class="connection-models"><div class="settings-section-title"><h3>已配置的模型 <span class="badge">${models.length}</span></h3><div class="row"><button type="button" class="btn small tonal" data-fetch-models ${!["openai-compatible", "dashscope"].includes(d.protocol) ? 'disabled title="此协议请自定义添加模型，或使用对应插件获取模型列表"' : ""}>${icon("download")}获取模型列表</button><button type="button" class="btn small" data-custom-model>${icon("plus")}自定义模型</button></div></div><div id="model-list-error" class="form-error" role="alert"></div>${d.protocol === "dashscope" ? '<p class="hint">此连接使用百炼原生嵌入接口，获取文本嵌入模型。千问对话和识图模型请在“对话”中配置百炼兼容接口。</p>' : ""}${models.map((m) => `<button type="button" class="configured-model ${d.id === m.id ? "selected" : ""}" data-edit-model="${e(m.id)}"><span><strong>${e(m.name)}</strong><small>${e(m.model)}</small></span><span class="badge ${m.enabled ? "green" : ""}">${m.enabled ? "已启用" : "已停用"}</span><span class="badge" data-current-model ${app.state.config.bindings[d.type] === m.id ? "" : "hidden"}>当前使用</span><span class="btn small link">编辑 ${icon("sliders")}</span></button>`).join("") || '<p class="muted">填写下方连接后，获取模型列表并勾选添加，也可手动填写模型。</p>'}</section>`;
 }
 export function configWithModels(next, d, choices) {
   if (d.isNew && !d.model.trim()) {

@@ -80,7 +80,7 @@ test("overview saves the startup switch immediately and restores its value after
 
 // Import the browser renderer without a DOM or network so these fixtures can
 // exercise the same filtering and escaping used by the actual settings page.
-const { visibleModels, templatesFor, renderModels, bindModels } = await import(
+const { visibleModels, templatesFor, renderModels, bindModels, syncModelBinding } = await import(
   new URL("../core/ui/models.js", import.meta.url).href
 );
 
@@ -776,11 +776,12 @@ test("the repair dialog escapes legacy names and backend diagnostic text", () =>
 });
 
 async function settingsController(app: any, api: (path: string, next?: any) => Promise<unknown>) {
+  const { renderOverviewSummary } = await import(new URL("../core/ui/views.js", import.meta.url).href);
   const source = await readFile(new URL("../core/ui/app.js", import.meta.url), "utf8");
   const controller = source.slice(source.indexOf("class ConsoleApp {"), source.indexOf("const app = new ConsoleApp();"));
   const notices: string[] = [];
   const prototype = runInNewContext(controller + "\nConsoleApp.prototype", {
-    api, $: () => ({ open: false }), refreshBindingSession: (ui: any) => ui.refreshSessionList(),
+    api, renderOverviewSummary, syncModelBinding, $: () => ({ open: false }), refreshBindingSession: (ui: any) => ui.refreshSessionList(),
   });
   Object.setPrototypeOf(app, prototype);
   app.authenticated = true;
@@ -813,6 +814,164 @@ test("模型保存成功后仅状态刷新失败，清理草稿并用新版本�
     await second.form.onsubmit({ preventDefault() {} });
     assert.deepEqual(calls, ["revision-one", "/api/status", "revision-two", "/api/status"]);
   });
+});
+
+for (const earlyEdit of [false, true]) test(
+  "绑定保存中切到模型管理，" + (earlyEdit ? "保留回执前输入" : "回执后开始编辑") + "并保留最新对话绑定",
+  async () => {
+    const app = appFor(fixture(), "chat"), original = structuredClone(app.state.config);
+    app.state.page = "bindings";
+    const selected = { ...original, bindings: { ...original.bindings, chat: "shared-chat" } };
+    const writes: any[] = [];
+    let enteredStatus!: () => void, releaseStatus!: () => void;
+    const refreshing = new Promise<void>(resolve => { enteredStatus = resolve; });
+    const statusGate = new Promise<void>(resolve => { releaseStatus = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await settingsController(app, async (path, input) => {
+      if (path === "/api/status") {
+        if (writes.length === 1) {
+          enteredStatus();
+          await statusGate;
+        }
+        return {};
+      }
+      writes.push(input);
+      if (writes.length === 1) await gate;
+      return { ...input, revision: "saved-" + writes.length };
+    });
+    await withFormData(async () => {
+      const saving = app.saveConfig(selected, { bindingsOnly: true });
+      app.state.page = "models";
+      const editor = formHarness(app);
+      app.render = () => assert.fail("保存回执不能打断正在输入的编辑器");
+      Object.defineProperty(editor.node("#setting-use"), "checked", {
+        set(value) { if (value) editor.form.values.set("use", "on"); else editor.form.values.delete("use"); },
+      });
+      const badge = { hidden: false };
+      app.content.querySelectorAll = () => [{ dataset: { editModel: editor.draft.id }, querySelector: () => badge }];
+      assert.equal(editor.draft.use, true);
+      const edit = () => {
+        editor.form.values.set("model", "edited-id");
+        editor.form.oninput();
+      };
+      if (earlyEdit) edit();
+      const diagnostics = new AbortController();
+      editor.draft.cacheDiagnostics = { controller: diagnostics, report: { confirm_token: "old" } };
+      release();
+      await refreshing; // 状态请求尚未返回时，模型编辑器就应能使用刚确认的版本。
+      assert.equal(editor.draft.revision, "saved-1");
+      assert.equal(editor.form.values.has("use"), false);
+      assert.equal(badge.hidden, true);
+      assert.equal(editor.draft.dirty, earlyEdit);
+      assert.equal(editor.draft.cacheDiagnostics, undefined);
+      assert.equal(diagnostics.signal.aborted, true);
+      assert.doesNotMatch(editor.node(".model-cache").innerHTML, /确认费用并运行对照测试/);
+      app.render = () => {};
+      if (!earlyEdit) edit();
+      assert.equal(editor.form.values.get("model"), "edited-id");
+      assert.equal(editor.draft.dirty, true);
+      assert.equal(writes.length, 1);
+      await editor.form.onsubmit({ preventDefault() {} });
+      assert.equal(writes.length, 2);
+      assert.equal(writes[1].revision, "saved-1");
+      assert.equal(writes[1].models[0].model, "edited-id");
+      assert.equal(writes[1].bindings.chat, "shared-chat");
+      releaseStatus();
+      await saving;
+      assert.equal(app.state.config.revision, "saved-2");
+    });
+  },
+);
+
+for (const isNew of [false, true]) test(
+  "迟到的绑定回执不覆盖主动勾选的" + (isNew ? "新建模型" : "已有模型") + "，手动保存才生效",
+  async () => {
+    const app = appFor(fixture(), "chat");
+    const writes: any[] = [];
+    await settingsController(app, async (path, input) => {
+      if (path === "/api/status") return {};
+      writes.push(input);
+      return { ...input, revision: "saved-" + writes.length };
+    });
+    app.state.page = "bindings";
+    const next = structuredClone(app.state.config);
+    next.bindings.embedding = "shared-embedding";
+    const saving = app.saveConfig(next, { bindingsOnly: true });
+    app.state.page = "models";
+    app.state.modelSelection = "shared-chat";
+    if (isNew) {
+      renderModels(app);
+      Object.assign(app.state.modelDraft, { id: "fresh-chat", providerId: "fresh", isNew, dirty: true });
+    }
+    await withFormData(async () => {
+      const { draft, node, form } = formHarness(app);
+      assert.equal(draft.use, false);
+      form.values.set("use", "on");
+      form.oninput();
+      await saving;
+      assert.equal(draft.use, true);
+      assert.equal(node("#setting-use").checked, true);
+      assert.equal(writes.length, 1);
+      assert.equal(app.state.config.bindings.chat, "deepseek-chat");
+      await form.onsubmit({ preventDefault() {} });
+      assert.equal(writes.length, 2);
+      assert.equal(writes[1].revision, "saved-1");
+      assert.equal(writes[1].bindings.chat, draft.id);
+      assert.equal(writes[1].bindings.embedding, "shared-embedding");
+      assert.equal(writes[1].models.length, isNew ? 5 : 4);
+    });
+  },
+);
+
+test("另一窗口已经修改配置时，迟到的绑定回执不能给旧模型草稿换上新版本", async () => {
+  const app = appFor(fixture(), "chat"), original = structuredClone(app.state.config);
+  const elsewhere = { ...original, revision: "other-window" };
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const writes: any[] = [];
+  await settingsController(app, async (path, input) => {
+    if (path === "/api/status") return {};
+    if (!input) return elsewhere;
+    writes.push(input);
+    if (writes.length > 1) throw Error("其他窗口已修改");
+    await gate;
+    return { ...input, revision: "saved" };
+  });
+  await withFormData(async () => {
+    const saving = app.saveConfig(original, { bindingsOnly: true });
+    app.state.page = "models";
+    let editor = formHarness(app);
+    app.render = () => { editor = formHarness(app); };
+    editor.form.values.set("model", "unsaved-draft");
+    editor.form.oninput();
+    app.state.config = elsewhere;
+    release();
+    await saving;
+    assert.equal(app.state.config.revision, "other-window");
+    assert.equal(editor.draft.revision, "revision-one");
+    await editor.form.onsubmit({ preventDefault() {} });
+    assert.equal(writes[1].revision, "revision-one");
+    assert.match(editor.node("#connection-error").textContent, /其他窗口/);
+    assert.equal(editor.draft.model, "unsaved-draft");
+  });
+});
+
+test("绑定回执到达时概览只更新摘要，保留下方正在编辑的设置", async () => {
+  const app = appFor(fixture(), "chat");
+  const status = { persona: "one", memory: { files: 0, bytes: 0 }, plugins: [] };
+  app.state.status = status;
+  app.state.page = "bindings";
+  const next = { ...app.state.config, activePersona: "two", personas: [{ id: "two", name: "小河", model: "shared-chat" }] };
+  await settingsController(app, async (_path, input) => input ? { ...input, revision: "saved" } : status);
+  const summary = { innerHTML: "" };
+  app.content = { querySelector: (key: string) => key === "[data-overview-summary]" ? summary : null };
+  app.render = () => assert.fail("不能重绘概览中的其他表单");
+  const saving = app.saveConfig(next, { bindingsOnly: true });
+  app.state.page = "overview";
+  await saving;
+  assert.match(summary.innerHTML, /小河/);
+  assert.match(summary.innerHTML, /共享服务对话/);
 });
 
 test("旧读取晚于使用配置保存结束，不能覆盖已确认的人格或版本", async () => {

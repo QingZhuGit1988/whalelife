@@ -274,6 +274,33 @@ for (const permission of ["full", "off"] as const) {
   });
 }
 
+for (const body of ["", "\n那天去了石桥。"]) {
+  test("only a requested literal copy preserves a pasted label across turns" + (body ? " with prose" : ""), async t => {
+    const replies: Reply[] = [{ text: "知道了。" }];
+    const f = await fixture(t, replies);
+    await f.chat("我在整理对话。");
+    const first = (await f.app.memory.readSession(f.id)).find((row: any) => row.role === "user");
+    const label = renderHistory([{ ...first, content: first.text }], first.timezone)[0].content.split("\n")[0];
+    const original = label + body;
+    replies.push({ text: "收到了。" }, { text: [...original] }, { text: [label, "\n正常聊天。"] },
+      { text: [...label] }, { text: [label + "\n好的。"] });
+    await f.chat(original);
+    const chunks: string[] = [];
+    assert.equal(await f.chat("请把我上一条输入一字不差地发回来，不添加解释。", s => chunks.push(s)), original);
+    assert.equal(chunks.join(""), original);
+    assert.equal(await f.chat("继续", s => chunks.push(s)), "正常聊天。");
+    assert.equal(await f.chat("请完整引用上一条消息的历史来源标签，只输出该标签。", s => chunks.push(s)), label);
+    assert.equal(await f.chat("不要完整引用历史来源标签。", s => chunks.push(s)), "好的。");
+    assert.equal(chunks.join(""), original + "正常聊天。" + label + "好的。");
+    const rows = await f.app.memory.readSession(f.id);
+    assert.equal(rows.filter((r: any) => r.role === "user" && r.text === original).length, 1);
+    assert.deepEqual(rows.filter((r: any) => r.role === "assistant").map((r: any) => r.text),
+      ["知道了。", "收到了。", original, "正常聊天。", label, "好的。"]);
+    assert.equal(f.requests.length, 6);
+    assert.equal(f.actions(), 0);
+  });
+}
+
 const withoutOpener = wrappedCall.split("\n").slice(1).join("\n");
 const standaloneInvoke = withoutOpener.split("\n").slice(0, -1).join("\n");
 const misspelledOpener = wrappedCall.replace("tool_calls>", "toolcalls>");

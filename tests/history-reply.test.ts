@@ -4,7 +4,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { HistoryReply, requestsHistoryExample } from "../core/history-reply.ts";
+import { HistoryReply, historyLiteralInputs, requestsHistoryExample } from "../core/history-reply.ts";
 import { renderHistory } from "../core/provenance.ts";
 
 const labels = new Set<string>();
@@ -74,4 +74,72 @@ test("ordinary text is immediate, one multi-line delta does not multiply callbac
   assert.deepEqual(chunks, ["普通话", many]);
   stream.finish();
   assert.deepEqual(chunks, ["普通话", many]);
+});
+
+test("a closing bracket inside a channel name does not end the host prefix", () => {
+  const platform = "【写生】小组】";
+  const seen = new Set<string>();
+  const [message] = renderHistory([{ ...row, origin: { ...row.origin, platform } }], row.timezone, false, seen);
+  const label = message.content.split("\n")[0];
+  assert.ok(label.includes(platform));
+  const partial = label.slice(0, label.indexOf("；消息时间 ") + "；消息时间 20".length);
+  const text = label + "\n春天见。\r\n" + label + "带上画笔。\n" + partial;
+  for (let split = 0; split <= text.length; split++) {
+    const chunks: string[] = [];
+    const reply = new HistoryReply(seen, [], chunk => chunks.push(chunk));
+    reply.push(text.slice(0, split));
+    reply.push(text.slice(split));
+    reply.finish();
+    assert.equal(chunks.join(""), "春天见。\r\n带上画笔。");
+  }
+  for (const [source, expected, inputs] of [
+    [text, "春天见。\r\n带上画笔。", []],
+    [label, "", []],
+    [label, label, [label]],
+    [label.replace("小组", "小队"), label.replace("小组", "小队"), []],
+    [label.slice(0, label.indexOf("】") + 1), label.slice(0, label.indexOf("】") + 1), []],
+    ["~~~\n" + label + "\n~~~", "~~~\n" + label + "\n~~~", []],
+  ] as const) {
+    const chunks: string[] = [];
+    const reply = new HistoryReply(seen, inputs, chunk => chunks.push(chunk));
+    for (const char of source) reply.push(char);
+    reply.finish();
+    assert.equal(chunks.join(""), expected);
+    assert.equal(reply.project(source), expected);
+  }
+});
+
+test("explicit full citation of a history label excludes requests to stop showing it", () => {
+  assert.equal(requestsHistoryExample("请完整引用上一条消息的历史来源标签，只输出该标签。"), true);
+  assert.equal(requestsHistoryExample("请完整引用上一条消息的历史来源标签，不要添加解释。"), true);
+  assert.equal(requestsHistoryExample("不用解释，请原样输出历史来源标签。"), true);
+  assert.equal(requestsHistoryExample("不要添加解释，也不要逐字输出历史来源标签。"), false);
+  assert.equal(requestsHistoryExample("不要完整引用历史来源标签。"), false);
+  assert.equal(requestsHistoryExample("完整引用这首诗。历史来源标签不用给我。"), false);
+});
+
+test("copying the previous input cannot exempt labels from a different speaker, hidden history or background", () => {
+  const source = { channel: "gallery", account: "studio", peer: "room", sender: "A" };
+  const pasted = { ...source, type: "message", role: "user", text: full };
+  const ask = ["请把我上一条输入一字不差地发回来，不添加解释。"];
+  const assistant = { ...pasted, role: "assistant" };
+  verify(full, full, historyLiteralInputs(ask, [pasted, assistant], 2, source));
+  verify(full, full, historyLiteralInputs(["请把我上一条输入一字不差地发回来，不要添加解释。"], [pasted], 1, source));
+  verify(full, "", historyLiteralInputs(ask, [pasted, assistant], 1, source));
+  verify(full, "", historyLiteralInputs(ask, [pasted, { ...pasted, text: "新问题" }], 2, source));
+  for (const change of [
+    { sender: "B" }, { channel: "web" }, { account: "elsewhere" }, { peer: "another" },
+    { role: "assistant" }, { type: "plugin_context" }, { transient: true }, { context_scope: "task" },
+  ]) verify(full, "", historyLiteralInputs(ask, [{ ...pasted, ...change }], 1, source));
+  for (const input of ["继续", "上一条讲的是什么？", "别再原样复述我上一条输入", "请逐字解释这个词。上条不用看。",
+    "不要一字不差地复述我上一条输入，只要总结。", "请把我上一条原样发回来，不要添加解释，也别再输出原文。"])
+    verify(full, "", historyLiteralInputs([input], [pasted], 1, source));
+});
+
+test("an unrelated closed label does not delay the rest of a streaming line", () => {
+  const chunks: string[] = [];
+  const reply = new HistoryReply(labels, [], chunk => chunks.push(chunk));
+  const text = "【历史来源 待考】这里是正文";
+  reply.push(text);
+  assert.deepEqual(chunks, [text]);
 });

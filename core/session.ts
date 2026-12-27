@@ -14,7 +14,7 @@ import { glmToolProvider } from "./glm-compat.ts";
 import { reasoningLanguageMessages } from "./reasoning-language.ts";
 import { EmptyModelResponseError, incompleteToolMessage, ToolStreamGuard } from "./model-response-error.ts";
 import { requestsProtocolExample, ToolProtocolStream } from "./tool-protocol-stream.ts";
-import { HistoryReply, requestsHistoryExample } from "./history-reply.ts";
+import { HistoryReply, historyLiteralInputs, requestsHistoryExample } from "./history-reply.ts";
 import { promptText, toolContentMessage, TOOL_CONTENT_LIMITS } from "./tool-content.ts";
 import { channelImageParts, containsAttachedImageBytes, isUnsupportedChannelImage, safeChannelDescription, withPrivateChannelImages } from "./channel-images.ts";
 import type { ChannelImage, ChatMessage, InferencePerformance, TransientContext, SessionBackgroundInput, SessionBackgroundReceipt } from "./plugin-api.ts";
@@ -998,7 +998,8 @@ export class Sessions {
         const displayChunk = progress && !privatePreview
           ? (text: string) => progress.push({ type: "chunk", round: round + 1, text }) : onChunk;
         const historyReply = labels.size && !userInputs.some(requestsHistoryExample)
-          ? new HistoryReply(labels, userInputs, displayChunk) : undefined;
+          ? new HistoryReply(labels, historyLiteralInputs(userInputs, diaryApplied ? diary.remaining : short.remaining,
+            recent.length, source), displayChunk) : undefined;
         const display = historyReply?.push ?? displayChunk;
         const stream = activeTools.length && !literalExample ? new ToolProtocolStream(display) : undefined;
         const emit = stream?.push ?? display;

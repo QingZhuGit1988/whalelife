@@ -515,7 +515,9 @@ class ConsoleApp {
     this.updateChatControls();
     try {
       await this.syncSession({ id });
-      this.render();
+      if (this.state.page === "bindings" && this.bindingFieldsDirty)
+        refreshBindingSession(this, { applied: true });
+      else this.render();
     } finally {
       this.sessionChanging = false;
       this.updateChatControls();
@@ -2081,7 +2083,9 @@ class ConsoleApp {
     this.updateChatControls();
     try {
       await this.syncSession({ create: true });
-      this.render();
+      if (this.state.page === "bindings" && this.bindingFieldsDirty)
+        refreshBindingSession(this, { applied: true });
+      else this.render();
     } catch (error) {
       this.toast(error.message, true);
     } finally {

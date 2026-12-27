@@ -179,7 +179,7 @@ export function updateSessionChoice(app, select, apply, errorBox) {
 }
 
 // 解码或会话同步结束后可能已在编辑模型或人格，只刷新会话信息。
-export function refreshBindingSession(app) {
+export function refreshBindingSession(app, { applied = false } = {}) {
   const select = document.querySelector("#active-session");
   if (!select) return;
   const picked = select.selectedOptions[0];
@@ -187,7 +187,7 @@ export function refreshBindingSession(app) {
   current.querySelector("strong").textContent = sessionName(app.state);
   current.querySelector("small").textContent = app.state.session;
   select.innerHTML = bindingSessionOptions(app);
-  select.value = picked && !picked.defaultSelected ? picked.value : app.state.session;
+  select.value = !applied && picked && !picked.defaultSelected ? picked.value : app.state.session;
   const errorBox = document.querySelector("#session-switch-error");
   errorBox.textContent = "";
   updateSessionChoice(app, select, document.querySelector("#apply-session"), errorBox);
@@ -301,6 +301,7 @@ async function saveChannelReasoning(app, toggle) {
 
 export function bindBindings(app) {
   app.bindingsDirty = false;
+  app.bindingFieldsDirty = false;
   const form = document.querySelector("#bindings-form");
   bindingRevisions.set(form, app.state.config.revision);
   const channelToggle = document.querySelector("#channel-reasoning");
@@ -329,7 +330,9 @@ export function bindBindings(app) {
       try { await app.useSession(sessionSelect.value); app.toast("当前会话已切换"); }
       catch (error) { errorBox.textContent = error.message; sessionSelect.onchange(); }
     };
-    document.querySelector("#new-session").onclick = () => app.newSession();
+    const create = document.querySelector("#new-session");
+    create.disabled = sessionSelect.disabled;
+    create.onclick = () => app.newSession();
   }
   const switchLink = form.querySelector("#switch-new-console");
   if (switchLink) switchLink.onclick = (event) => {
@@ -338,10 +341,12 @@ export function bindBindings(app) {
     if (app.hasUnsentComposer()) app.confirmSwitchConsole();
     else app.openNewConsole();
   };
-  form.oninput = () => { app.bindingsDirty = true; };
+  // 会话选择和模型、人格分开提交。切换会话时只刷新上方列表，保留下方草稿及其版本。
+  const markEdited = () => { app.bindingsDirty = app.bindingFieldsDirty = true; };
+  form.oninput = markEdited;
   const select = form.querySelector("#active-persona");
   select.onchange = () => {
-    app.bindingsDirty = true;
+    markEdited();
     form.querySelector("#active-persona-routing").textContent =
       personaRoutingText(app.state.config, select.value);
   };
@@ -366,7 +371,7 @@ export function bindBindings(app) {
     }
     button.disabled = true;
     form.inert = true;
-    app.bindingsDirty = true;
+    markEdited();
     const next = app.configDraft();
     if (selectedPersona) next.activePersona = selectedPersona;
     for (const key of ["chat", "embedding", "rerank", "image", "stt", "tts"])
@@ -381,7 +386,19 @@ export function bindBindings(app) {
       form.inert = false;
       button.disabled = false;
     }
-    if (form.isConnected) app.render();
+    if (!form.isConnected) return;
+    // 保存期间仍可选择会话，按回执到达时的选择恢复，不触发切换。
+    const target = sessionSelect?.value;
+    app.render();
+    if (!target || target === app.state.session) return;
+    const current = document.querySelector("#active-session");
+    if (!current || current === sessionSelect) return;
+    if (app.state.sessions?.some(item => item.id === target)) {
+      current.value = target;
+      current.onchange();
+    } else {
+      document.querySelector("#session-switch-error").textContent = "目标会话已不在列表中，请重新选择。";
+    }
   };
 }
 

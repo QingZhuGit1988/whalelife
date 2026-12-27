@@ -552,16 +552,116 @@ test("渠道保存的迟到回执不能覆盖另一个窗口改回原值的配�
   });
 });
 
-test("回复结束时恢复会话选择，保留未提交的模型和暂停跟随保护", async () => {
+async function bindingController(nodes: any) {
   const views = await import(new URL("../core/ui/views.js", import.meta.url).href);
   const source = await readFile(new URL("../core/ui/app.js", import.meta.url), "utf8");
   const controller = source.slice(source.indexOf("class ConsoleApp {"), source.indexOf("const app = new ConsoleApp();"));
+  return runInNewContext(controller + "\nConsoleApp.prototype", {
+    ...views, $: (id: string) => nodes["#" + id],
+  });
+}
+
+for (const operation of ["switch", "create", "conflict"]) {
+  test("切换会话只更新会话区，保留未提交的模型、人格与原版本 " + operation, async () => {
+    const app = uiFixture(), saves: any[] = [];
+    Object.assign(app.state, { page: "bindings", session: "one", sessions: [{ id: "one" }, { id: "two" }] });
+    app.toast = () => {};
+    app.saveConfig = async (next: any) => saves.push(next);
+    await withBindingForm(app, async (form, values, nodes) => {
+      Object.setPrototypeOf(app, await bindingController(nodes));
+      const select = nodes["#active-session"], apply = nodes["#apply-session"];
+      const title = { strong: { textContent: "" }, small: { textContent: "" } };
+      nodes["#binding-current-session"] = { querySelector: (tag: keyof typeof title) => title[tag] };
+      app.render = () => {
+        values.set("binding_chat", app.state.config.bindings.chat);
+        values.set("activePersona", app.state.config.activePersona);
+        bindBindings(app);
+      };
+      const target = operation === "create" ? "three" : "two";
+      const ready = deferred<void>();
+      app.syncSession = async (input: any) => {
+        assert.equal(input.create ? "three" : input.id, target);
+        await ready.promise;
+        if (operation === "conflict") app.state.config = { ...app.state.config, revision: "another" };
+        app.state.session = target;
+        app.state.sessionName = "目标";
+        if (input.create) app.state.sessions.push({ id: target });
+      };
+      values.set("binding_chat", "chat-two");
+      values.set("activePersona", "helper");
+      form.oninput();
+      select.value = "two";
+      select.selectedOptions = [{ value: "two", defaultSelected: false }];
+      select.onchange();
+      const changing = operation === "create" ? nodes["#new-session"].onclick() : apply.onclick();
+      assert.ok(select.disabled && apply.disabled && nodes["#new-session"].disabled);
+      ready.resolve();
+      await changing;
+      assert.equal(values.get("binding_chat"), "chat-two");
+      assert.equal(values.get("activePersona"), "helper");
+      assert.equal(app.state.config.activePersona, "whale");
+      assert.equal(app.state.config.bindings.chat, "chat-one");
+      assert.equal(saves.length, 0);
+      assert.equal(title.small.textContent, target);
+      assert.equal(select.value, target);
+      assert.ok(!select.disabled && apply.disabled && !nodes["#new-session"].disabled);
+      await form.onsubmit({ preventDefault() {} });
+      if (operation === "conflict") {
+        assert.equal(saves.length, 0);
+        assert.match(nodes["#bindings-error"].textContent, /刷新/);
+      } else {
+        assert.equal(saves.length, 1);
+        assert.equal(saves[0].bindings.chat, "chat-two");
+        assert.equal(saves[0].activePersona, "helper");
+      }
+    });
+  });
+}
+
+for (const deleted of [false, true]) {
+  test("保存配置时保留尚未切换的目标会话，不代为切换，目标已删除 " + deleted, async () => {
+    const app = uiFixture(), ready = deferred<void>(), switches: string[] = [];
+    Object.assign(app.state, { page: "bindings", session: "one", sessions: [{ id: "one" }, { id: "two" }] });
+    app.useSession = async (id: string) => switches.push(id);
+    app.toast = () => {};
+    await withBindingForm(app, async (form, values, nodes) => {
+      form.isConnected = true;
+      app.render = () => {
+        nodes["#active-session"] = { value: "one" };
+        nodes["#apply-session"] = { disabled: true };
+        bindBindings(app);
+      };
+      app.saveConfig = async (next: any) => {
+        await ready.promise;
+        app.state.config = { ...app.state.config, ...next, revision: "saved" };
+        if (deleted) app.state.sessions.pop();
+      };
+      values.set("binding_chat", "chat-two");
+      form.oninput();
+      const select = nodes["#active-session"];
+      select.value = "two";
+      select.onchange();
+      const saving = form.onsubmit({ preventDefault() {} });
+      ready.resolve();
+      await saving;
+      assert.equal(app.state.session, "one");
+      assert.equal(app.state.config.bindings.chat, "chat-two");
+      assert.equal(switches.length, 0);
+      const apply = nodes["#apply-session"];
+      assert.equal(apply.disabled, deleted);
+      if (deleted) assert.notEqual(nodes["#active-session"].value, "two");
+      else assert.equal(nodes["#active-session"].value, "two");
+      await apply.onclick();
+      assert.deepEqual(switches, deleted ? [] : ["two"]);
+    });
+  });
+}
+
+test("回复结束时恢复会话选择，保留未提交的模型和暂停跟随保护", async () => {
   const app = uiFixture();
   Object.assign(app.state, { page: "bindings", session: "one", chatBusy: true });
   await withBindingForm(app, async (form, values, nodes) => {
-    const update = runInNewContext(controller + "\nConsoleApp.prototype.updateChatControls", {
-      ...views, $: (id: string) => nodes["#" + id],
-    });
+    const update = (await bindingController(nodes)).updateChatControls;
     const select = nodes["#active-session"], apply = nodes["#apply-session"];
     select.disabled = true;
     values.set("binding_chat", "chat-two");

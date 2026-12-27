@@ -51,6 +51,26 @@ export function pluginHibernationDeclaration(value: unknown): HibernationDeclara
   return declaration;
 }
 
+/**
+ * 插件清单顶层的 hibernationUses：声明会调用的「服务.方法」（如 "llm.chat"）。
+ * 只影响休眠资格（是否把插件固定为常驻），不增加调用权限；放不放行由宿主的方法表定。
+ * 放顶层、不放进 hibernation 里：旧宿主会忽略不认识的顶层字段，不会因此加载失败。
+ */
+export function pluginHibernationUses(value: unknown): Record<string, string[]> {
+  if (value === undefined) return {};
+  if (!Array.isArray(value) || value.length > 16 || value.some(entry => typeof entry !== "string"))
+    throw Error("hibernationUses 必须是「服务.方法」字符串数组（最多 16 项）");
+  const result: Record<string, string[]> = {};
+  for (const entry of value as string[]) {
+    const match = /^([A-Za-z][A-Za-z0-9_-]*)\.([A-Za-z][A-Za-z0-9_]*)$/.exec(entry.trim());
+    if (!match) throw Error(`hibernationUses 项 ${JSON.stringify(entry)} 须为「服务.方法」`);
+    const [, service, method] = match;
+    result[service] ??= [];
+    if (!result[service].includes(method)) result[service].push(method);
+  }
+  return result;
+}
+
 type ParsedIdle = { mode: "plugin" } | { mode: "custom"; idleMinutes: number } | { mode: "custom"; idleSeconds: number };
 
 function parseIdleEntry(value: unknown): ParsedIdle {
@@ -277,6 +297,7 @@ export class PluginHibernation {
   private transition?: Promise<void>;
   private rebound = 0;
   private calls = 0;
+  private uses = 0;
   private activity = 0;
   private lastUsed = Date.now();
 
@@ -290,6 +311,9 @@ export class PluginHibernation {
   startupAction() {
     if (this.stage !== "running") this.pin("初始化包含写入或外部动作");
   }
+  /** 一次「声明放行的外部调用」（如 llm.chat）开始/结束：调用在飞时不睡，结束后重新计时。 */
+  beginUse() { ++this.uses; ++this.activity; }
+  endUse() { if (this.uses > 0) --this.uses; this.lastUsed = Date.now(); }
   pin(reason: string) {
     if (this.stage === "sleeping-pending" || this.stage === "sleeping") throw Error("插件正在休眠");
     this.pinned ??= reason;
@@ -402,7 +426,7 @@ export class PluginHibernation {
 
   async collect(now: number, allowed: () => boolean, idleMs: number) {
     const execution = this.host.execution();
-    if (!execution || this.stage !== "running" || this.checking || this.reason || this.calls ||
+    if (!execution || this.stage !== "running" || this.checking || this.reason || this.calls || this.uses ||
         now - this.lastUsed < idleMs || !allowed() || !this.host.valid()) return;
     const activity = this.activity;
     this.checking = true;

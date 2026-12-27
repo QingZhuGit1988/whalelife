@@ -9,8 +9,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { boot } from "../core/index.ts";
-import { maxConcurrentWakes, PluginWakeQueue, effectiveIdleMs, idleThresholdFields, hibernationFromRuntime, hibernationToRuntime,
-  normalizeHibernation, normalizeIdleOverrides, pluginHibernationDeclaration,
+import { maxConcurrentWakes, PluginHibernation, PluginWakeQueue, effectiveIdleMs, idleThresholdFields, hibernationFromRuntime, hibernationToRuntime,
+  normalizeHibernation, normalizeIdleOverrides, pluginHibernationDeclaration, pluginHibernationUses,
   type HibernationSettings } from "../core/plugin-hibernation.ts";
 import type { Runtime } from "../core/runtime.ts";
 import type { Tools } from "../core/tools.ts";
@@ -762,4 +762,65 @@ test("子进程算 busy 不算 resident：子进程还在就不睡，退出后�
   await idle();
   assert.equal(snapshot("spawner").state, "sleeping");
   assert.equal(snapshot("spawner").eligible, true);
+});
+
+test("hibernationUses 声明解析：只收「服务.方法」，去重，格式不对或超长拒", () => {
+  assert.deepEqual(pluginHibernationUses(undefined), {});
+  assert.deepEqual(pluginHibernationUses([]), {});
+  assert.deepEqual(pluginHibernationUses(["llm.chat", "llm.chat", "models.list"]), { llm: ["chat"], models: ["list"] });
+  for (const bad of ["llm.chat", [1], ["llm"], ["llm.*"], ["llm.chat()"], Array(17).fill("llm.chat")])
+    assert.throws(() => pluginHibernationUses(bad as any), /hibernationUses/);
+});
+
+test("hibernationUses 声明 llm.chat：工具执行时调模型不常驻，结束后照常睡；未声明与宿主未放行的仍 pin", async t => {
+  const { snapshot, idle, tools, trace } = await fixture(t, [
+    { id: "declared", manifest: { hibernationUses: ["llm.chat"] }, setup: `ctx.get("llm"); ` +
+      tool("declared_ping", `try { await ctx.get("llm").chat({ model: "nope", messages: [] }); } catch { note("chat-error"); } return "ok";`) },
+    { id: "plain", setup: `ctx.get("llm"); ` + tool("plain_ping", `return "ok";`) },
+    { id: "unlisted", manifest: { hibernationUses: ["sessions.context"] }, setup: `
+      const sessions = ctx.get("sessions");
+      try { sessions.context("nope", "a"); } catch {}
+      ` + tool("unlisted_ping", `return "ok";`) },
+  ]);
+  await idle();
+  assert.equal(snapshot("declared").eligible, true);
+  assert.equal(snapshot("declared").state, "sleeping");
+  assert.ok((await tools.call("declared_ping", {}, full)).ok);
+  assert.ok((await trace("declared")).includes("chat-error"));
+  assert.equal(snapshot("declared").eligible, true);
+  assert.equal(snapshot("declared").state, "running");
+  // 未声明 llm：一取就 pin；声明了但宿主没放行（sessions.context）：调用即 pin
+  assert.equal(snapshot("plain").eligible, false);
+  assert.equal(snapshot("unlisted").eligible, false);
+  await idle();
+  assert.equal(snapshot("declared").state, "sleeping");
+  assert.equal(snapshot("declared").eligible, true);
+});
+
+test("hibernationUses 声明了 llm.chat 但初始化（apply）时就调模型：保持常驻", async t => {
+  const { snapshot } = await fixture(t, [
+    { id: "inite", manifest: { hibernationUses: ["llm.chat"] }, setup: `
+      try { await ctx.get("llm").chat({ model: "nope", messages: [] }); } catch {}
+      ` + tool("inite_ping") },
+  ]);
+  assert.equal(snapshot("inite").eligible, false);
+  assert.match(String(snapshot("inite").reason), /初始化/);
+});
+
+test("beginUse/endUse：声明放行的调用在飞时不算空闲，结束后重新计时", async () => {
+  let retired = 0;
+  const execution = { idleCheck: async () => "ready" };
+  const host = { valid: () => true, execution: () => execution as any,
+    start: async () => {}, retire: async () => { retired++; }, fault: () => {} };
+  const hud = new PluginHibernation(host as any);
+  hud.page("p", () => "ok", null, () => () => {});
+  hud.started();
+  hud.beginUse();
+  await hud.collect(Date.now() + 61_000, () => true, 60_000);
+  assert.equal(hud.state, "running");
+  assert.equal(retired, 0);
+  hud.endUse();
+  await hud.collect(Date.now() + 61_000, () => true, 60_000);
+  assert.equal(hud.state, "sleeping");
+  assert.equal(retired, 1);
 });

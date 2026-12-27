@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { temporaryDirectory } from "./temporary-directory.ts";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { Logger } from "../core/logger.ts";
 import { ModelConfig, resolveChatModel } from "../core/model-config.ts";
 import { PersonaFiles } from "../core/persona-config.ts";
@@ -193,6 +194,8 @@ async function withBindingForm(
     "#switch-new-console": {},
     "[type=submit]": { disabled: false },
     "#bindings-error": { textContent: "" },
+    "#channel-reasoning": { checked: !!app.state.config.channelReasoningVisible, disabled: false },
+    "#channel-reasoning-error": { textContent: "" },
     "#active-session": { value: app.state.session },
     "#apply-session": { disabled: true },
     "#new-session": {},
@@ -416,6 +419,182 @@ function deferred<T>() {
   const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
 }
+
+for (const enabled of [true, false]) {
+  test("渠道思考保存期间重建页面，更新当前开关和表单版本，保留新选择 " + enabled, async t => {
+    const app = uiFixture(), reply = deferred<Response>(), requests: any[] = [];
+    app.state.config.channelReasoningVisible = !enabled;
+    const before = app.state.config;
+    const saved = { ...before, revision: "saved", channelReasoningVisible: enabled };
+    app.toast = () => {};
+    app.render = () => assert.fail("不能覆盖重建后用户选择的模型和人格");
+    const writes: any[] = [];
+    app.saveConfig = async (next: any) => { writes.push(next); };
+    t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+      requests.push([url, options?.body && JSON.parse(String(options.body))]);
+      return options?.body ? reply.promise : Response.json(saved);
+    });
+    await withBindingForm(app, async (_form, _values, original) => {
+      original["#channel-reasoning"].checked = enabled;
+      const pending = original["#channel-reasoning"].onchange();
+      app.state.config = structuredClone(before); // 切回页面时读取发生在写入之前
+      await withBindingForm(app, async (form, values, nodes) => {
+        const toggle = nodes["#channel-reasoning"];
+        assert.equal(toggle.disabled, true);
+        assert.equal(toggle.checked, enabled);
+        values.set("binding_chat", "chat-two");
+        values.set("activePersona", "helper");
+        form.oninput();
+        reply.resolve(Response.json(saved));
+        await pending;
+        assert.equal(toggle.disabled, false);
+        assert.equal(toggle.checked, enabled);
+        assert.equal(app.bindingsDirty, true);
+        await form.onsubmit({ preventDefault() {} });
+        assert.equal(writes.length, 1);
+        assert.equal(writes[0].revision, "saved");
+        assert.equal(writes[0].bindings.chat, "chat-two");
+        assert.equal(writes[0].activePersona, "helper");
+      });
+    });
+    assert.deepEqual(requests.filter(([, body]) => body),
+      [["/api/config/channel-reasoning", { enabled, revision: before.revision }]]);
+  });
+}
+
+for (const away of [false, true]) {
+  test("关闭渠道思考失败时切页也能看到失败原因，不自动重试 " + away, async t => {
+    const app = uiFixture(), reply = deferred<Response>(), errors: string[] = [];
+    const message = away ? "临时写入失败" : "配置已变化，请刷新后重试";
+    app.state.config.channelReasoningVisible = true;
+    app.toast = (s: string, error: boolean) => { if (error) errors.push(s); };
+    const fetch = t.mock.method(globalThis, "fetch", () => reply.promise);
+    await withBindingForm(app, async (_form, _values, original) => {
+      original["#channel-reasoning"].checked = false;
+      const pending = original["#channel-reasoning"].onchange();
+      await withBindingForm(app, async (_next, _picks, nodes) => {
+        if (away) {
+          delete nodes["#channel-reasoning"];
+          delete nodes["#channel-reasoning-error"];
+        }
+        reply.resolve(Response.json({ error: message }, { status: away ? 503 : 409 }));
+        await pending;
+        if (away) assert.ok(errors.some(text => text.includes("渠道") && text.includes(message)));
+        else {
+          assert.ok(nodes["#channel-reasoning-error"].textContent.includes(message));
+          assert.equal(nodes["#channel-reasoning"].checked, true);
+          assert.equal(nodes["#channel-reasoning"].disabled, false);
+        }
+        assert.equal(app.state.config.channelReasoningVisible, true);
+      });
+    });
+    assert.equal(fetch.mock.callCount(), 1);
+  });
+}
+
+for (const enabled of [true, false]) {
+  test("开关已保存但核对失败时标记待确认，刷新恢复且不重复写入 " + enabled, async t => {
+    const app = uiFixture(), reply = deferred<Response>(), notices: string[] = [];
+    app.state.config.channelReasoningVisible = !enabled;
+    const saved = { ...app.state.config, revision: "saved", channelReasoningVisible: enabled };
+    app.toast = (s: string) => notices.push(s);
+    const calls: string[] = [];
+    t.mock.method(globalThis, "fetch", (url: string, options: RequestInit) => {
+      calls.push(url);
+      return options.body ? reply.promise : Promise.resolve(Response.json({ error: "暂时不可用" }, { status: 503 }));
+    });
+    await withBindingForm(app, async (_form, _values, nodes) => {
+      const toggle = nodes["#channel-reasoning"];
+      toggle.checked = enabled;
+      const pending = toggle.onchange();
+      app.state.config = structuredClone(app.state.config);
+      reply.resolve(Response.json(saved));
+      await pending;
+      assert.equal(toggle.indeterminate, true);
+      assert.equal(toggle.disabled, true);
+      assert.match(notices.at(-1)!, /已保存.*刷新/);
+    });
+    await withBindingForm(app, async (_form, _values, nodes) => {
+      assert.equal(nodes["#channel-reasoning"].indeterminate, true);
+      assert.match(nodes["#channel-reasoning-error"].textContent, /刷新/);
+    });
+    app.state.config = saved;
+    await withBindingForm(app, async (_form, _values, nodes) => {
+      assert.equal(nodes["#channel-reasoning"].checked, enabled);
+      assert.equal(nodes["#channel-reasoning"].disabled, false);
+      assert.ok(!nodes["#channel-reasoning"].indeterminate);
+      assert.equal(nodes["#channel-reasoning-error"].textContent, "");
+    });
+    assert.deepEqual(calls, ["/api/config/channel-reasoning", "/api/model-config"]);
+  });
+}
+
+test("渠道保存的迟到回执不能覆盖另一个窗口改回原值的配置或替旧草稿通过冲突检查", async t => {
+  const app = uiFixture(), reply = deferred<Response>();
+  const before = { ...app.state.config, channelReasoningVisible: false };
+  app.state.config = before;
+  const other = { ...before, revision: "other", bindings: { ...before.bindings, chat: "chat-two" } };
+  app.toast = () => {};
+  app.saveConfig = () => assert.fail("不能提交其他窗口已经改过的绑定");
+  t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) =>
+    options?.body ? reply.promise : Response.json(other));
+  await withBindingForm(app, async (form, _values, nodes) => {
+    const toggle = nodes["#channel-reasoning"];
+    toggle.checked = true;
+    const pending = toggle.onchange();
+    app.state.config = structuredClone(before);
+    reply.resolve(Response.json({ ...before, revision: "saved", channelReasoningVisible: true }));
+    await pending;
+    assert.equal(toggle.checked, false);
+    assert.equal(app.state.config.revision, "other");
+    await form.onsubmit({ preventDefault() {} });
+    assert.match(nodes["#bindings-error"].textContent, /刷新/);
+  });
+});
+
+test("回复结束时恢复会话选择，保留未提交的模型和暂停跟随保护", async () => {
+  const views = await import(new URL("../core/ui/views.js", import.meta.url).href);
+  const source = await readFile(new URL("../core/ui/app.js", import.meta.url), "utf8");
+  const controller = source.slice(source.indexOf("class ConsoleApp {"), source.indexOf("const app = new ConsoleApp();"));
+  const app = uiFixture();
+  Object.assign(app.state, { page: "bindings", session: "one", chatBusy: true });
+  await withBindingForm(app, async (form, values, nodes) => {
+    const update = runInNewContext(controller + "\nConsoleApp.prototype.updateChatControls", {
+      ...views, $: (id: string) => nodes["#" + id],
+    });
+    const select = nodes["#active-session"], apply = nodes["#apply-session"];
+    select.disabled = true;
+    values.set("binding_chat", "chat-two");
+    form.oninput();
+    app.state.chatBusy = false;
+    update.call(app);
+    assert.equal(select.disabled, false);
+    assert.equal(apply.disabled, true);
+    assert.equal(app.bindingsDirty, true);
+    assert.equal(values.get("binding_chat"), "chat-two");
+    select.value = "two";
+    select.onchange();
+    for (const flag of ["chatBusy", "sessionChanging"]) {
+      const owner = flag === "chatBusy" ? app.state : app;
+      owner[flag] = true;
+      update.call(app);
+      assert.equal(select.disabled, true);
+      assert.equal(apply.disabled, true);
+      owner[flag] = false;
+      update.call(app);
+      assert.equal(select.disabled, false);
+      assert.equal(select.value, "two");
+      assert.equal(apply.disabled, false);
+    }
+    select.value = "one";
+    app.sessionFollowPaused = true;
+    update.call(app);
+    assert.equal(apply.disabled, false);
+    select.value = "";
+    update.call(app);
+    assert.equal(apply.disabled, true);
+  });
+});
 
 for (const change of ["仅模型", "同时换人格", "另一窗口改人格", "只改正文文件"]) {
   test(`使用配置保存后原地同步人格编辑器，保留输入和正文冲突检查（${change}）`, async t => {

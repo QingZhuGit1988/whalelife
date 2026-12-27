@@ -22,6 +22,7 @@ import {
   bindBindings,
   syncBindingEditors,
   refreshBindingSession,
+  updateSessionChoice,
   renderPlugins,
   bindPlugins,
   renderChat,
@@ -1595,6 +1596,8 @@ class ConsoleApp {
       `<i class="status-dot" style="${online ? "" : "background:#c5ac72"}"></i> ${online ? "核心已连接" : "正在连接"}`;
   }
   updateChatControls() {
+    const session = $("active-session");
+    if (session) updateSessionChoice(this, session, $("apply-session"));
     const activePersona = $("active-persona");
     if (activePersona)
       activePersona.disabled =

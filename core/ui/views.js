@@ -168,9 +168,10 @@ function bindingSessionOptions(app) {
   return sessions.map(item => `<option value="${e(item.id)}" ${item.id === app.state.session ? "selected" : ""}>${e(item.name || item.id)}${item.id === app.state.session ? "（正在使用）" : ""}</option>`).join("");
 }
 
-function updateSessionChoice(app, select, apply, errorBox) {
-  apply.disabled = app.state.chatBusy || !select.value || (select.value === app.state.session && !app.sessionFollowPaused);
-  if (app.sessionFollowPaused) {
+export function updateSessionChoice(app, select, apply, errorBox) {
+  select.disabled = app.state.chatBusy || !!app.sessionChanging;
+  apply.disabled = select.disabled || !select.value || (select.value === app.state.session && !app.sessionFollowPaused);
+  if (errorBox && app.sessionFollowPaused) {
     errorBox.textContent = select.value
       ? "有未发图片，当前窗口仍停在原会话。点击「切换会话」切回原会话后即可继续发送。"
       : "原会话已不在列表中。请先处理未发图片，再选择其他会话。";
@@ -244,43 +245,81 @@ export function syncBindingEditors(app, before, savedRevision) {
   else if (page === "models" && !app.content.querySelector("[data-model-revision-warning]")) app.render();
 }
 
+// 版本跟随表单。后台同步拿到的新版本不能替旧选项通过冲突检查。
+const bindingRevisions = new WeakMap();
+// 核对失败只标记当时的快照。刷新拿到新配置后自然恢复。
+const unverifiedChannelSettings = new WeakMap();
+const channelRefreshNotice = "渠道思考显示设置已保存，最新状态待确认，请刷新核对。";
+
+function syncChannelToggle(app, toggle) {
+  const config = app.state.config;
+  const unverified = unverifiedChannelSettings.get(config);
+  toggle.indeterminate = unverified !== undefined;
+  toggle.disabled = !!app.channelReasoningPending || toggle.indeterminate;
+  toggle.checked = app.channelReasoningPending?.enabled ?? unverified ?? (config.channelReasoningVisible === true);
+  if (toggle.indeterminate) document.querySelector("#channel-reasoning-error").textContent = channelRefreshNotice;
+}
+
+async function saveChannelReasoning(app, toggle) {
+  if (app.channelReasoningPending || toggle.disabled) return;
+  const before = app.state.config;
+  const revision = before.revision;
+  const enabled = toggle.checked;
+  app.channelReasoningPending = { enabled };
+  document.querySelector("#channel-reasoning-error").textContent = "";
+  toggle.disabled = true;
+  let saved, checking;
+  try {
+    saved = await api("/api/config/channel-reasoning", { enabled, revision });
+    const current = app.state.config;
+    if (current === before && current.revision === revision) app.state.config = saved;
+    else if (current.revision !== saved.revision) {
+      // 切页读取可能早于写入，也可能是其他窗口已经改回原值。只补读，不重发。
+      checking = current;
+      const latest = await api("/api/model-config");
+      if (app.state.config === current) app.state.config = latest;
+    }
+    const form = document.querySelector("#bindings-form");
+    if (form && app.state.config.revision === saved.revision && bindingRevisions.get(form) === revision)
+      bindingRevisions.set(form, saved.revision);
+    if (before.revision === revision) syncBindingEditors(app, before, saved.revision);
+    if ((app.state.config.channelReasoningVisible === true) === enabled) app.toast("渠道思考显示设置已保存");
+    else app.toast("渠道思考显示设置已有其他更改，请核对当前开关。", true);
+  } catch (error) {
+    if (checking && app.state.config === checking) unverifiedChannelSettings.set(checking, enabled);
+    const message = saved ? channelRefreshNotice
+      : "渠道思考显示设置保存失败。" + error.message;
+    const errorBox = document.querySelector("#channel-reasoning-error");
+    if (errorBox) errorBox.textContent = message;
+    app.toast(message, true);
+  } finally {
+    delete app.channelReasoningPending;
+    const currentToggle = document.querySelector("#channel-reasoning");
+    if (currentToggle) syncChannelToggle(app, currentToggle);
+  }
+}
+
 export function bindBindings(app) {
   app.bindingsDirty = false;
-  // 版本跟随表单。后台同步拿到的新版本不能替旧选项通过冲突检查。
-  let formRevision = app.state.config.revision;
+  const form = document.querySelector("#bindings-form");
+  bindingRevisions.set(form, app.state.config.revision);
   const channelToggle = document.querySelector("#channel-reasoning");
-  if (channelToggle) channelToggle.onchange = async () => {
-    const errorBox = document.querySelector("#channel-reasoning-error");
-    const enabled = channelToggle.checked;
-    const before = app.state.config;
-    const revision = before.revision;
-    errorBox.textContent = "";
-    channelToggle.disabled = true;
-    try {
-      const config = await api("/api/config/channel-reasoning", { enabled, revision });
-      if (app.state.config.revision === revision) app.state.config = config;
-      if (formRevision === revision) formRevision = config.revision;
-      channelToggle.checked = app.state.config.channelReasoningVisible === true;
-      syncBindingEditors(app, before, config.revision);
-      app.toast("渠道思考显示设置已保存");
-    } catch (error) {
-      channelToggle.checked = app.state.config.channelReasoningVisible === true;
-      errorBox.textContent = error.message;
-    } finally {
-      channelToggle.disabled = false;
-    }
-  };
+  if (channelToggle) {
+    if (app.channelReasoningPending || unverifiedChannelSettings.has(app.state.config))
+      syncChannelToggle(app, channelToggle);
+    channelToggle.onchange = () => saveChannelReasoning(app, channelToggle);
+  }
   const sessionSelect = document.querySelector("#active-session");
   const applySession = document.querySelector("#apply-session");
   if (sessionSelect && applySession) {
     if (app.sessionFollowPaused) {
       // 原会话若已删除，不要默认选中列表中的另一个会话。
       sessionSelect.value = app.state.session;
-      updateSessionChoice(app, sessionSelect, applySession, document.querySelector("#session-switch-error"));
     }
+    updateSessionChoice(app, sessionSelect, applySession, document.querySelector("#session-switch-error"));
     sessionSelect.onchange = () => {
       app.bindingsDirty = true;
-      applySession.disabled = app.state.chatBusy || !sessionSelect.value || (sessionSelect.value === app.state.session && !app.sessionFollowPaused);
+      updateSessionChoice(app, sessionSelect, applySession);
     };
     applySession.onclick = async () => {
       if (applySession.disabled) return;
@@ -292,7 +331,6 @@ export function bindBindings(app) {
     };
     document.querySelector("#new-session").onclick = () => app.newSession();
   }
-  const form = document.querySelector("#bindings-form");
   const switchLink = form.querySelector("#switch-new-console");
   if (switchLink) switchLink.onclick = (event) => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -313,7 +351,7 @@ export function bindBindings(app) {
     if (button.disabled) return;
     const errorBox = form.querySelector("#bindings-error");
     errorBox.textContent = "";
-    if (app.state.config.revision !== formRevision) {
+    if (app.state.config.revision !== bindingRevisions.get(form)) {
       errorBox.textContent = "配置已更新，请刷新后重新选择。";
       return;
     }

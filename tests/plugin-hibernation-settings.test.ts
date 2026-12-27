@@ -327,6 +327,25 @@ test("旧页面改单插件分钟/档位或移除覆盖：那一处的秒数作�
   assert.deepEqual(pluginMode.value.idleMinutesByPlugin, { test: { mode: "plugin" } });
 });
 
+test("带 idleSeconds 但没带 idleSecondsByPlugin（新旧混合请求）：单插件改分钟仍以分钟为准", async (t) => {
+  const { request } = await apiFixture(t, defaults);
+  const { revision } = (await request()).value;
+  const set = await request({ revision, enabled: true, idleMinutes: 11, alwaysOn: [],
+    idleMinutesByPlugin: { test: { mode: "custom", idleMinutes: 1 } }, idleSecondsByPlugin: { test: 17 } });
+  assert.equal(set.status, 200);
+  // 对照：只带 idleSeconds（null）、单插件覆盖没动（仍是兼容分钟 1），秒数照旧保留
+  const untouched = await request({ revision: set.value.revision, enabled: true, idleMinutes: 11, alwaysOn: [],
+    idleSeconds: null, idleMinutesByPlugin: { test: { mode: "custom", idleMinutes: 1 } } });
+  assert.equal(untouched.status, 200);
+  assert.deepEqual(untouched.value.idleSecondsByPlugin, { test: 17 });
+  // 同时把 test 改成 12 分钟（仍没带 idleSecondsByPlugin）：不能再让旧秒数把 12 压回 1
+  const mixed = await request({ revision: untouched.value.revision, enabled: true, idleMinutes: 11, alwaysOn: [],
+    idleSeconds: null, idleMinutesByPlugin: { test: { mode: "custom", idleMinutes: 12 } } });
+  assert.equal(mixed.status, 200);
+  assert.deepEqual(mixed.value.idleMinutesByPlugin, { test: { mode: "custom", idleMinutes: 12 } });
+  assert.deepEqual(mixed.value.idleSecondsByPlugin, {});
+});
+
 test("回退 0.1.38 改过全局分钟后再升级：残留的全局秒数作废，没改过的照旧认", async (t) => {
   // 旧版只写 hibernation.idleMinutes / idleMinutesByPlugin；平级的 idleSeconds 与配对分钟都对不上
   const afterRollback = { ...timeouts,

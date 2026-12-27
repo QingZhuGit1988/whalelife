@@ -480,26 +480,25 @@ export async function startWeb(config: any, services: any, runtime: any) {
               (!Number.isSafeInteger(input.idleSeconds) || input.idleSeconds < 1 || input.idleSeconds > 86400)) ||
             Object.keys(input).some(key => !["revision", "enabled", "idleMinutes", "idleSeconds", "alwaysOn", "idleMinutesByPlugin", "idleSecondsByPlugin"].includes(key)))
           return send(400, { error: "插件休眠设置格式无效。" });
-        // 旧页面（请求里既没有 idleSeconds 也没有 idleSecondsByPlugin）分不清「只切开关」和「改了时间」：
-        // 跟现存配置对得上的那一处保留原来的秒数（只切开关、改常驻都不算改时间）；改过分钟、改过档位
-        // 或移除了覆盖，那一处的秒数作废，按新选择生效。新版页面两个字段都带（null = 回到分钟），照它提交。
+        // 旧页面（请求里不带秒级字段，或无点名单插件秒）分不清「只切开关」和「改了时间」：跟现存配置
+        // 对得上的那一处保留原来的秒数（只切开关、改常驻都不算改时间）；改过分钟、改过档位或移除了覆盖，
+        // 那一处秒数作废、按新选择生效。新版页面会带 idleSeconds（null = 回到分钟）与 idleSecondsByPlugin。
         // 单插件闲置时间可以不传（更老的页面）：沿用现存的覆盖，不清空；形状和数值由同一份 normalize 校验。
         const submitted = input.idleMinutesByPlugin === undefined ? current.idleMinutesByPlugin : input.idleMinutesByPlugin;
-        let idleSeconds: number | undefined;
+        // 全局秒级阈值：带了就按它（null 清除）；没带时全局分钟没改就保留现存的秒数，改了分钟就作废。
+        const idleSeconds: number | undefined = input.idleSeconds !== undefined
+          ? (input.idleSeconds === null ? undefined : input.idleSeconds as number)
+          : (input.idleMinutes === current.idleMinutes ? current.idleSeconds : undefined);
+        // 单插件秒数：带了 idleSecondsByPlugin 就按它；没带就从现存的沿用，且只留那一处没被改过的。
         let idleSecondsByPlugin: Record<string, number>;
-        if (input.idleSeconds === undefined && input.idleSecondsByPlugin === undefined) {
-          idleSeconds = input.idleMinutes === current.idleMinutes ? current.idleSeconds : undefined;
+        if (input.idleSecondsByPlugin !== undefined) idleSecondsByPlugin = input.idleSecondsByPlugin;
+        else {
           idleSecondsByPlugin = {};
           for (const [id, seconds] of Object.entries(current.idleSecondsByPlugin ?? {})) {
             const before = (current.idleMinutesByPlugin as Record<string, unknown> | undefined)?.[id];
             const after = (submitted as Record<string, unknown> | undefined)?.[id];
             if (isDeepStrictEqual(after, before)) idleSecondsByPlugin[id] = seconds as number;
           }
-        } else {
-          idleSeconds = input.idleSeconds === undefined ? current.idleSeconds
-            : input.idleSeconds === null ? undefined : input.idleSeconds as number;
-          idleSecondsByPlugin = input.idleSecondsByPlugin === undefined
-            ? { ...(current.idleSecondsByPlugin ?? {}) } : input.idleSecondsByPlugin;
         }
         let settings;
         try {

@@ -93,6 +93,17 @@ const templates = [
     mark: "C",
   },
   {
+    id: "opencode-go",
+    label: "OpenCode Go",
+    chatSubtitle: "OpenCode Console 密钥",
+    types: ["chat"],
+    protocol: "openai-compatible",
+    base_url: "https://opencode.ai/inference/go/openai/v1",
+    example: "deepseek-v4.1-flash",
+    note: "需要 OpenCode Go 套餐（官方 Go 套餐面向编码代理流量，如主要用于日常陪聊请按需选用）。Key 取自 OpenCode Console；主干会按服务要求发送对话会话与客户端标识。",
+    mark: "OC",
+  },
+  {
     id: "local",
     label: "本地服务 · OpenAI 兼容",
     chatSubtitle: "填写本地模型服务地址",
@@ -153,6 +164,11 @@ function issueFor(config, model) {
 }
 export const visibleModels = (config, type) =>
   config.models.filter((m) => m.type === type && !issueFor(config, m));
+function isOpencodeGoUrl(url) {
+  const h = url.hostname.toLowerCase().replace(/\.$/, "");
+  if (h !== "opencode.ai" && !h.endsWith(".opencode.ai")) return false;
+  return url.pathname === "/inference/go" || url.pathname.startsWith("/inference/go/");
+}
 function inferTemplate(provider, type) {
   if (!["openai-compatible", "dashscope"].includes(provider.protocol)) return "plugin";
   if (provider.protocol === "dashscope") return "dashscope";
@@ -163,14 +179,16 @@ function inferTemplate(provider, type) {
       t.protocol === provider.protocol && (t.base_url === endpoint || t.alternateUrls?.includes(endpoint)),
     );
     if (exact) return exact.id;
-    const h = url.hostname;
+    const h = url.hostname.toLowerCase().replace(/\.$/, "");
     if (h === "api.deepseek.com" && type === "chat") return "deepseek";
     if (h === "api.openai.com") return "openai";
     if (h.includes("dashscope") && type === "chat") return "bailian-chat";
+    if (isOpencodeGoUrl(url) && type === "chat") return "opencode-go";
     if (["localhost", "127.0.0.1", "::1"].includes(h)) return "local";
   } catch {}
   return "custom";
 }
+export { inferTemplate };
 const claudeNativeParams = new Set(["max_tokens", "max_completion_tokens", "stop"]);
 function isOfficialClaudeModel(provider, model) {
   return Boolean(provider && inferTemplate(provider, model?.type || "chat") === "claude" &&

@@ -3019,6 +3019,34 @@ window.WHALELIFE_CATALOG = {
           ]
         }
       ]
+    },
+    {
+      "id": "character-db",
+      "version": "0.1.0",
+      "name": "人物库",
+      "author": "hcy8754939-a11y",
+      "description": "内置东方Project 子库，可按名字、别名或外貌查找 177 位角色，支持手动增改与 THBWiki 增量同步。可分别控制聊天优先查库和 AI 新增人物，联网补查需安装搜索引擎。",
+      "repository": "https://github.com/hcy8754939-a11y/whalelife-community-character-db",
+      "installation": "https://github.com/hcy8754939-a11y/whalelife-community-character-db/blob/cc469b5694eecb3fdeb5225f4a6bc45a00c7f679/README.md",
+      "feedback": "https://github.com/hcy8754939-a11y/whalelife-community-character-db/issues",
+      "dependencies": [],
+      "collected": "2026-12-27",
+      "stars": 1,
+      "verifiedReleases": [
+        {
+          "version": "0.1.0",
+          "hostRange": "0.1.34",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/hcy8754939-a11y/whalelife-community-character-db/releases/download/v0.1.0/character-db-0.1.0.wlpkg.gz",
+          "sizeBytes": 137431,
+          "sha256": "4a5188b591f6e8d1e9756c59f6a21568ff6dbe2e4bca77d919415f8b84fe3cb3",
+          "dependencies": {},
+          "bundledPluginIds": [
+            "character-db/touhou-project"
+          ]
+        }
+      ]
     }
   ]
 };

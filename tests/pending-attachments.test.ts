@@ -135,6 +135,32 @@ test("正在跑的那一轮图片不算待确认，回执来之前不弹恢复�
   assert.equal(nodes.has("pending-attachments"), false);
 });
 
+test("发送中的那一轮存储降级时，警告照留、恢复和丢弃仍不出现", () => {
+  const { app, sent, nodes } = openPage();
+  const large = { ...image, dataUrl: image.dataUrl + "A".repeat(4 * 1024 * 1024) };
+  app.state.pendingImages.push(large);
+  app.sendMessage();
+  // 这一轮还在跑：不弹「还没确认」，但「图没存进会话存储」的警告得在，刷新前得知道
+  const banner = nodes.get("pending-attachments");
+  assert.ok(banner);
+  assert.match(banner!.innerHTML, /这一轮的图只在当前页面有效，刷新后无法恢复/);
+  assert.doesNotMatch(banner!.innerHTML, /data-pending-action=/);
+  // 核对成功、这条从列表里清掉以后，警告跟着消失
+  app.chatWS.onmessage({ data: JSON.stringify({ type: "done", clientMessageId: sent[0].clientMessageId }) });
+  assert.equal(nodes.has("pending-attachments"), false);
+});
+
+test("会话存储整份写不进时，发送中那一轮也留「未能保存」的警告", () => {
+  const { app, nodes } = openPage(new Map(), { failWrites: true });
+  app.state.pendingImages.push(image);
+  app.sendMessage();
+  assert.equal(rounds(app).length, 1);
+  const banner = nodes.get("pending-attachments");
+  assert.ok(banner);
+  assert.match(banner!.innerHTML, /待确认附件未能保存，刷新前请处理/);
+  assert.doesNotMatch(banner!.innerHTML, /data-pending-action=/);
+});
+
 test("跑着的那轮滤掉以后，没有 clientId 的老条目仍按整份列表编号，点恢复找得到它", () => {
   const { app, nodes } = openPage();
   app.pendingSend = { text: "跑着", images: [image], index: 0, session: "A", clientId: "web_running" };

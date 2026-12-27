@@ -14,6 +14,7 @@ import { glmToolProvider } from "./glm-compat.ts";
 import { reasoningLanguageMessages } from "./reasoning-language.ts";
 import { EmptyModelResponseError, incompleteToolMessage, ToolStreamGuard } from "./model-response-error.ts";
 import { requestsProtocolExample, ToolProtocolStream } from "./tool-protocol-stream.ts";
+import { HistoryReply, requestsHistoryExample } from "./history-reply.ts";
 import { promptText, toolContentMessage, TOOL_CONTENT_LIMITS } from "./tool-content.ts";
 import { channelImageParts, containsAttachedImageBytes, isUnsupportedChannelImage, safeChannelDescription, withPrivateChannelImages } from "./channel-images.ts";
 import type { ChannelImage, ChatMessage, InferencePerformance, TransientContext, SessionBackgroundInput, SessionBackgroundReceipt } from "./plugin-api.ts";
@@ -761,8 +762,8 @@ export class Sessions {
       if (imageBytes > IMAGE_LIMITS.totalBytes)
         throw Error("本轮图片合计 " + (imageBytes / 1048576).toFixed(1) + "MiB，超过 16MiB 上限，请分几次发或先压缩");
       const imageDetail: "auto" | "low" = imageBytes > IMAGE_LIMITS.softBytes ? "low" : "auto";
-      const assemble = (rows = recent, compressed = shortSummary) => {
-        const frame = contextFrame(materials(compressed), rows, historyReference, timing(), layout);
+      const assemble = (rows = recent, compressed = shortSummary, historyLabels?: Set<string>) => {
+        const frame = contextFrame({ ...materials(compressed), historyLabels }, rows, historyReference, timing(), layout);
         frame.messages.push(transient
           ? { role: "user", content: temporaryInput }
           : { role: "user", content: currentText });
@@ -860,7 +861,9 @@ export class Sessions {
       }
       if ((!legacy || task) && requestTokens(assembled()) > requestBudget)
         throw Error((memoryNotice ? memoryNotice + " " : "") + "当前上下文已达到模型容量，原文已保留。请在使用配置中选择新会话、调整模型容量或启用日记压缩；不会自动删减历史或切换会话。");
-      const frame = assemble();
+      // Collect only labels actually sent in this conversation, never budget probes or technical tasks.
+      const labels = new Set<string>();
+      const frame = assemble(recent, shortSummary, transient ? undefined : labels);
       const requireReasoning = thinkingToolHistory(p.provider, toolList) || historyReference === true;
       const messages: any[] = frame.messages;
       // The history/diary decision is final. A provider cannot displace history,
@@ -901,6 +904,7 @@ export class Sessions {
       let final = "";
       let originalProtocolReply: string | undefined;
       let literalExample = requestsProtocolExample(text);
+      const userInputs = [text];
       const offeredNames = new Set<string>(toolList.map((item: any) => item.function.name));
       let measured: any = null;
       let metrics: InferencePerformance | undefined;
@@ -929,6 +933,7 @@ export class Sessions {
         for (const message of await input.take()) {
           signal.throwIfAborted();
           literalExample ||= requestsProtocolExample(message.text);
+          userInputs.push(message.text);
           const row = inputRow(message);
           // 接收时就落过盘的，这里不再写一遍；排队中的轮次还没挂 persister，由这里补
           if (!input.persisted(message.messageId)) await memory.appendEvent(row);
@@ -992,7 +997,11 @@ export class Sessions {
         if (progress && (reference || !showReasoning)) privatePreview = true;
         const displayChunk = progress && !privatePreview
           ? (text: string) => progress.push({ type: "chunk", round: round + 1, text }) : onChunk;
-        const stream = activeTools.length && !literalExample ? new ToolProtocolStream(displayChunk) : undefined;
+        const historyReply = labels.size && !userInputs.some(requestsHistoryExample)
+          ? new HistoryReply(labels, userInputs, displayChunk) : undefined;
+        const display = historyReply?.push ?? displayChunk;
+        const stream = activeTools.length && !literalExample ? new ToolProtocolStream(display) : undefined;
+        const emit = stream?.push ?? display;
         // Mark image requests before sending. A provider may reject the first
         // attempt and continue with a temporary caption instead of a reply.
         if (round === initialRound && sampleKey && !transient)
@@ -1004,7 +1013,7 @@ export class Sessions {
             provider: activeTools.length ? glmToolProvider(p.provider) : p.provider, messages, tools: activeTools,
             includePerformance: true,
             session_id: id,
-            onChunk: channelPictures.length ? undefined : stream?.push ?? displayChunk, signal: requestSignal,
+            onChunk: channelPictures.length ? undefined : emit, signal: requestSignal,
             ...(layout === "claude" && frame.volatileStart !== undefined ? { cacheVolatileStart: frame.volatileStart } : {}),
             ...(showReasoning && !privatePreview && route?.onReasoning && {
               onReasoning: (text: string, replace?: boolean) => route.onReasoning!(text, round + 1, replace),
@@ -1034,7 +1043,10 @@ export class Sessions {
             await execution?.write("channel_image_fallback", { round: turn.round, messages: channelPictures.length });
             continue;
           }
-          if (!requestSignal.aborted) stream?.interrupted();
+          if (!requestSignal.aborted) {
+            stream?.interrupted();
+            historyReply?.finish();
+          }
           if (channelPictures.length && echoesPictures(error instanceof Error ? error.message : String(error)))
             throw Error("模型返回了原始图片数据，已停止本轮");
           throw error;
@@ -1049,11 +1061,14 @@ export class Sessions {
               batch.add(call.id);
             }
           }
-          if (reply.text) (stream?.push ?? onChunk)(reply.text);
+          if (reply.text) emit(reply.text);
         }
         // Structured calls are authoritative, even when the provider also
         // supplied literal markup in content. Never construct calls from text.
-        if (reply.toolCalls.length) stream?.flushUnclassified();
+        if (reply.toolCalls.length) {
+          stream?.flushUnclassified();
+          historyReply?.finish();
+        }
         metrics = performanceSnapshot(reply.performance);
         const completion = toolStream.inspect(reply);
         await execution?.write("model_result", { round: turn.round, elapsed_ms: Date.now() - modelStarted,
@@ -1081,21 +1096,24 @@ export class Sessions {
           // Seal synchronously after the last await. Unsent candidates never enter history.
           if (input && !input.tryFinish()) {
             stream?.flushUnclassified();
+            historyReply?.finish();
             // 这段回复不会进存档，界面上也得撤掉，否则刷新前后不一致
             input.notifyReset();
             continue;
           }
           final = reply.text;
-          if (typeof final !== "string" || !final.trim())
-            throw new EmptyModelResponseError(reply.finish_reason,
-              typeof reply.reasoning_content === "string" && !!reply.reasoning_content.trim());
-          if (stream) {
+          if (stream && typeof final === "string") {
             final = stream.finish(reply.text, offeredNames);
             if (final !== reply.text) {
               if (!transient && !turn.transient) originalProtocolReply = reply.text;
               logger.warn("模型在正文中返回了工具调用标记", { session: id, round: turn.round });
             }
           }
+          historyReply?.finish();
+          if (historyReply && typeof final === "string") final = historyReply.project(final);
+          if (typeof final !== "string" || !final.trim())
+            throw new EmptyModelResponseError(reply.finish_reason,
+              typeof reply.reasoning_content === "string" && !!reply.reasoning_content.trim());
           if (showReasoning && route?.includeFinalReasoning && typeof reply.reasoning_content === "string" && reply.reasoning_content.trim())
             turn.finalReasoning = reply.reasoning_content;
           break;

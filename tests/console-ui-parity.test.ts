@@ -484,14 +484,14 @@ test("休眠模式使用全局、出厂或自定义分钟，保存保留不可�
   const rows = hib.pluginIdleDrafts(snap);
   const [clock, other, pending] = rows;
   assert.equal(rows.length, 3);
-  assert.equal(hib.displayedIdleMinutes(clock, "37"), "35");
-  assert.equal(hib.displayedIdleMinutes(other, "37"), "23");
+  assert.equal(hib.displayedIdle(clock, "37", "minutes"), "35");
+  assert.equal(hib.displayedIdle(other, "37", "minutes"), "23");
   assert.equal(pending.keepFactory, true);
-  assert.equal(hib.displayedIdleMinutes(pending, "37"), "37");
+  assert.equal(hib.displayedIdle(pending, "37", "minutes"), "37");
   clock.mode = "global";
-  assert.equal(hib.displayedIdleMinutes(clock, "37"), "37");
+  assert.equal(hib.displayedIdle(clock, "37", "minutes"), "37");
   other.custom = "1440";
-  const payload = hib.buildHibernationSavePayload(snap, false, 37, ["other"], rows);
+  const payload = hib.buildHibernationSavePayload(snap, false, { value: 37, unit: "minutes" }, ["other"], rows);
   assert.deepEqual(payload, {
     revision: "before", enabled: false, idleMinutes: 37, alwaysOn: ["absent", "other"],
     idleMinutesByPlugin: {
@@ -503,10 +503,10 @@ test("休眠模式使用全局、出厂或自定义分钟，保存保留不可�
   assert.equal(snap.idleMinutesByPlugin.clock.mode, "plugin");
   for (const invalid of ["0", "1.5", "1441", "", "1e"]) {
     other.custom = invalid;
-    assert.throws(() => hib.buildHibernationSavePayload(snap, true, 37, [], rows), /other/);
+    assert.throws(() => hib.buildHibernationSavePayload(snap, true, { value: 37, unit: "minutes" }, [], rows), /other/);
   }
   const legacy = { ...snap, idleMinutesByPlugin: undefined };
-  assert.deepEqual(hib.buildHibernationSavePayload(legacy, true, 37, [], rows), {
+  assert.deepEqual(hib.buildHibernationSavePayload(legacy, true, { value: 37, unit: "minutes" }, [], rows), {
     revision: "before", enabled: true, idleMinutes: 37, alwaysOn: ["absent"],
   });
 });
@@ -1444,7 +1444,7 @@ test("第24轮：休眠内存标签、保存载荷与下载进度格式化对齐
   assert.equal(hib.validIdleMinutes("0"), null);
   assert.equal(hib.validIdleMinutes("1.5"), null);
   const snap: any = { revision: "r1", enabled: true, idleMinutes: 5, alwaysOn: ["off", "keep"], plugins: [{ id: "keep", eligible: true }, { id: "other", eligible: true }, { id: "off", eligible: false }] };
-  const payload = hib.buildHibernationSavePayload(snap, false, 10, ["other"]);
+  const payload = hib.buildHibernationSavePayload(snap, false, { value: 10, unit: "minutes" }, ["other"]);
   assert.deepEqual(payload, { revision: "r1", enabled: false, idleMinutes: 10, alwaysOn: ["off", "other"] });
   const v = prog.packageProgressView({ id: "x", name: "演示", action: "install", phase: "downloading", receivedBytes: 512 * 1024, totalBytes: 1024 * 1024, bytesPerSecond: 256 * 1024 });
   assert.equal(v?.percent, 50);

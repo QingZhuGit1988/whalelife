@@ -16,7 +16,7 @@ import { PackageProgress } from "./package-progress.ts";
 import { PluginEvents } from "./plugin-events.ts";
 import { PluginProcess, pluginRuntimeOptions, type PluginRuntimeOptions } from "./plugin-process.ts";
 import { DeferredSyncReply } from "./plugin-rpc.ts";
-import { PluginHibernation, PluginWakeQueue, normalizeHibernation, hibernationFromRuntime, effectiveIdleMinutes, effectiveIdleMs, pluginHibernationDeclaration, type HibernationSettings } from "./plugin-hibernation.ts";
+import { PluginHibernation, PluginWakeQueue, normalizeHibernation, hibernationFromRuntime, effectiveIdleMs, idleThresholdFields, pluginHibernationDeclaration, type HibernationSettings } from "./plugin-hibernation.ts";
 import { assertPluginCompatibility, PLUGIN_API_VERSION } from "./plugin-compatibility.ts";
 import { OptionalServices } from "./optional-services.ts";
 import { PersonaTransferRegistry } from "./persona-transfer.ts";
@@ -95,38 +95,22 @@ export class Runtime {
     this.scheduleIdle();
   }
   /**
-   * 闲置轮询间隔：取「当前生效的最小阈值」（全局、单插件自定义、各插件出厂声明）的一半，
-   * 夹在 1s–15s；一条秒级配置都没有时保持旧的 15s。
+   * 闲置轮询间隔：取「实际生效的最小阈值」的一半，夹在 1s–15s；没有生效的秒级阈值时保持旧的 15s。
+   * 只算真能睡（有 hibernator、没被 pin、没设常驻）且正在跑的插件：清单声明 1 秒但用户选了全局 5 分钟，
+   * 就按 5 分钟算——停用、重载、改选之后重新排（load / stop / setHibernation 都调 scheduleIdle）。
    */
   private idlePollMs() {
-    const custom: number[] = [];
-    const globalMs = this.hibernation.idleSeconds !== undefined
-      ? this.hibernation.idleSeconds * 1000 : this.hibernation.idleMinutes * 60_000;
-    let granular = this.hibernation.idleSeconds !== undefined;
-    for (const setting of Object.values(this.hibernation.idleMinutesByPlugin)) {
-      if (setting.mode !== "custom") continue;
-      if ("idleSeconds" in setting) { granular = true; custom.push(setting.idleSeconds * 1000); }
-      else custom.push(setting.idleMinutes * 60_000);
-    }
-    const declared: number[] = [];
+    if (!this.hibernation.enabled) return 15_000;
+    let minimum = Infinity;
     for (const record of this.records.values()) {
-      if (Number.isSafeInteger(record.hibernationIdleSeconds)) {
-        granular = true;
-        declared.push((record.hibernationIdleSeconds as number) * 1000);
-      } else if (Number.isSafeInteger(record.hibernationIdleMinutes))
-        declared.push((record.hibernationIdleMinutes as number) * 60_000);
+      if (!record.hibernator || record.status !== "active" || record.hibernator.reason) continue;
+      if (this.hibernation.alwaysOn.includes(record.id)) continue;
+      const ms = effectiveIdleMs(this.hibernation, record.id as string,
+        { idleMinutes: record.hibernationIdleMinutes, idleSeconds: record.hibernationIdleSeconds });
+      if (ms < minimum) minimum = ms;
     }
-    if (!granular) return 15_000;
-    const minimum = Math.min(globalMs, ...custom, ...declared);
+    if (!Number.isFinite(minimum) || minimum >= 60_000) return 15_000;
     return Math.min(15_000, Math.max(1_000, Math.round(minimum / 2)));
-  }
-  /** 该插件当前生效的秒级阈值（走分钟就是 null），只用于快照展示。 */
-  private idleSecondsOf(id: string): number | null {
-    const setting = this.hibernation.idleMinutesByPlugin[id];
-    if (setting?.mode === "custom") return "idleSeconds" in setting ? setting.idleSeconds : null;
-    const declared = this.records.get(id)?.hibernationIdleSeconds;
-    if (setting?.mode === "plugin") return Number.isSafeInteger(declared) ? declared as number : null;
-    return this.hibernation.idleSeconds ?? null;
   }
   private scheduleIdle() {
     clearInterval(this.idleTimer);
@@ -141,11 +125,14 @@ export class Runtime {
       const id = record.id as string;
       const pluginIdleMinutes = Number.isSafeInteger(record.hibernationIdleMinutes) ? record.hibernationIdleMinutes as number : null;
       const pluginIdleSeconds = Number.isSafeInteger(record.hibernationIdleSeconds) ? record.hibernationIdleSeconds as number : null;
+      // 阈值与快照来自同一份最终生效时间：出厂声明被撤掉后，这里跟着回落到全局。
+      const threshold = idleThresholdFields(effectiveIdleMs(this.hibernation, id,
+        { idleMinutes: pluginIdleMinutes ?? undefined, idleSeconds: pluginIdleSeconds ?? undefined }));
       return { id, state: active ? (sleep?.state ?? "running") : "inactive",
         eligible: !reason, reason, rssBytes: active ? (record.execution?.rssBytes ?? null) as number | null : null,
         parent: (record.parent?.id as string | undefined) ?? null,
-        idleMinutes: effectiveIdleMinutes(this.hibernation, id, pluginIdleMinutes ?? undefined),
-        idleSeconds: this.idleSecondsOf(id),
+        idleMinutes: threshold.idleMinutes,
+        idleSeconds: threshold.idleSeconds,
         idleMode: this.hibernation.idleMinutesByPlugin[id]?.mode ?? "global",
         pluginIdleMinutes, pluginIdleSeconds };
     });
@@ -840,8 +827,6 @@ export class Runtime {
         if (isolated && hibernationDeclaration) {
           if (hibernationDeclaration.idleMinutes !== undefined) record.hibernationIdleMinutes = hibernationDeclaration.idleMinutes;
           if (hibernationDeclaration.idleSeconds !== undefined) record.hibernationIdleSeconds = hibernationDeclaration.idleSeconds;
-          // 构造时还没有清单：声明了秒级阈值的插件装上来后，轮询间隔要跟着变快
-          if (hibernationDeclaration.idleSeconds !== undefined) this.scheduleIdle();
 
           // 父插件开始停用或重载后（父级 controller 已取消），等待唤醒的子插件请求不再分发；
           // 慢兄弟在清理时也不能例外。
@@ -908,6 +893,8 @@ export class Runtime {
         this.optionalServices.refresh();
         await Promise.all(record.pending);
         if (dir) await this.children(record);
+        // 插件装上/重载后可按实际生效的阈值再排一次轮询（声明撤掉、改选都要回到 15 秒）
+        this.scheduleIdle();
         this.logger.info("插件加载", { id });
       } catch (error) {
         fail(error);
@@ -946,6 +933,7 @@ export class Runtime {
     if (loading) await loading;
     if (interrupted || record.status !== "failed") { record.status = "stopped"; record.error = undefined; }
     if (reason && this.pluginState.enabled(id)) { record.status = "blocked"; record.error = reason; }
+    this.scheduleIdle();
     this.logger.info("插件卸载", { id });
     for (const other of this.records.values())
       if (

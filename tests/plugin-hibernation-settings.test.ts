@@ -12,14 +12,15 @@ import type { HibernationSettings } from "../core/plugin-hibernation.ts";
 import { startWeb } from "../core/web.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
 
-const defaults = { enabled: false, idleMinutes: 5, alwaysOn: [], idleMinutesByPlugin: {} };
+const defaults = { enabled: false, idleMinutes: 5, alwaysOn: [], idleMinutesByPlugin: {}, idleSecondsByPlugin: {} };
 const custom: HibernationSettings = { enabled: true, idleMinutes: 1, alwaysOn: ["test/child"],
-  idleMinutesByPlugin: { test: { mode: "plugin" }, "test/child": { mode: "custom", idleMinutes: 30 } } };
+  idleMinutesByPlugin: { test: { mode: "plugin" }, "test/child": { mode: "custom", idleMinutes: 30 } }, idleSecondsByPlugin: {} };
 const timeouts = { startupTimeoutMs: 5000, callTimeoutMs: 20000, callTimeouts: { test: 1500 } };
 // 磁盘上 hibernation 只放旧版认识的三个键，单插件闲置时间与它平级（version 回退时旧版才能启动）。
 const stored = (s: HibernationSettings) => ({
   hibernation: { enabled: s.enabled, idleMinutes: s.idleMinutes, alwaysOn: [...s.alwaysOn] },
   ...(Object.keys(s.idleMinutesByPlugin).length ? { idleMinutesByPlugin: s.idleMinutesByPlugin } : {}),
+  ...(Object.keys(s.idleSecondsByPlugin ?? {}).length ? { idleSecondsByPlugin: s.idleSecondsByPlugin } : {}),
 });
 
 async function fixture(plugin_runtime?: object) {
@@ -239,21 +240,47 @@ test("全局秒级阈值：保存读回、缺省沿用现存、显式 null 清�
   assert.deepEqual((await disk()).plugin_runtime, before);
 });
 
-test("单插件自定义秒级阈值：保存读回、与分钟二选一、非法值 400", async (t) => {
+test("单插件自定义秒级阈值：秒数存平级字段、兼容分钟留在旧表里、非法值 400", async (t) => {
   const { request, disk } = await apiFixture(t, defaults);
   const { revision } = (await request()).value;
+  // 旧写法（{ mode: "custom", idleSeconds }）照收：落盘时换成"平级秒数 + 兼容分钟"
   const saved = await request({ revision, enabled: true, idleMinutes: 5, alwaysOn: [],
     idleMinutesByPlugin: { test: { mode: "custom", idleSeconds: 45 }, "test/child": { mode: "plugin" } } });
   assert.equal(saved.status, 200);
-  assert.deepEqual(saved.value.idleMinutesByPlugin, { test: { mode: "custom", idleSeconds: 45 }, "test/child": { mode: "plugin" } });
+  assert.deepEqual(saved.value.idleMinutesByPlugin, { test: { mode: "custom", idleMinutes: 1 }, "test/child": { mode: "plugin" } });
+  assert.deepEqual(saved.value.idleSecondsByPlugin, { test: 45 });
+  // 磁盘上 idleMinutesByPlugin 只剩旧版看得懂的形状：秒数绝不塞进那条表里
   assert.deepEqual((await disk()).plugin_runtime.idleMinutesByPlugin,
-    { test: { mode: "custom", idleSeconds: 45 }, "test/child": { mode: "plugin" } });
+    { test: { mode: "custom", idleMinutes: 1 }, "test/child": { mode: "plugin" } });
+  assert.deepEqual((await disk()).plugin_runtime.idleSecondsByPlugin, { test: 45 });
   assert.deepEqual((await disk()).plugin_runtime.hibernation, { enabled: true, idleMinutes: 5, alwaysOn: [] });
+  // 旧版逐条校验 idleMinutesByPlugin：entries 里只认 mode/idleMinutes
+  for (const entry of Object.values(((await disk()).plugin_runtime.idleMinutesByPlugin ?? {}) as Record<string, any>))
+    assert.deepEqual(Object.keys(entry).sort(), (entry as any).mode === "custom" ? ["idleMinutes", "mode"] : ["mode"]);
+  // 也可直接给 idleSecondsByPlugin：兼容分钟由 normalize 补
+  const direct = await request({ revision: saved.value.revision, enabled: true, idleMinutes: 5, alwaysOn: [],
+    idleMinutesByPlugin: {}, idleSecondsByPlugin: { test: 17 } });
+  assert.equal(direct.status, 200);
+  assert.deepEqual(direct.value.idleSecondsByPlugin, { test: 17 });
+  assert.deepEqual(direct.value.idleMinutesByPlugin, { test: { mode: "custom", idleMinutes: 1 } });
+  // 旧页面（不带 idleSecondsByPlugin）保存：沿用现存的单插件秒数，不清空
+  const legacy = await request({ revision: direct.value.revision, enabled: true, idleMinutes: 9, alwaysOn: [],
+    idleMinutesByPlugin: { test: { mode: "custom", idleMinutes: 1 } } });
+  assert.equal(legacy.status, 200);
+  assert.deepEqual(legacy.value.idleSecondsByPlugin, { test: 17 });
+  // 改成自定义分钟：秒数那条要跟着消失
+  const minutes = await request({ revision: legacy.value.revision, enabled: true, idleMinutes: 5, alwaysOn: [],
+    idleMinutesByPlugin: { test: { mode: "custom", idleMinutes: 7 } }, idleSecondsByPlugin: {} });
+  assert.equal(minutes.status, 200);
+  assert.deepEqual(minutes.value.idleSecondsByPlugin, {});
+  assert.deepEqual((await disk()).plugin_runtime.idleSecondsByPlugin, undefined);
+  assert.deepEqual(minutes.value.idleMinutesByPlugin, { test: { mode: "custom", idleMinutes: 7 } });
   for (const idleMinutesByPlugin of [{ test: { mode: "custom", idleSeconds: 0 } }, { test: { mode: "custom", idleSeconds: 86401 } },
     { test: { mode: "custom", idleSeconds: 1.5 } }, { test: { mode: "custom", idleSeconds: "45" } },
     { test: { mode: "custom", idleMinutes: 1, idleSeconds: 45 } }])
-    assert.equal((await request({ revision: saved.value.revision, enabled: true, idleMinutes: 5, alwaysOn: [], idleMinutesByPlugin })).status,
+    assert.equal((await request({ revision: minutes.value.revision, enabled: true, idleMinutes: 5, alwaysOn: [], idleMinutesByPlugin })).status,
       400, JSON.stringify(idleMinutesByPlugin));
-  assert.deepEqual((await disk()).plugin_runtime.idleMinutesByPlugin,
-    { test: { mode: "custom", idleSeconds: 45 }, "test/child": { mode: "plugin" } });
+  for (const idleSecondsByPlugin of [{ test: 0 }, { test: 86401 }, { test: 1.5 }, { test: "45" }, { "../test": 30 }, { web: 30 }])
+    assert.equal((await request({ revision: minutes.value.revision, enabled: true, idleMinutes: 5, alwaysOn: [], idleMinutesByPlugin: {}, idleSecondsByPlugin })).status,
+      idleSecondsByPlugin && ("web" in idleSecondsByPlugin) ? 404 : 400, JSON.stringify(idleSecondsByPlugin));
 });

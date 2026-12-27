@@ -10,8 +10,8 @@ import Input from '@/components/ui/Input.vue'
 import Icon from '@/components/ui/Icon.vue'
 import Select from '@/components/ui/Select.vue'
 import {
-  buildHibernationSavePayload, displayedIdleMinutes, pluginIdleDrafts, validIdleMinutes,
-  type HibernationSnapshot, type PluginIdleDraft,
+  buildHibernationSavePayload, displayedIdle, displayedIdleUnit, idleRangeText, pluginIdleDrafts, validIdleValue,
+  type HibernationSnapshot, type IdleUnit, type PluginIdleDraft,
 } from '@/lib/plugin-hibernation'
 import { refreshHibernationState, saveHibernationState, sharedHibernation } from '@/lib/hibernation-state'
 
@@ -22,7 +22,8 @@ const open = ref(false)
 const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
-const draft = reactive({ enabled: false, idleMinutes: '5', alwaysOn: new Set<string>() })
+const draft = reactive({ enabled: false, idleValue: '5', idleUnit: 'minutes' as IdleUnit, alwaysOn: new Set<string>() })
+const unitOptions = [{ value: 'minutes', label: '分钟' }, { value: 'seconds', label: '秒' }]
 
 const names = computed(() => {
   const map = new Map<string, string>()
@@ -37,9 +38,9 @@ const search = ref('')
 const submitted = ref(false)
 const validationError = computed(() => {
   if (!submitted.value) return ''
-  if (validIdleMinutes(draft.idleMinutes) === null) return '闲置时间请填写 1–1440 之间的整数分钟。'
-  const invalid = idleRows.value.find((row) => row.mode === 'custom' && validIdleMinutes(row.custom) === null)
-  return invalid ? invalid.id + ' 的闲置时间需为 1–1440 之间的整数分钟。' : ''
+  if (validIdleValue(draft.idleValue, draft.idleUnit) === null) return '闲置时间请填写 ' + idleRangeText(draft.idleUnit) + '。'
+  const invalid = idleRows.value.find((row) => row.mode === 'custom' && validIdleValue(row.custom, row.unit) === null)
+  return invalid ? invalid.id + ' 的闲置时间需为 ' + idleRangeText(invalid.unit) + '。' : ''
 })
 const visibleRows = computed(() => {
   const query = search.value.trim().toLowerCase()
@@ -50,8 +51,8 @@ const visibleRows = computed(() => {
 function idleOptions(row: PluginIdleDraft) {
   const options = [{ value: 'global', label: '跟随全局' }]
   // 已选择出厂默认的插件以后可能暂时缺少声明，保留原偏好并显示实际采用的分钟数。
-  if (row.factory !== null || row.keepFactory) {
-    options.push({ value: 'plugin', label: row.factory === null ? '出厂默认（暂用全局）' : '出厂默认' })
+  if (row.factory !== null || row.factorySeconds !== null || row.keepFactory) {
+    options.push({ value: 'plugin', label: row.factory === null && row.factorySeconds === null ? '出厂默认（暂用全局）' : '出厂默认' })
   }
   options.push({ value: 'custom', label: '自定义' })
   return options
@@ -59,11 +60,22 @@ function idleOptions(row: PluginIdleDraft) {
 
 function changeMode(row: PluginIdleDraft, mode: string) {
   if (mode !== 'global' && mode !== 'plugin' && mode !== 'custom') return
-  if (mode === 'custom' && !row.custom) row.custom = displayedIdleMinutes(row, draft.idleMinutes)
+  if (mode === 'custom' && !row.custom) {
+    row.custom = displayedIdle(row, draft.idleValue, draft.idleUnit)
+    row.unit = displayedIdleUnit(row, draft.idleUnit)
+  }
   row.mode = mode
 }
 const unavailablePlugins = computed(() => (base.value?.plugins || []).filter((p) => !p.eligible))
 const showUnavailable = ref(false)
+
+function setGlobalUnit(unit: string) {
+  if (unit === 'seconds' || unit === 'minutes') draft.idleUnit = unit
+}
+
+function setRowUnit(row: PluginIdleDraft, unit: string) {
+  if (unit === 'seconds' || unit === 'minutes') row.unit = unit
+}
 
 function toggleAlwaysOn(id: string, checked: boolean) {
   if (checked) draft.alwaysOn.add(id)
@@ -85,7 +97,9 @@ async function loadForDialog() {
   }
   submitted.value = false
   draft.enabled = snap.enabled
-  draft.idleMinutes = String(snap.idleMinutes)
+  // 全局设了秒级阈值就显示秒（实际生效的单位），否则显示分钟。
+  draft.idleUnit = snap.idleSeconds !== undefined ? 'seconds' : 'minutes'
+  draft.idleValue = String(snap.idleSeconds !== undefined ? snap.idleSeconds : snap.idleMinutes)
   draft.alwaysOn = new Set(snap.alwaysOn)
   idleRows.value = pluginIdleDrafts(snap)
   search.value = ''
@@ -105,14 +119,14 @@ async function save() {
   if (!open.value || !base.value || saving.value) return
   submitted.value = true
   error.value = ''
-  const idle = validIdleMinutes(draft.idleMinutes)
-  if (idle === null || validationError.value) {
+  const value = validIdleValue(draft.idleValue, draft.idleUnit)
+  if (value === null || validationError.value) {
     search.value = ''
     return
   }
   saving.value = true
   try {
-    const payload = buildHibernationSavePayload(base.value, draft.enabled, idle, [...draft.alwaysOn], idleRows.value)
+    const payload = buildHibernationSavePayload(base.value, draft.enabled, { value, unit: draft.idleUnit }, [...draft.alwaysOn], idleRows.value)
     await saveHibernationState(payload)
     open.value = false
     emit('saved')
@@ -156,16 +170,19 @@ async function save() {
             </span>
             <input id="hibernation-enabled" type="checkbox" role="switch" class="size-4 shrink-0 accent-primary" v-model="draft.enabled" :disabled="saving" />
           </label>
-          <label class="flex items-center justify-between gap-3">
-            <span>
-              <span class="block font-medium">闲置时间（分钟）</span>
-              <span class="mt-1 block text-xs text-muted-foreground">可填 1–1440 的整数，默认 5 分钟。</span>
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-3">
+            <span class="min-w-0 flex-1">
+              <span class="block font-medium">闲置时间</span>
+              <span class="mt-1 block text-xs text-muted-foreground">先选单位再填整数：分钟 1–1440（默认 5），秒 1–86400。秒级阈值每次唤醒都要重建进程，别设得比常用调用间隔还短；改回分钟就选「分钟」保存。</span>
             </span>
-            <Input id="hibernation-idle-minutes" v-model="draft.idleMinutes" type="number" min="1" max="1440" step="1" class="w-28" :disabled="saving" />
-          </label>
+            <span class="flex shrink-0 items-center gap-2">
+              <Input id="hibernation-idle-value" v-model="draft.idleValue" type="number" min="1" :max="draft.idleUnit === 'seconds' ? 86400 : 1440" step="1" class="w-28" :disabled="saving" />
+              <Select id="hibernation-idle-unit" :model-value="draft.idleUnit" :options="unitOptions" :disabled="saving" :aria-label="'闲置时间单位'" @update:model-value="setGlobalUnit($event)" />
+            </span>
+          </div>
           <div>
             <h3 class="font-medium">可休眠的插件</h3>
-            <p class="mt-1 text-xs text-muted-foreground">勾选保持常驻后，插件不会自动休眠。{{ base.idleMinutesByPlugin ? '出厂默认使用插件声明的分钟数，自定义可填 1–1440 的整数。' : '' }}</p>
+            <p class="mt-1 text-xs text-muted-foreground">勾选保持常驻后，插件不会自动休眠。{{ base.idleMinutesByPlugin ? '出厂默认使用插件声明的阈值，自定义可填分钟（1–1440）或秒（1–86400）。' : '' }}</p>
             <Input
               v-if="idleRows.length" id="plugin-hibernation-search" v-model="search"
               class="mt-2" type="search" aria-label="搜索插件" placeholder="搜索插件名称或 ID" autocomplete="off"
@@ -193,11 +210,16 @@ async function save() {
                   />
                   <label class="flex shrink-0 items-center gap-2">
                     <Input
-                      :id="'hibernation-idle-' + row.id" :aria-label="row.id + ' 闲置分钟'" type="number"
-                      class="w-24" min="1" max="1440" step="1" :disabled="saving || row.mode !== 'custom'"
-                      :model-value="displayedIdleMinutes(row, draft.idleMinutes)" @update:model-value="row.custom = $event"
+                      :id="'hibernation-idle-' + row.id" :aria-label="row.id + ' 闲置时间'" type="number"
+                      class="w-24" min="1" :max="displayedIdleUnit(row, draft.idleUnit) === 'seconds' ? 86400 : 1440" step="1"
+                      :disabled="saving || row.mode !== 'custom'"
+                      :model-value="displayedIdle(row, draft.idleValue, draft.idleUnit)" @update:model-value="row.custom = $event"
                     />
-                    分钟
+                    <Select
+                      :id="'hibernation-unit-' + row.id" :aria-label="row.id + ' 闲置时间单位'" class="w-20"
+                      :model-value="displayedIdleUnit(row, draft.idleUnit)" :options="unitOptions"
+                      :disabled="saving || row.mode !== 'custom'" @update:model-value="setRowUnit(row, $event)"
+                    />
                   </label>
                 </div>
               </div>

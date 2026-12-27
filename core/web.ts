@@ -477,7 +477,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
             !input.alwaysOn.every(validPluginId) ||
             (input.idleSeconds !== undefined && input.idleSeconds !== null &&
               (!Number.isSafeInteger(input.idleSeconds) || input.idleSeconds < 1 || input.idleSeconds > 86400)) ||
-            Object.keys(input).some(key => !["revision", "enabled", "idleMinutes", "idleSeconds", "alwaysOn", "idleMinutesByPlugin"].includes(key)))
+            Object.keys(input).some(key => !["revision", "enabled", "idleMinutes", "idleSeconds", "alwaysOn", "idleMinutesByPlugin", "idleSecondsByPlugin"].includes(key)))
           return send(400, { error: "插件休眠设置格式无效。" });
         // 单插件闲置时间可以不传（老页面）：沿用现存的覆盖，不清空；形状和数值由同一份 normalize 校验。
         // 全局秒级阈值：只带 idleMinutes 的老请求照常 200；按施工单，缺省与 null 都表示不设（回落到分钟）。
@@ -485,12 +485,15 @@ export async function startWeb(config: any, services: any, runtime: any) {
         const idleSeconds = input.idleSeconds === undefined
           ? (current.idleSeconds === undefined ? {} : { idleSeconds: current.idleSeconds })
           : input.idleSeconds === null ? {} : { idleSeconds: input.idleSeconds };
+        // 单插件秒数（idleSecondsByPlugin）同样：老页面不带就沿用现存的；转成平级存法由 normalize 做。
+        const idleSecondsByPlugin = input.idleSecondsByPlugin === undefined ? current.idleSecondsByPlugin : input.idleSecondsByPlugin;
         let settings;
         try {
           settings = normalizeHibernation({ enabled: input.enabled, idleMinutes: input.idleMinutes,
             ...idleSeconds,
             alwaysOn: input.alwaysOn,
-            idleMinutesByPlugin: input.idleMinutesByPlugin === undefined ? current.idleMinutesByPlugin : input.idleMinutesByPlugin });
+            idleMinutesByPlugin: input.idleMinutesByPlugin === undefined ? current.idleMinutesByPlugin : input.idleMinutesByPlugin,
+            idleSecondsByPlugin });
         } catch (error) {
           return send(400, { error: (error as Error).message });
         }
@@ -502,9 +505,10 @@ export async function startWeb(config: any, services: any, runtime: any) {
           for (const plugin of runtime.list()) if (!plugin.builtin) allowed.add(plugin.id);
           for (const id of input.alwaysOn) if (!allowed.has(id))
             return send(404, { error: "找不到已安装的扩展插件：" + id.slice(0, 80) });
-          const known = new Set(Object.keys(current.idleMinutesByPlugin));
-          for (const id of Object.keys(settings.idleMinutesByPlugin)) if (!allowed.has(id) && !known.has(id))
-            return send(404, { error: "找不到已安装的扩展插件：" + id.slice(0, 80) });
+          const known = new Set([...Object.keys(current.idleMinutesByPlugin), ...Object.keys(current.idleSecondsByPlugin ?? {})]);
+          for (const id of new Set([...Object.keys(settings.idleMinutesByPlugin), ...Object.keys(settings.idleSecondsByPlugin ?? {})]))
+            if (!allowed.has(id) && !known.has(id))
+              return send(404, { error: "找不到已安装的扩展插件：" + id.slice(0, 80) });
           const saved = await services.modelConfig.setPluginHibernationSettings(input.revision, settings);
           const { revision: _revision, ...savedSettings } = saved;
           await runtime.setHibernation(savedSettings);

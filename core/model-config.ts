@@ -840,6 +840,8 @@ export class ModelConfig {
       else runtime.idleSeconds = stored.idleSeconds;
       if (stored.idleMinutesByPlugin) runtime.idleMinutesByPlugin = stored.idleMinutesByPlugin;
       else delete runtime.idleMinutesByPlugin;
+      if (stored.idleSecondsByPlugin) runtime.idleSecondsByPlugin = stored.idleSecondsByPlugin;
+      else delete runtime.idleSecondsByPlugin;
       disk.plugin_runtime = runtime;
     }).then(({ disk, revision }) => ({ revision, ...hibernationFromRuntime(disk.plugin_runtime) }));
   }

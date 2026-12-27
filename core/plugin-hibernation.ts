@@ -7,13 +7,11 @@ import { validPluginId } from "./plugin-state.ts";
 import type { PluginProcess } from "./plugin-process.ts";
 
 /**
- * 单个插件的闲置时间档：跟随出厂默认（plugin），或自填分钟 / 秒（custom，二者择一）。
+ * 单个插件的闲置时间档（旧版能读的兼容形状）：跟随出厂默认（plugin），或自填分钟（custom）。
+ * 单插件自定义秒数另存 plugin_runtime.idleSecondsByPlugin（与 idleMinutesByPlugin 平级，旧版忽略）。
  * 没登记 = 跟随全局。
  */
-export type PluginIdleMode =
-  | { mode: "plugin" }
-  | { mode: "custom"; idleMinutes: number }
-  | { mode: "custom"; idleSeconds: number };
+export type PluginIdleMode = { mode: "plugin" } | { mode: "custom"; idleMinutes: number };
 export type HibernationSettings = {
   enabled: boolean;
   idleMinutes: number;
@@ -21,10 +19,19 @@ export type HibernationSettings = {
   idleSeconds?: number;
   alwaysOn: string[];
   idleMinutesByPlugin: Record<string, PluginIdleMode>;
+  /** 单插件自定义秒数（1–86400）：跟 idleMinutesByPlugin 里那条兼容分钟成对出现。 */
+  idleSecondsByPlugin: Record<string, number>;
 };
 
 /** 插件清单里的 hibernation 声明：true（没有出厂阈值），或 { idleMinutes } / { idleSeconds }。 */
 export type HibernationDeclaration = { idleMinutes?: number; idleSeconds?: number };
+
+const validIdleMinutesValue = (v: unknown): v is number =>
+  Number.isSafeInteger(v) && (v as number) >= 1 && (v as number) <= 1440;
+const validIdleSecondsValue = (v: unknown): v is number =>
+  Number.isSafeInteger(v) && (v as number) >= 1 && (v as number) <= 86400;
+/** 秒数在旧版能读的分钟表里留的那个兼容值：向上取整，至少 1 分钟。 */
+export function compatIdleMinutes(seconds: number) { return Math.max(1, Math.ceil(seconds / 60)); }
 
 export function pluginHibernationDeclaration(value: unknown): HibernationDeclaration | undefined {
   if (value === undefined || value === false) return undefined;
@@ -34,11 +41,9 @@ export function pluginHibernationDeclaration(value: unknown): HibernationDeclara
   if (Object.keys(value).some(key => key !== "idleMinutes" && key !== "idleSeconds"))
     throw Error("hibernation 只支持 idleMinutes / idleSeconds 两项");
   const { idleMinutes, idleSeconds } = value as { idleMinutes?: unknown; idleSeconds?: unknown };
-  if (idleMinutes !== undefined &&
-      (!Number.isSafeInteger(idleMinutes) || (idleMinutes as number) < 1 || (idleMinutes as number) > 1440))
+  if (idleMinutes !== undefined && !validIdleMinutesValue(idleMinutes))
     throw Error("hibernation.idleMinutes 须为 1–1440 的整数");
-  if (idleSeconds !== undefined &&
-      (!Number.isSafeInteger(idleSeconds) || (idleSeconds as number) < 1 || (idleSeconds as number) > 86400))
+  if (idleSeconds !== undefined && !validIdleSecondsValue(idleSeconds))
     throw Error("hibernation.idleSeconds 须为 1–86400 的整数");
   const declaration: HibernationDeclaration = {};
   if (idleMinutes !== undefined) declaration.idleMinutes = idleMinutes as number;
@@ -46,62 +51,93 @@ export function pluginHibernationDeclaration(value: unknown): HibernationDeclara
   return declaration;
 }
 
-function normalizeIdleMode(value: unknown): PluginIdleMode {
+type ParsedIdle = { mode: "plugin" } | { mode: "custom"; idleMinutes: number } | { mode: "custom"; idleSeconds: number };
+
+function parseIdleEntry(value: unknown): ParsedIdle {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw Error("插件休眠设置无效：单插件闲置时间格式不对");
-  const { mode, idleMinutes, idleSeconds } =
-    value as { mode?: unknown; idleMinutes?: unknown; idleSeconds?: unknown };
+  const { mode, idleMinutes, idleSeconds } = value as { mode?: unknown; idleMinutes?: unknown; idleSeconds?: unknown };
+  const keys = Object.keys(value);
   if (mode === "plugin") {
-    if (Object.keys(value).some(key => key !== "mode"))
+    if (keys.some(key => key !== "mode"))
       throw Error("插件休眠设置无效：跟随出厂默认时不能填分钟数");
     return { mode: "plugin" };
   }
-  // custom：分钟（1–1440）或秒（1–86400）二选一，不能同时填，也不认别的键。
-  if (mode === "custom" && Object.keys(value).every(key => key === "mode" || key === "idleMinutes" || key === "idleSeconds")) {
-    if (idleSeconds !== undefined && idleMinutes === undefined && Number.isSafeInteger(idleSeconds) &&
-        (idleSeconds as number) >= 1 && (idleSeconds as number) <= 86400)
+  if (mode === "custom" && keys.every(key => key === "mode" || key === "idleMinutes" || key === "idleSeconds")) {
+    if (idleSeconds !== undefined && idleMinutes === undefined && validIdleSecondsValue(idleSeconds))
       return { mode: "custom", idleSeconds: idleSeconds as number };
-    if (idleMinutes !== undefined && idleSeconds === undefined && Number.isSafeInteger(idleMinutes) &&
-        (idleMinutes as number) >= 1 && (idleMinutes as number) <= 1440)
+    if (idleMinutes !== undefined && idleSeconds === undefined && validIdleMinutesValue(idleMinutes))
       return { mode: "custom", idleMinutes: idleMinutes as number };
   }
   throw Error("插件休眠设置无效，请检查开关、空闲分钟数（1–1440）、空闲秒数（1–86400）、常驻插件列表和单插件闲置时间");
 }
 
+export type IdleOverrides = {
+  idleMinutesByPlugin: Record<string, PluginIdleMode>;
+  idleSecondsByPlugin: Record<string, number>;
+};
+
+/**
+ * 单插件闲置时间表：缺省为空表。旧写法（{ mode: "custom", idleSeconds }）读进来就换成
+ * "平级秒数 + 兼容分钟" 两笔，磁盘上永远不再出现秒数塞在 idleMinutesByPlugin 里。
+ */
+export function normalizeIdleOverrides(value: unknown): IdleOverrides {
+  const result: IdleOverrides = { idleMinutesByPlugin: {}, idleSecondsByPlugin: {} };
+  if (value === undefined) return result;
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw Error("插件休眠设置无效：单插件闲置时间格式不对");
+  for (const [id, setting] of Object.entries(value)) {
+    if (!validPluginId(id)) throw Error("插件休眠设置无效：单插件闲置时间格式不对");
+    const parsed = parseIdleEntry(setting);
+    if (parsed.mode === "plugin") result.idleMinutesByPlugin[id] = parsed;
+    else if ("idleSeconds" in parsed) {
+      result.idleSecondsByPlugin[id] = parsed.idleSeconds;
+      result.idleMinutesByPlugin[id] = { mode: "custom", idleMinutes: compatIdleMinutes(parsed.idleSeconds) };
+    } else result.idleMinutesByPlugin[id] = parsed;
+  }
+  return result;
+}
+
+function normalizeIdleSecondsMap(value: unknown): Record<string, number> {
+  const result: Record<string, number> = {};
+  if (value === undefined) return result;
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw Error("插件休眠设置无效，请检查开关、空闲分钟数（1–1440）、空闲秒数（1–86400）、常驻插件列表和单插件闲置时间");
+  for (const [id, seconds] of Object.entries(value)) {
+    if (!validPluginId(id) || !validIdleSecondsValue(seconds))
+      throw Error("插件休眠设置无效，请检查开关、空闲分钟数（1–1440）、空闲秒数（1–86400）、常驻插件列表和单插件闲置时间");
+    result[id] = seconds as number;
+  }
+  return result;
+}
+
 export function normalizeHibernation(value: unknown = {}): HibernationSettings {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
-      Object.keys(value).some(key => !["enabled", "idleMinutes", "idleSeconds", "alwaysOn", "idleMinutesByPlugin"].includes(key)))
+      Object.keys(value).some(key => !["enabled", "idleMinutes", "idleSeconds", "alwaysOn", "idleMinutesByPlugin", "idleSecondsByPlugin"].includes(key)))
     throw Error("插件休眠配置无效");
-  const { enabled = false, idleMinutes = 5, idleSeconds, alwaysOn = [], idleMinutesByPlugin = {} } =
+  const { enabled = false, idleMinutes = 5, idleSeconds, alwaysOn = [], idleMinutesByPlugin } =
     value as Partial<HibernationSettings>;
-  if (typeof enabled !== "boolean" || !Number.isSafeInteger(idleMinutes) || idleMinutes < 1 || idleMinutes > 1440 ||
+  if (typeof enabled !== "boolean" || !validIdleMinutesValue(idleMinutes) ||
       !Array.isArray(alwaysOn) || !alwaysOn.every(validPluginId) || new Set(alwaysOn).size !== alwaysOn.length)
     throw Error("插件休眠设置无效，请检查开关、空闲分钟数（1–1440）和常驻插件列表");
   // 秒级阈值可选：null 与缺省都表示不设，回落到分钟；给了就必须是 1–86400 的整数。
-  if (idleSeconds !== undefined && idleSeconds !== null &&
-      (!Number.isSafeInteger(idleSeconds) || (idleSeconds as number) < 1 || (idleSeconds as number) > 86400))
+  if (idleSeconds !== undefined && idleSeconds !== null && !validIdleSecondsValue(idleSeconds))
     throw Error("插件休眠设置无效：空闲秒数（1–86400）须为整数");
   const seconds = idleSeconds === undefined || idleSeconds === null ? undefined : idleSeconds as number;
+  const overrides = normalizeIdleOverrides(idleMinutesByPlugin);
+  const pluginSeconds = { ...overrides.idleSecondsByPlugin, ...normalizeIdleSecondsMap((value as Record<string, unknown>).idleSecondsByPlugin) };
+  const minutes = { ...overrides.idleMinutesByPlugin };
+  // 有单插件秒数就必有成对的兼容分钟：旧版只读 idleMinutesByPlugin，也要拿到一个说得通的值。
+  for (const [id, value] of Object.entries(pluginSeconds))
+    minutes[id] = { mode: "custom", idleMinutes: compatIdleMinutes(value) };
   return { enabled, idleMinutes, ...(seconds === undefined ? {} : { idleSeconds: seconds }),
-    alwaysOn: [...alwaysOn], idleMinutesByPlugin: normalizeIdleOverrides(idleMinutesByPlugin) };
-}
-
-/** 单插件闲置时间表（磁盘上的 plugin_runtime.idleMinutesByPlugin）：缺省为空表。 */
-export function normalizeIdleOverrides(value: unknown): Record<string, PluginIdleMode> {
-  if (value === undefined) return {};
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw Error("插件休眠设置无效：单插件闲置时间格式不对");
-  const overrides: Record<string, PluginIdleMode> = {};
-  for (const [id, setting] of Object.entries(value)) {
-    if (!validPluginId(id)) throw Error("插件休眠设置无效：单插件闲置时间格式不对");
-    overrides[id] = normalizeIdleMode(setting);
-  }
-  return overrides;
+    alwaysOn: [...alwaysOn], idleMinutesByPlugin: minutes, idleSecondsByPlugin: pluginSeconds };
 }
 
 /**
  * 磁盘上的 plugin_runtime 读成完整设置。旧版（v0.1.34）严格检查 hibernation 的键，
  * 所以秒级阈值与单插件闲置时间都跟 hibernation 平级存放：hibernation 里只有它认识的三个键。
+ * 单插件秒数只在同 id 的兼容分钟对得上时才认：旧版改过分钟或清掉覆盖，秒数就作废。
  */
 export function hibernationFromRuntime(runtime: unknown): HibernationSettings {
   const bag = runtime && typeof runtime === "object" && !Array.isArray(runtime) ? runtime as Record<string, unknown> : {};
@@ -109,49 +145,61 @@ export function hibernationFromRuntime(runtime: unknown): HibernationSettings {
   const seconds = bag.idleSeconds;
   const settings = seconds === undefined || seconds === null
     ? stored : normalizeHibernation({ ...stored, idleSeconds: seconds });
-  return { ...settings, idleMinutesByPlugin: normalizeIdleOverrides(bag.idleMinutesByPlugin) };
+  const overrides = normalizeIdleOverrides(bag.idleMinutesByPlugin);
+  const secondsByPlugin: Record<string, number> = { ...overrides.idleSecondsByPlugin };
+  const raw = bag.idleSecondsByPlugin;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    for (const [id, value] of Object.entries(raw)) {
+      if (!validPluginId(id) || !validIdleSecondsValue(value)) continue;
+      const paired = overrides.idleMinutesByPlugin[id];
+      if (paired?.mode === "custom" && paired.idleMinutes === compatIdleMinutes(value as number))
+        secondsByPlugin[id] = value as number;
+    }
+  }
+  return { ...settings, idleMinutesByPlugin: overrides.idleMinutesByPlugin, idleSecondsByPlugin: secondsByPlugin };
 }
 
 /**
- * 写回磁盘用的形状：hibernation 只放旧版认识的三个键；秒级阈值与单插件偏好平级外置，
- * 没有对应偏好时不写这两个键。
+ * 写回磁盘用的形状：hibernation 只放旧版认识的三个键；全局秒级阈值、单插件偏好和单插件秒数
+ * 平级外置，没有对应偏好时不写这些键。
  */
 export function hibernationToRuntime(settings: HibernationSettings) {
   const hibernation = { enabled: settings.enabled, idleMinutes: settings.idleMinutes, alwaysOn: [...settings.alwaysOn] };
   const overrides = settings.idleMinutesByPlugin ?? {};
+  const seconds = settings.idleSecondsByPlugin ?? {};
   const stored: {
     hibernation: typeof hibernation;
     idleSeconds?: number;
     idleMinutesByPlugin?: Record<string, PluginIdleMode>;
+    idleSecondsByPlugin?: Record<string, number>;
   } = { hibernation };
   if (settings.idleSeconds !== undefined) stored.idleSeconds = settings.idleSeconds;
   if (Object.keys(overrides).length) stored.idleMinutesByPlugin = overrides;
+  if (Object.keys(seconds).length) stored.idleSecondsByPlugin = seconds;
   return stored;
 }
 
-/** 该插件实际生效的闲置分钟：自定义 > 出厂默认 > 全局（给 snapshot 用，只看分钟）。 */
-export function effectiveIdleMinutes(settings: HibernationSettings, id: string, pluginIdleMinutes?: number): number {
-  const setting = settings.idleMinutesByPlugin[id];
-  if (setting?.mode === "custom") return "idleSeconds" in setting ? Math.max(1, Math.ceil(setting.idleSeconds / 60)) : setting.idleMinutes;
-  if (setting?.mode === "plugin" && pluginIdleMinutes !== undefined) return pluginIdleMinutes;
-  return settings.idleSeconds !== undefined ? Math.max(1, Math.ceil(settings.idleSeconds / 60)) : settings.idleMinutes;
-}
-
 /**
- * 该插件实际生效的闲置毫秒数：自定义覆盖 > 插件出厂声明 > 全局；
+ * 该插件实际生效的闲置毫秒数：单插件自定义秒数 > 自定义分钟 > 插件出厂声明 > 全局；
  * 每一档里 idleSeconds 优先于 idleMinutes。decl 兼容旧调用传的出厂分钟数。
  */
 export function effectiveIdleMs(settings: HibernationSettings, id: string,
   decl?: HibernationDeclaration | number | null): number {
+  const customSeconds = settings.idleSecondsByPlugin?.[id];
+  if (customSeconds !== undefined) return customSeconds * 1000;
   const setting = settings.idleMinutesByPlugin[id];
-  if (setting?.mode === "custom")
-    return "idleSeconds" in setting ? setting.idleSeconds * 1000 : setting.idleMinutes * 60_000;
+  if (setting?.mode === "custom") return setting.idleMinutes * 60_000;
   const declared = typeof decl === "number" ? decl * 60_000
     : decl?.idleSeconds !== undefined ? decl.idleSeconds * 1000
     : decl?.idleMinutes !== undefined ? decl.idleMinutes * 60_000
     : undefined;
   if (setting?.mode === "plugin" && declared !== undefined) return declared;
   return settings.idleSeconds !== undefined ? settings.idleSeconds * 1000 : settings.idleMinutes * 60_000;
+}
+
+/** 快照里的两个兼容字段都从这份最终生效时间算：整分钟时 idleSeconds 为 null。 */
+export function idleThresholdFields(ms: number) {
+  return { idleMinutes: Math.max(1, Math.ceil(ms / 60_000)), idleSeconds: ms % 60_000 === 0 ? null : Math.round(ms / 1000) };
 }
 
 // Forking many workers at once can stall unrelated RPCs on the host event loop.

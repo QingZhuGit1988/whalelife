@@ -51,6 +51,18 @@ export function pluginHibernationDeclaration(value: unknown): HibernationDeclara
   return declaration;
 }
 
+/**
+ * 插件清单顶层的 hibernationEvents：声明会订阅、睡着后仍要收的「事件名」（如 "channel/message"）。
+ * 只影响休眠资格（是否把插件固定为常驻），不增加任何权限；能不能唤醒由宿主的可唤醒事件表定。
+ * 放顶层、不放进 hibernation 里：旧宿主会忽略不认识的顶层字段，不会因此加载失败。
+ */
+export function pluginHibernationEvents(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 16 || value.some(entry =>
+      typeof entry !== "string" || entry.length > 100 || !/^[A-Za-z][A-Za-z0-9_/-]*$/.test(entry)))
+    throw Error("hibernationEvents 必须是事件名字符串数组（最多 16 项）");
+  return [...new Set(value as string[])];
+}
 type ParsedIdle = { mode: "plugin" } | { mode: "custom"; idleMinutes: number } | { mode: "custom"; idleSeconds: number };
 
 function parseIdleEntry(value: unknown): ParsedIdle {
@@ -306,6 +318,10 @@ export class PluginHibernation {
   api(path: string, handler: Handler, install: (handler: Handler) => () => void) {
     return this.register(["api", path], handler, install);
   }
+  /** 声明过、宿主也允许的可唤醒事件：跟页面/写入接口一样是静态入口，睡着时宿主侧的订阅会先唤醒再转发。 */
+  event(name: string, handler: Handler, install: (handler: Handler) => () => void) {
+    return this.register(["event", name], handler, proxy => install(proxy));
+  }
   private register(signature: unknown, handler: Handler, install: (proxy: Handler) => () => void) {
     if (this.stage === "waking") {
       const index = this.rebound++;
@@ -329,11 +345,29 @@ export class PluginHibernation {
   }
   private remover(index: number) {
     return () => {
-      if (this.stage === "sleeping-pending" || this.stage === "sleeping") return;
+      const entry = this.entries[index];
+      if (!entry) return;
+      // 睡着时没有插件代码在跑：能来撤入口的只有停用、重载或失败清理（fork 被 dispose）。
+      // 那些时候必须真把宿主侧的入口撤掉——不然旧监听会挂到下一个实例前面，事件来了还会打到已停用的插件上。
+      if (this.stage === "sleeping-pending" || this.stage === "sleeping") {
+        entry.handler = undefined;
+        entry.dispose();
+        return;
+      }
       this.pin("运行中撤销了入口");
-      this.entries[index].dispose();
-      this.entries[index].handler = undefined;
+      entry.dispose();
+      entry.handler = undefined;
     };
+  }
+  /** 停用、重载或失败清理时调用：把宿主侧留着的入口（事件订阅等）一并撤掉、归零。
+   * 休眠时入口是留着唤醒用的，但插件真没了就不能留。 */
+  dispose() {
+    const entries = this.entries;
+    this.entries = [];
+    for (const entry of entries) {
+      entry.handler = undefined;
+      try { entry.dispose(); } catch { /* 撤不掉也不能挡住停用 */ }
+    }
   }
   private proxy(index: number) {
     return async (...args: any[]) => {

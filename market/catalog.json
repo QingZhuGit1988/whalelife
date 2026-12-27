@@ -1578,16 +1578,46 @@
     {
       "id": "qqbot",
       "name": "QQ 官方机器人",
-      "version": "0.0.11",
+      "version": "0.0.12",
       "author": "YlovexLN",
-      "description": "通过 QQ 开放平台 Bot API v2 接入单聊与群聊，在控制台配置凭证、分段发送和白名单。",
+      "description": "通过 QQ 开放平台 Bot API v2 接入单聊与群聊，在控制台配置凭证、分段发送和白名单。默认常驻收发。开启插件的休眠兼容模式后仅支持主动发送，不接收消息。",
       "repository": "https://github.com/YlovexLN/whalelife-plugin-qqbot",
-      "installation": "https://github.com/YlovexLN/whalelife-plugin-qqbot/blob/bf443b19880341efb6d0e09c2047181272462d07/README.md",
+      "installation": "https://github.com/YlovexLN/whalelife-plugin-qqbot/blob/8cd9a1ebaf825a0aa00a851e34ff569c10455f96/README.md",
       "feedback": "https://github.com/YlovexLN/whalelife-plugin-qqbot/issues",
       "dependencies": [],
       "collected": "2026-12-11",
       "stars": 1,
       "verifiedReleases": [
+        {
+          "version": "0.0.12",
+          "hostRange": "0.1.15",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/YlovexLN/whalelife-plugin-qqbot/releases/download/v0.0.12/qqbot-0.0.12.wlpkg.gz",
+          "sizeBytes": 96588,
+          "sha256": "460d644d64e9cfd822395f837460cf2838375675519072177872b933483dce41",
+          "dependencies": {}
+        },
+        {
+          "version": "0.0.12",
+          "hostRange": "0.1.15",
+          "platform": "linux",
+          "arch": "x64",
+          "assetUrl": "https://github.com/YlovexLN/whalelife-plugin-qqbot/releases/download/v0.0.12/qqbot-0.0.12.wlpkg.gz",
+          "sizeBytes": 96588,
+          "sha256": "460d644d64e9cfd822395f837460cf2838375675519072177872b933483dce41",
+          "dependencies": {}
+        },
+        {
+          "version": "0.0.12",
+          "hostRange": "0.1.15",
+          "platform": "linux",
+          "arch": "arm64",
+          "assetUrl": "https://github.com/YlovexLN/whalelife-plugin-qqbot/releases/download/v0.0.12/qqbot-0.0.12.wlpkg.gz",
+          "sizeBytes": 96588,
+          "sha256": "460d644d64e9cfd822395f837460cf2838375675519072177872b933483dce41",
+          "dependencies": {}
+        },
         {
           "version": "0.0.11",
           "hostRange": "0.1.15",

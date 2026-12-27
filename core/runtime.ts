@@ -23,6 +23,16 @@ import { PersonaTransferRegistry } from "./persona-transfer.ts";
 import { normalizeModelPreset } from "./model-config.ts";
 import type { MarketplaceAPI, ModelPreset, ModelPresetsAPI } from "./plugin-api.ts";
 
+/**
+ * 休眠插件可以调用的只读查询：按「服务 → 方法」列明。
+ * 不在表里的方法一被调用就把插件 pin 成常驻（「使用其他服务或依赖」）。
+ */
+const HIBERNATION_QUERY_METHODS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  models: ["list"],
+  personas: ["list"],
+  sessions: ["list"],
+});
+
 type MarketplaceHost = { plugin(id: string, signal: AbortSignal): MarketplaceAPI };
 type ConfigWrites = {
   tail?: Promise<void>;
@@ -440,8 +450,10 @@ export class Runtime {
       const pin = (reason: string) => record.hibernator?.pin(reason);
       const get = (name: string, strict = true) => {
         alive();
-        // ctx.get 不会让插件常驻：服务的提供者本身被「提供服务」固定，消费者睡着后醒来会重新 apply、重新 get；
-        // 依赖真的没了由 missingDependencies 那条路挡住，不靠永不休眠兜底。
+        // 只有明确列出的只读查询（服务 → 方法）不让插件常驻；其余服务依赖一律 pin 成常驻。
+        // 同一个服务既能查列表、也能注册长期回调（上下文提供器、人格转换器、渠道账号、游戏大厅），
+        // 睡着后回调跟着进程一起没了，所以按服务和具体方法列明，不整组放开、不按方法名推断。
+        if (!["web", "tools", "logger"].includes(name) && !HIBERNATION_QUERY_METHODS[name]) pin("使用其他服务或依赖");
         const value = lookup(name);
         if (value === undefined && strict) {
           record.missingDependencies.add(name);
@@ -521,6 +533,20 @@ export class Runtime {
               },
             }) };
           if (name === "sessions") facade = value.plugin(id, controller.signal, callTimeoutMs);
+          const queries = HIBERNATION_QUERY_METHODS[name];
+          if (queries) {
+            const guarded: any = {};
+            for (const key of Object.keys(facade)) {
+              const member = facade[key];
+              guarded[key] = typeof member === "function"
+                ? (...args: any[]) => {
+                    if (!queries.includes(key)) { alive(); pin("使用其他服务或依赖"); }
+                    return member.apply(facade, args);
+                  }
+                : member;
+            }
+            facade = guarded;
+          }
           Object.freeze(facade); facades.set(name, facade); return facade;
         }
         return value;

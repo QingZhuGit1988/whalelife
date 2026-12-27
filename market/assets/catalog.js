@@ -1848,16 +1848,46 @@ window.WHALELIFE_CATALOG = {
     {
       "id": "magpie",
       "name": "Magpie 网关",
-      "version": "0.0.3",
+      "version": "0.0.4",
       "author": "YlovexLN",
       "description": "连接 Magpie 网关，查看模型目录、诊断连接、搜索网页，并在对话中使用 MCP Hub 工具。",
       "repository": "https://github.com/YlovexLN/whalelife-plugin-magpie",
-      "installation": "https://github.com/YlovexLN/whalelife-plugin-magpie/blob/17d32e633c6f3739ff3dc5b52a435deb82275914/README.md",
+      "installation": "https://github.com/YlovexLN/whalelife-plugin-magpie/blob/6864975ffe2638403908225729e5cb4c7e07c080/README.md",
       "feedback": "https://github.com/YlovexLN/whalelife-plugin-magpie/issues",
       "dependencies": [],
       "collected": "2026-12-14",
       "stars": 0,
       "verifiedReleases": [
+        {
+          "version": "0.0.4",
+          "hostRange": "0.1.20",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/YlovexLN/whalelife-plugin-magpie/releases/download/v0.0.4/magpie-0.0.4.wlpkg.gz",
+          "sizeBytes": 64004,
+          "sha256": "0accc8b59f70959484dd06c5c1928860acb7bc6c976a006c90511270590da117",
+          "dependencies": {}
+        },
+        {
+          "version": "0.0.4",
+          "hostRange": "0.1.20",
+          "platform": "linux",
+          "arch": "x64",
+          "assetUrl": "https://github.com/YlovexLN/whalelife-plugin-magpie/releases/download/v0.0.4/magpie-0.0.4.wlpkg.gz",
+          "sizeBytes": 64004,
+          "sha256": "0accc8b59f70959484dd06c5c1928860acb7bc6c976a006c90511270590da117",
+          "dependencies": {}
+        },
+        {
+          "version": "0.0.4",
+          "hostRange": "0.1.20",
+          "platform": "linux",
+          "arch": "arm64",
+          "assetUrl": "https://github.com/YlovexLN/whalelife-plugin-magpie/releases/download/v0.0.4/magpie-0.0.4.wlpkg.gz",
+          "sizeBytes": 64004,
+          "sha256": "0accc8b59f70959484dd06c5c1928860acb7bc6c976a006c90511270590da117",
+          "dependencies": {}
+        },
         {
           "version": "0.0.3",
           "hostRange": "0.1.20",

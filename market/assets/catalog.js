@@ -3027,9 +3027,28 @@ window.WHALELIFE_CATALOG = {
       "dependencies": [],
       "collected": "2026-12-24",
       "stars": 0,
-      "version": "0.1.4",
-      "installation": "https://github.com/BF-amazing-elder/whalelife-console/blob/bb4735e07dd8fc216cadaaed8f43927f463d6aea/README.md",
+      "version": "0.1.5",
+      "installation": "https://github.com/BF-amazing-elder/whalelife-console/blob/00420842a2c5d0dcf4a3f73601ac9390d1c9ed95/README.md",
       "verifiedReleases": [
+        {
+          "version": "0.1.5",
+          "hostRange": "0.1.39",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/BF-amazing-elder/whalelife-console/releases/download/v0.1.5/whalelife-console-0.1.5.wlpkg.gz",
+          "sizeBytes": 1138691,
+          "sha256": "7e77cae4a954b5413388dc66cc6911f092191f9061738ba33cd9bfb6830b7f25",
+          "dependencies": {},
+          "runtimePaths": [
+            "desktop/ui-settings.json",
+            "desktop/halcyon-run.log",
+            "desktop/hironagi-err.log",
+            "desktop/shell-relaunch.flag"
+          ],
+          "webView2DataDirs": [
+            "desktop/Halcyon.exe.WebView2"
+          ]
+        },
         {
           "version": "0.1.4",
           "hostRange": "0.1.35",

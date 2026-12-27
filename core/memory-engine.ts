@@ -1068,10 +1068,15 @@ export class MemoryEngine {
     return { text: matches[0].text };
   }
   async change(id: string, recordId: string, action: string, spaceId?: string,
-    target: { source_session?: string; record_revision?: string } = {}) {
+    target?: { source_session?: string; record_revision?: string }) {
     if (!["pin", "unpin", "archive", "restore", "share", "undo"].includes(action))
       throw Error("记忆操作无效");
-    const { source_session: source, record_revision: revision } = target;
+    const { source_session: source, record_revision: revision } = target ?? {};
+    // The console always supplies a preview object, even for an old tab.
+    // Restoring a backup can remove all evidence of a previous same-ID share.
+    // Only direct host operations without a UI selection omit the object.
+    if (action === "share" && target !== undefined && (!source || !revision))
+      throw Error("无法确认要分享的记忆，请刷新整个控制台页面，重新选择后再分享。");
     if (source !== undefined && source !== id) throw Error("共享记录只读，请在原会话中操作");
     const checkTarget = async (s: ReturnType<typeof initial>, spaces?: any[]) => {
       const records = (await this.candidates(id, undefined, undefined, s)).filter(x => x.id === recordId);

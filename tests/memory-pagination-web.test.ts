@@ -75,6 +75,47 @@ test("knowledge actions bind the displayed source and text even when plugin even
   assert.deepEqual((await list("three")).map((row: any) => row.text), [music.text]);
 });
 
+test("restoring a pre-share backup cannot turn an old tab's selection into a local same-ID share", async t => {
+  const app = await knowledgeHost(t), engine = app.memoryEngine;
+  const base = "http://127.0.0.1:" + (app.web.server.address() as any).port;
+  const login = await fetch(base + "/api/login", { method: "POST", body: "{}" });
+  const headers = { Cookie: login.headers.get("set-cookie")!.split(";")[0], "Content-Type": "application/json" };
+  const post = (path: string, input: object) => fetch(base + "/api/memory/" + path, {
+    method: "POST", headers, body: JSON.stringify(input),
+  });
+  const first = await engine.createSpace("自然观察"), second = await engine.createSpace("读书交流");
+  const rooms = { a: [first.id], b: [first.id, second.id], c: [second.id] };
+  for (const [id, spaces] of Object.entries(rooms))
+    await engine.settings(id, (await engine.state(id)).settings, spaces);
+  const notes = engine.plugin("daily-note", () => {});
+  const event = { event_id: "summary-20261227", outcome: "succeeded" };
+  const bird = await notes.recordExperience("a", { ...event, text: "河岸飞来一只白鹭。" });
+  const music = await notes.recordExperience("b", { ...event, text: "周五的私人安排是弹吉他。" });
+  assert.equal(bird.id, music.id);
+  const backup = await post("backup", {});
+  assert.equal(backup.status, 200);
+  await engine.change("a", bird.id, "share", first.id);
+  const [selected] = (await engine.inspect("b", "白鹭", false, { limit: 25 })).items;
+  assert.equal(selected.session, "a");
+  assert.equal((await post("restore", { id: (await backup.json()).id })).status, 200);
+  const local = (await engine.inspect("b", "", false, { limit: 25 })).items;
+  assert.deepEqual(local.map((row: { text: string }) => row.text), [music.text]);
+  const old = { id: "b", record_id: selected.id, action: "share", space_id: second.id };
+  const stale = await post("knowledge", old);
+  assert.equal(stale.status, 400);
+  assert.match((await stale.json()).error, /刷新/);
+  for (const fields of [
+    { source_session: "b" }, { record_revision: local[0].record_revision },
+    { source_session: "a", record_revision: selected.record_revision },
+    { source_session: "b", record_revision: selected.record_revision },
+  ]) assert.equal((await post("knowledge", { ...old, ...fields })).status, 400);
+  assert.deepEqual((await engine.inspect("c")).items, []);
+  assert.deepEqual((await engine.search("c", "吉他", { persistTrace: false })).items, []);
+  assert.equal((await post("knowledge", { ...old, action: "pin" })).status, 200);
+  assert.equal((await post("knowledge", { ...old, source_session: "b", record_revision: local[0].record_revision })).status, 200);
+  assert.deepEqual((await engine.inspect("c")).items.map((row: { text: string }) => row.text), [music.text]);
+});
+
 test("long knowledge previews locate tail hits and only return complete visible records at the requested revision", async t => {
   const app = await knowledgeHost(t), engine = app.memoryEngine;
   const shared = await engine.createSpace("观鸟");

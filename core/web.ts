@@ -755,6 +755,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
               input.record_id,
               input.action,
               input.space_id,
+              // Keep an explicit preview even when an older page omitted both fields.
               { source_session: input.source_session, record_revision: input.record_revision },
             ),
           );

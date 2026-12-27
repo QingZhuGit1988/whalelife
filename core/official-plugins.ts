@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { RepositoryMigration } from "./community-packages.ts";
 import { readFileSync } from "node:fs";
 import { checkPackageUpdate, directoryAt, existingRuntimePaths, inspectOfficialFiles, installOfficialFiles, matchesReleaseManifest, replaceOfficialFiles, uninstallOfficialFiles } from "./official-package-files.ts";
-import { mutableJsonPaths, runtimePaths } from "./package-mutable-json.ts";
+import { mutableJsonPaths, reviewedRuntimePaths, runtimePaths } from "./package-mutable-json.ts";
 import { applyPluginRemoval, inspectPluginRemoval, pluginRemovalBackups } from "./plugin-removal-files.ts";
 import { ensureCachedPackage, ensureOfficialPackage } from "./official-package-download.ts";
 import { compareVersions as compare, compatibleHostFloor, stableVersion } from "./package-host-range.ts";
@@ -23,6 +23,7 @@ export type PackageRelease = {
   conditionalBundledPluginIds?: string[];
   mutableJson?: string[];
   runtimePaths?: string[];
+  webView2DataDirs?: string[];
 };
 type Release = PackageRelease;
 export type PackageEntry = { id: string; name: string; repository: string; parentId: string | null; requiredPlugins: string[]; preserve?: string[]; verifiedReleases: Release[];
@@ -86,6 +87,12 @@ const removalSpec = (item: Item) => ({...baseSpec(item), runtimePaths:item.exist
 const spec = (item: Item, release: Release) => ({...baseSpec(item), sha256:release.sha256, recognitionOnly:release.recognitionOnly,
   ...(release.runtimePaths?.length && {runtimePaths:release.runtimePaths}),
   ...(release.mutableJson && {mutableJson:release.mutableJson})});
+function releaseRuntime(release: Release): Release {
+  if (release.webView2DataDirs === undefined) return release;
+  const {webView2DataDirs, ...rest} = release;
+  return {...rest, runtimePaths:reviewedRuntimePaths(rest.runtimePaths, webView2DataDirs, rest.mutableJson)};
+}
+
 function withRuntime(release: Release, prior?: readonly string[]): Release {
   if (!prior?.length) return release;
   const paths = new Set([...runtimePaths(prior), ...runtimePaths(release.runtimePaths)]);
@@ -109,8 +116,9 @@ function shippedReview(entry: Entry, id: string, version: string, sha256: string
   const source = entry.community ? shippedChildren.find(e => e.id === id)
     : registry.plugins.find(e => (e.parentId ? e.parentId + "/" + e.id : e.id) === id);
   if (!source || repositoryKey(source.repository) !== repositoryKey(entry.repository)) return;
-  return source.verifiedReleases?.find(r => r.sha256 === sha256 && r.version === version &&
+  const match = source.verifiedReleases?.find(r => r.sha256 === sha256 && r.version === version &&
     (r.platform === process.platform || r.platform === "any") && (r.arch === process.arch || r.arch === "any"));
+  return match && releaseRuntime(match);
 }
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const releaseFor = (part: Item, version: string) => part.existing?.version === version ? part.existing : part.eligible.find(r => r.version === version)!;
@@ -147,6 +155,7 @@ export class PluginPackages {
       retained.community === !!entry.community && repositoryKey(retained.repository) === repositoryKey(entry.repository);
     const releases = entry.verifiedReleases.filter(r => (r.platform === process.platform || (entry.community && r.platform === "any")) &&
       (r.arch === process.arch || (entry.community && r.arch === "any")))
+      .map(releaseRuntime)
       .sort((a, b) => compare(b.version, a.version) || compare(
         compatibleHostFloor(b.hostRange, hostVersion) ?? "", compatibleHostFloor(a.hostRange, hostVersion) ?? ""));
     const eligible = releases.filter(r => !r.recognitionOnly && compatibleHostFloor(r.hostRange, hostVersion));

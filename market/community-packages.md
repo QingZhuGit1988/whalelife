@@ -80,6 +80,10 @@ node market/tools/review-community-icon.mjs sample "$url"
 
 维护者核对写入位置和发行包清单后，可在官方或社区插件的每条对应发行记录中填写 `runtimePaths`。例如看屏填写 `"runtimePaths": ["shots"]`，桌宠填写 `"runtimePaths": ["desktop/.user-data", "desktop/logs", "desktop/window.json"]`。同一附件在不同平台的登记需一致。历史版本可以按原附件摘要补登记，已安装用户无需重装。
 
+WebView2 默认在程序旁创建用户资料目录。例如发行包带有 `desktop/Halcyon.exe`，核对实际写入位置后，在对应的新旧发行记录里单独填写 `"webView2DataDirs": ["desktop/Halcyon.exe.WebView2"]`。旧宿主会忽略这个字段，把该路径写进 `runtimePaths` 会让旧宿主拒绝整条记录。
+
+商店会核对新旧包内同名程序的路径和大小写，只保留登记位置的实体目录。两类运行路径合计最多 32 项。目录外未登记的文件、占用目录名的普通文件、链接或与发行包冲突的路径仍会阻止升级。
+
 只登记插件运行时生成的文件或目录，路径相对于本插件根目录，使用正斜杠，大小写与写入位置一致。每包最多 32 项，每项不超过 256 个字符。不要登记整个程序目录、随包文件、子插件、链接、通配符或互相包含的路径。随包提供且允许用户修改的 JSON 另按[随包配置](#随包配置)处理。
 
 支持这项规则的宿主会在升级时保留已登记的运行资料，失败时恢复升级前的版本和数据。尚未支持的宿主仍可能拦截更新。遇到未登记目录或新版程序与原数据路径冲突时，请先核对归属，保留原数据。
@@ -109,6 +113,7 @@ node market/tools/review-community-icon.mjs sample "$url"
    | `bundledPluginIds` | 可选，随同该附件安装的子插件完整 ID，例如 `["sample/calendar"]` |
    | `mutableJson` | 可选，已核对的[随包配置](#随包配置)相对路径数组 |
    | `runtimePaths` | 可选，已核对的[运行数据路径](#运行数据路径)数组，按发行包摘要为旧版和新版分别登记 |
+   | `webView2DataDirs` | 可选，已核对的 WebView2 默认用户资料目录，须与发行包内的程序一一对应 |
 
 5. 在主仓根目录运行 `node market/tools/generate-catalog.mjs` 生成展示文件，再运行 `node market/tools/generate-catalog.mjs --check` 核对。发布后在控制台回读条目，核对安装版本、依赖提示和作者链接。在本轮审核 Issue 通知作者，公开条目回读成功后关闭该帖。缺件或未通过时在本轮 Issue 说明原因，保持开放以接收资料或修订说明。后续版本由作者另开复审帖。
 

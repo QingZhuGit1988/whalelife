@@ -7,6 +7,29 @@ const release = { version:"1.2.0", hostRange:"0.1.0", platform:"any", arch:"any"
   sizeBytes:100, assetUrl:repo + "/releases/download/v1.2.0/sample-1.2.0.wlpkg.gz", dependencies:{} };
 const item = {id:"sample", name:"示例", description:"测试", repository:repo, installation:repo, dependencies:[]};
 
+test("WebView2 目录按包单列，旧路径规则和两类路径的共同限制仍然有效", () => {
+  const dir = "desktop/App.Host.exe.WebView2";
+  const review = (fields: object) => reviewedCommunityEntries({official:[], community:[
+    {...item, verifiedReleases:[{...release,...fields}]}
+  ]});
+  const webView2DataDirs = [dir];
+  const result = review({webView2DataDirs, runtimePaths:["desktop/logs"]});
+  const row = result[0].verifiedReleases![0];
+  assert.deepEqual(row.webView2DataDirs, [dir]);
+  assert.notEqual(row.webView2DataDirs, webView2DataDirs);
+  assert.deepEqual(row.runtimePaths, ["desktop/logs"]);
+  assert.deepEqual(reviewedCommunityEntries({official:[], community:result}), result);
+  for (const path of ["desktop/App.exe", "desktop/App.exe.cache", dir + "/Default", dir + ".bak",
+    "desktop/../App.exe.WebView2", "desktop/App.js.exe.WebView2", "sub/App.exe.WebView2",
+    "App.exe.WebView2/Other.exe.WebView2", "desktop/*.exe.WebView2", "desktop/logs"]) {
+    assert.throws(() => review({webView2DataDirs:[path]}), /webView2DataDirs/);
+  }
+  for (const fields of [{runtimePaths:[dir]}, {webView2DataDirs:dir}, {webView2DataDirs:[dir,dir]},
+      {webView2DataDirs,runtimePaths:["desktop"]}, {webView2DataDirs,runtimePaths:["Desktop/logs"]},
+      {webView2DataDirs,runtimePaths:Array.from({length:32}, (_, i) => "log" + i)}])
+    assert.throws(() => review(fields), /webView2DataDirs/);
+});
+
 test("换仓审核绑定完整插件 ID 和旧包，只允许从当前仓库下载", () => {
   const prior = {fromRepository:"https://github.com/former/sample", toRepository:repo,
     version:"1.1.0", sha256:"b".repeat(64)};

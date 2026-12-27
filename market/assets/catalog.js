@@ -3038,6 +3038,15 @@ window.WHALELIFE_CATALOG = {
           "assetUrl": "https://github.com/BF-amazing-elder/whalelife-console/releases/download/v0.1.4/whalelife-console-0.1.4.wlpkg.gz",
           "sizeBytes": 1106537,
           "sha256": "1307b0a98724452845478efd1c96da74e2a5994d027fcf374a884c6c920ffdb7",
+          "runtimePaths": [
+            "desktop/ui-settings.json",
+            "desktop/halcyon-run.log",
+            "desktop/hironagi-err.log",
+            "desktop/shell-relaunch.flag"
+          ],
+          "webView2DataDirs": [
+            "desktop/Halcyon.exe.WebView2"
+          ],
           "dependencies": {}
         }
       ],

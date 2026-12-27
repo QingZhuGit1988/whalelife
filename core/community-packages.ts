@@ -15,7 +15,7 @@ import { validPluginId } from "./plugin-state.ts";
 import type { Runtime } from "./runtime.ts";
 
 export type ReviewedCommunityRelease = Pick<PackageRelease,
-  "version" | "hostRange" | "platform" | "arch" | "dependencies" | "sha256" | "bundledPluginIds" | "mutableJson" | "runtimePaths"> & {
+  "version" | "hostRange" | "platform" | "arch" | "dependencies" | "sha256" | "bundledPluginIds" | "mutableJson" | "runtimePaths" | "webView2DataDirs"> & {
     assetUrl: string; sizeBytes: number; parentCompatibility?: "minimum";
   };
 export type RepositoryMigration = { fromRepository: string; toRepository: string; version: string; sha256: string };

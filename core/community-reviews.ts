@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { validPluginId } from "./plugin-state.ts";
 import { parseHostRange } from "./package-host-range.ts";
-import { mutableJsonPaths, runtimePaths } from "./package-mutable-json.ts";
+import { mutableJsonPaths, reviewedRuntimeFields } from "./package-mutable-json.ts";
 import { marketMetadata } from "./market-download.ts";
 import { networkFetch, type NetworkFetch } from "./network-proxy.ts";
 import type { RepositoryMigration, ReviewedCommunityEntry, ReviewedCommunityRelease } from "./community-packages.ts";
@@ -95,14 +95,14 @@ function reviewedRelease(value: unknown, id: string, repository: string, require
   let mutableJson: string[];
   try { mutableJson = mutableJsonPaths(value.mutableJson); }
   catch { return invalid(id, "mutableJson 必须逐一登记可合并的 JSON 配置相对路径"); }
-  let runtime: string[];
-  try { runtime = runtimePaths(value.runtimePaths, mutableJson); }
-  catch { return invalid(id, "runtimePaths 必须逐一登记独立的运行资料相对路径，不能与配置路径冲突"); }
+  let runtime;
+  try { runtime = reviewedRuntimeFields(value.runtimePaths, value.webView2DataDirs, mutableJson); }
+  catch { return invalid(id, "runtimePaths 和 webView2DataDirs 必须逐一登记独立的运行资料相对路径，不能与配置路径冲突"); }
   return { version: value.version, hostRange: value.hostRange, platform: value.platform, arch: value.arch,
     assetUrl: value.assetUrl, sha256: value.sha256, sizeBytes: value.sizeBytes,
     dependencies: Object.fromEntries(required.map(key => [key, deps[key] as string])), bundledPluginIds: children,
     ...(value.mutableJson !== undefined ? { mutableJson } : {}),
-    ...(value.runtimePaths !== undefined ? { runtimePaths:runtime } : {}),
+    ...runtime,
     ...(parentCompatibility === "minimum" ? { parentCompatibility } : {}) };
 }
 
@@ -110,6 +110,7 @@ function reviewedEntry(entry: Record<string, unknown>, id: string, primaryIds: R
   if (Object.hasOwn(entry, "parentCompatibility")) return invalid(id, "parentCompatibility 须登记在已审核发行包中");
   if (Object.hasOwn(entry, "mutableJson")) return invalid(id, "mutableJson 须登记在已审核发行包中");
   if (Object.hasOwn(entry, "runtimePaths")) return invalid(id, "runtimePaths 须登记在已审核发行包中");
+  if (Object.hasOwn(entry, "webView2DataDirs")) return invalid(id, "webView2DataDirs 须登记在已审核发行包中");
   if (entry.verifiedReleases === undefined && !includeManual && entry.repositoryMigrations === undefined) return;
   const listedReleases = entry.verifiedReleases === undefined ? [] : entry.verifiedReleases;
   if (!validRepository(entry.repository) ||

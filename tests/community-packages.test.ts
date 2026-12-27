@@ -643,6 +643,40 @@ test("社区独立子插件的运行路径在依次卸载子包和父包、重�
   assert.deepEqual(f.downloads,[parent.release.assetUrl,child.release.assetUrl]);
 });
 
+test("按原包补审 WebView2 实目录才能升级，未登记邻项、同名文件和嵌套硬链接仍会阻止更新", async t => {
+  const f = await fixture(t), id = "desk", exe = "desktop/Widget.exe", dir = exe + ".WebView2";
+  const old = f.plugin(id,"1.0.0",{extra:{[exe]:"old"}}), next = f.plugin(id,"1.1.0",{extra:{[exe]:"new"}});
+  const install = f.manager([old.entry]);
+  await install.apply(await row(install,id));
+  const base = join(f.root,"plugins",id), profile = join(base,dir), data = join(profile,"Default","Cookies");
+  const webView2DataDirs = [dir];
+  const manager = (previous: ReviewedCommunityRelease) => f.manager([{...next.entry,
+    verifiedReleases:[{...next.release,webView2DataDirs},previous]}]);
+  const update = manager({...old.release,webView2DataDirs});
+  const preview = (engine = update) => engine.updatePlan(id,next.release.version);
+  await writeFile(profile,"same-name file");
+  assert.equal((await preview()).action,null);
+  await unlink(profile);
+  await mkdir(join(profile,"Default"),{recursive:true});
+  await writeFile(data,"local profile");
+  assert.equal((await preview(manager(old.release))).action,null);
+  assert.equal((await preview(manager({...old.release,webView2DataDirs,sha256:"a".repeat(64)}))).action,null);
+  await writeFile(profile + ".bak","other");
+  assert.equal((await preview()).action,null);
+  assert.equal(await readFile(profile + ".bak","utf8"),"other");
+  await unlink(profile + ".bak");
+  await link(data,data + ".link");
+  assert.equal((await preview()).action,null);
+  await unlink(data + ".link");
+  assert.deepEqual(f.downloads,[old.release.assetUrl]);
+  const plan = await preview();
+  assert.equal(plan.action,"update",plan.reason);
+  await update.applyUpdate({id,version:next.release.version,planKey:plan.planKey});
+  assert.equal(await readFile(join(base,exe),"utf8"),"new");
+  assert.equal(await readFile(data,"utf8"),"local profile");
+  assert.deepEqual((await readPackageInstalls(f.root)).community.get(id)?.runtimePaths,webView2DataDirs);
+});
+
 test("社区运行路径只按旧版同摘要补审，禁止新版倒认旧目录或放行相似名称", async t => {
   const f = await fixture(t), id = "capture", runtimePaths = ["shots"];
   const old = f.plugin(id), next = f.plugin(id,"1.1.0");

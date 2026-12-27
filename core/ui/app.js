@@ -1671,6 +1671,17 @@ class ConsoleApp {
   }
   savePendingAttachments(newest) {
     const entries = this.state.pendingAttachmentsBySession;
+    // 一条待确认都没有了：直接删键，别再写 "{}"——会话存储被别的数据占满时，
+    // 连两个字节也写不进去，会把 saveFailed 重新立起来，发送成功后警告一直挂着。勘 2026-12-27
+    if (!Object.values(entries).some((list) => (list || []).length)) {
+      try {
+        sessionStorage.removeItem(pendingAttachmentsKey);
+        this.pendingAttachmentsSaveFailed = false;
+      } catch {
+        this.pendingAttachmentsSaveFailed = true;
+      }
+      return;
+    }
     const imageRounds = Object.values(entries).flat().reverse()
       .filter(entry => entry.images.length)
       .sort((a, b) => b.at - a.at || Number(b === newest) - Number(a === newest));
@@ -1777,9 +1788,28 @@ class ConsoleApp {
   }
   renderPendingAttachments() {
     const session = this.state.session;
-    const list = this.state.pendingAttachmentsBySession[session] || [];
+    // 刚发出去、这一轮还在跑的那条不算「待确认」：发送时就记下它是为了刷新后还能找回，
+    // 不滤掉的话消息一发出去，输入框下面就冒出「上次那一轮的图还没确认」。勘 2026-12-27
+    const inflight = this.pendingSend?.session === session ? this.pendingSend.clientId : null;
+    // 键按滤之前的下标算：pendingRoundKey 对没有 clientId 的老条目用 idx+下标，
+    // 先 filter 再编号会让下标错位，按钮带着错键回来，restorePendingRound 找不到人、点了没反应。勘 2026-12-27
+    const all = (this.state.pendingAttachmentsBySession[session] || [])
+      .map((entry, index) => ({ entry, key: this.pendingRoundKey(entry, index) }));
+    const list = all.filter(({ entry }) => !inflight || entry.clientId !== inflight);
+    // 恢复/丢弃按钮跟着那一轮一起藏，但存储警告不能跟着藏：会话存储写不下时图只在当前页面里，
+    // 刷新就没了，得让用户刷新前看见。核销成功、那条从列表里清掉并重写存储后，警告自然消失。勘 2026-12-27
+    const inflightWarning = all
+      .filter(({ entry }) => inflight && entry.clientId === inflight && entry.imagesDegraded === true)
+      .map(({ entry }) => entry.images.length
+        ? '<p class="pending-note" role="alert">这一轮的图只在当前页面有效，刷新后无法恢复</p>'
+        : '<p class="pending-note" role="alert">这一轮的图未能保存，刷新后无法恢复</p>')
+      .join("");
+    const anyPending = Object.values(this.state.pendingAttachmentsBySession || {})
+      .some((list) => (list || []).length);
+    const warning = (this.pendingAttachmentsSaveFailed && anyPending
+      ? '<p class="pending-note" role="alert">待确认附件未能保存，刷新前请处理。</p>' : "") + inflightWarning;
     let banner = $("pending-attachments");
-    if (!list.length) {
+    if (!list.length && !warning) {
       banner?.remove?.();
       return;
     }
@@ -1790,10 +1820,7 @@ class ConsoleApp {
       banner.id = "pending-attachments";
       input.before(banner);
     }
-    const warning = this.pendingAttachmentsSaveFailed
-      ? '<p class="pending-note" role="alert">待确认附件未能保存，刷新前请处理。</p>' : "";
-    banner.innerHTML = warning + list.map((pending, index) => {
-      const key = this.pendingRoundKey(pending, index);
+    banner.innerHTML = warning + list.map(({ entry: pending, key }, index) => {
       const when = list.length > 1
         ? (index === list.length - 1 ? "最近那一轮" : "更早的一轮")
         : "上次那一轮";

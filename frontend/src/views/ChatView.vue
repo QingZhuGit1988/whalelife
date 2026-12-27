@@ -318,7 +318,26 @@ if (firstPendingMount) {
 const pendingRounds = ref<PendingRounds>(sessionPendingMemory.state)
 const pendingSaveFailed = ref(sessionPendingMemory.saveFailed)
 const pendingDiscardError = ref("")
-const currentPendingRounds = computed<PendingRound[]>(() => pendingRounds.value[sessionId.value] || [])
+// 刚发出去、这一轮还在跑的那条不算「待确认」（和旧控制台一致）：
+// 发送时就记下它是为了刷新后还能找回，不滤掉的话消息一发出去，
+// 输入框上面立刻冒出「上次那一轮的图还没确认」。勘 2026-12-27
+const currentPendingRounds = computed<PendingRound[]>(() => {
+  const list = pendingRounds.value[sessionId.value] || []
+  const sending = pendingSend.value?.sessionId === sessionId.value ? pendingSend.value.clientMessageId : null
+  return sending ? list.filter((item) => item.clientId !== sending) : list
+})
+// 发送中那一轮只藏「恢复/丢弃」，存储降级的警告仍要看得见（和旧控制台一致）：会话存储写不下时
+// 图只在当前页面里，刷新就没了。勘 2026-12-27
+const sendingPendingRound = computed<PendingRound | null>(() => {
+  const list = pendingRounds.value[sessionId.value] || []
+  const sending = pendingSend.value?.sessionId === sessionId.value ? pendingSend.value.clientMessageId : null
+  return sending ? (list.find((item) => item.clientId === sending) ?? null) : null
+})
+const sendingPendingWarning = computed(() => {
+  const entry = sendingPendingRound.value
+  if (!entry?.imagesDegraded) return ""
+  return entry.images.length ? "这一轮的图只在当前页面有效，刷新后无法恢复" : "这一轮的图未能保存，刷新后无法恢复"
+})
 
 function setPendingRounds(next: PendingRounds) {
   pendingRounds.value = next
@@ -2144,12 +2163,13 @@ onUnmounted(() => {
 
         <!-- 待确认附件：断线或未确认轮次的图片与配文，可恢复或丢弃 -->
         <div
-          v-if="currentPendingRounds.length"
+          v-if="currentPendingRounds.length || pendingSaveFailed || sendingPendingWarning"
           class="mb-2 flex flex-col gap-2 rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-xs leading-relaxed text-warning"
           role="region"
           aria-label="待确认附件"
         >
           <p v-if="pendingSaveFailed" role="alert">待确认附件未能保存，刷新前请处理。</p>
+          <p v-if="sendingPendingWarning" role="alert">{{ sendingPendingWarning }}</p>
           <p v-if="pendingDiscardError" role="alert">{{ pendingDiscardError }}</p>
           <div
             v-for="entry in currentPendingRounds"

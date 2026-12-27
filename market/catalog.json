@@ -1578,16 +1578,46 @@
     {
       "id": "qqbot",
       "name": "QQ 官方机器人",
-      "version": "0.0.11",
+      "version": "0.0.12",
       "author": "YlovexLN",
-      "description": "通过 QQ 开放平台 Bot API v2 接入单聊与群聊，在控制台配置凭证、分段发送和白名单。",
+      "description": "通过 QQ 开放平台 Bot API v2 接入单聊与群聊，在控制台配置凭证、分段发送和白名单。默认常驻收发。开启插件的休眠兼容模式后仅支持主动发送，不接收消息。",
       "repository": "https://github.com/YlovexLN/whalelife-plugin-qqbot",
-      "installation": "https://github.com/YlovexLN/whalelife-plugin-qqbot/blob/bf443b19880341efb6d0e09c2047181272462d07/README.md",
+      "installation": "https://github.com/YlovexLN/whalelife-plugin-qqbot/blob/8cd9a1ebaf825a0aa00a851e34ff569c10455f96/README.md",
       "feedback": "https://github.com/YlovexLN/whalelife-plugin-qqbot/issues",
       "dependencies": [],
       "collected": "2026-12-11",
       "stars": 1,
       "verifiedReleases": [
+        {
+          "version": "0.0.12",
+          "hostRange": "0.1.15",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/YlovexLN/whalelife-plugin-qqbot/releases/download/v0.0.12/qqbot-0.0.12.wlpkg.gz",
+          "sizeBytes": 96588,
+          "sha256": "460d644d64e9cfd822395f837460cf2838375675519072177872b933483dce41",
+          "dependencies": {}
+        },
+        {
+          "version": "0.0.12",
+          "hostRange": "0.1.15",
+          "platform": "linux",
+          "arch": "x64",
+          "assetUrl": "https://github.com/YlovexLN/whalelife-plugin-qqbot/releases/download/v0.0.12/qqbot-0.0.12.wlpkg.gz",
+          "sizeBytes": 96588,
+          "sha256": "460d644d64e9cfd822395f837460cf2838375675519072177872b933483dce41",
+          "dependencies": {}
+        },
+        {
+          "version": "0.0.12",
+          "hostRange": "0.1.15",
+          "platform": "linux",
+          "arch": "arm64",
+          "assetUrl": "https://github.com/YlovexLN/whalelife-plugin-qqbot/releases/download/v0.0.12/qqbot-0.0.12.wlpkg.gz",
+          "sizeBytes": 96588,
+          "sha256": "460d644d64e9cfd822395f837460cf2838375675519072177872b933483dce41",
+          "dependencies": {}
+        },
         {
           "version": "0.0.11",
           "hostRange": "0.1.15",
@@ -1843,16 +1873,46 @@
     {
       "id": "magpie",
       "name": "Magpie 网关",
-      "version": "0.0.3",
+      "version": "0.0.4",
       "author": "YlovexLN",
       "description": "连接 Magpie 网关，查看模型目录、诊断连接、搜索网页，并在对话中使用 MCP Hub 工具。",
       "repository": "https://github.com/YlovexLN/whalelife-plugin-magpie",
-      "installation": "https://github.com/YlovexLN/whalelife-plugin-magpie/blob/17d32e633c6f3739ff3dc5b52a435deb82275914/README.md",
+      "installation": "https://github.com/YlovexLN/whalelife-plugin-magpie/blob/6864975ffe2638403908225729e5cb4c7e07c080/README.md",
       "feedback": "https://github.com/YlovexLN/whalelife-plugin-magpie/issues",
       "dependencies": [],
       "collected": "2026-12-14",
       "stars": 0,
       "verifiedReleases": [
+        {
+          "version": "0.0.4",
+          "hostRange": "0.1.20",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/YlovexLN/whalelife-plugin-magpie/releases/download/v0.0.4/magpie-0.0.4.wlpkg.gz",
+          "sizeBytes": 64004,
+          "sha256": "0accc8b59f70959484dd06c5c1928860acb7bc6c976a006c90511270590da117",
+          "dependencies": {}
+        },
+        {
+          "version": "0.0.4",
+          "hostRange": "0.1.20",
+          "platform": "linux",
+          "arch": "x64",
+          "assetUrl": "https://github.com/YlovexLN/whalelife-plugin-magpie/releases/download/v0.0.4/magpie-0.0.4.wlpkg.gz",
+          "sizeBytes": 64004,
+          "sha256": "0accc8b59f70959484dd06c5c1928860acb7bc6c976a006c90511270590da117",
+          "dependencies": {}
+        },
+        {
+          "version": "0.0.4",
+          "hostRange": "0.1.20",
+          "platform": "linux",
+          "arch": "arm64",
+          "assetUrl": "https://github.com/YlovexLN/whalelife-plugin-magpie/releases/download/v0.0.4/magpie-0.0.4.wlpkg.gz",
+          "sizeBytes": 64004,
+          "sha256": "0accc8b59f70959484dd06c5c1928860acb7bc6c976a006c90511270590da117",
+          "dependencies": {}
+        },
         {
           "version": "0.0.3",
           "hostRange": "0.1.20",
@@ -3011,6 +3071,47 @@
             "desktop/.user-data",
             "desktop/logs",
             "desktop/window.json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "character-db",
+      "version": "0.1.1",
+      "name": "人物库",
+      "author": "hcy8754939-a11y",
+      "description": "内置东方Project 子库，支持查询、增改 177 位角色及 THBWiki 同步。默认按名字和别名自动附加资料，日常词可能误匹配，可关闭「聊天时优先查人物库」。联网补查需安装搜索引擎。",
+      "repository": "https://github.com/hcy8754939-a11y/whalelife-community-character-db",
+      "installation": "https://github.com/hcy8754939-a11y/whalelife-community-character-db/blob/f5e1998b46db8bcea8b2e0d2b645da44874f025e/README.md",
+      "feedback": "https://github.com/hcy8754939-a11y/whalelife-community-character-db/issues",
+      "dependencies": [],
+      "collected": "2026-12-27",
+      "stars": 1,
+      "verifiedReleases": [
+        {
+          "version": "0.1.1",
+          "hostRange": "0.1.34",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/hcy8754939-a11y/whalelife-community-character-db/releases/download/v0.1.1/character-db-0.1.1.wlpkg.gz",
+          "sizeBytes": 140411,
+          "sha256": "5f0ececc95617842f40694883cc8430bee9894baa842e17cfda65a48223a7815",
+          "dependencies": {},
+          "bundledPluginIds": [
+            "character-db/touhou-project"
+          ]
+        },
+        {
+          "version": "0.1.0",
+          "hostRange": "0.1.34",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/hcy8754939-a11y/whalelife-community-character-db/releases/download/v0.1.0/character-db-0.1.0.wlpkg.gz",
+          "sizeBytes": 137431,
+          "sha256": "4a5188b591f6e8d1e9756c59f6a21568ff6dbe2e4bca77d919415f8b84fe3cb3",
+          "dependencies": {},
+          "bundledPluginIds": [
+            "character-db/touhou-project"
           ]
         }
       ]

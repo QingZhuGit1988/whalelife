@@ -140,7 +140,7 @@ async function save() {
 
   <Teleport to="body">
     <div v-if="open" id="plugin-hibernation-dialog" class="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-3" role="dialog" aria-modal="true" aria-label="插件休眠" @click.self="!saving && (open = false)">
-      <div class="max-h-[90vh] w-[min(600px,96vw)] overflow-auto rounded-xl border border-border bg-card p-4 text-sm shadow-2xl [overflow-wrap:anywhere]">
+      <div class="scroll-compact max-h-[90vh] w-[min(600px,96vw)] overflow-auto rounded-xl border border-border bg-card p-4 text-sm shadow-2xl [overflow-wrap:anywhere]">
         <div class="mb-3 flex items-center justify-between">
           <h2 class="text-base font-semibold">插件休眠</h2>
           <Button variant="ghost" size="sm" :disabled="saving" @click="open = false">关闭</Button>

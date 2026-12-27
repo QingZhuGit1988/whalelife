@@ -285,7 +285,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
       aria-label="插件调用超时（高级设置）"
       @click.self="close"
     >
-      <div class="max-h-[90vh] w-[min(780px,96vw)] overflow-auto rounded-xl border border-border bg-card p-4 text-sm shadow-2xl [overflow-wrap:anywhere]">
+      <div class="scroll-compact max-h-[90vh] w-[min(780px,96vw)] overflow-auto rounded-xl border border-border bg-card p-4 text-sm shadow-2xl [overflow-wrap:anywhere]">
         <div class="mb-2 flex items-center justify-between gap-3">
           <h2 class="text-base font-semibold">插件调用超时（高级设置）</h2>
           <button

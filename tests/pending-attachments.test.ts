@@ -122,6 +122,38 @@ test("a disconnected image stays out of later text sends until explicitly restor
   assert.equal(nodes.has("pending-attachments"), false);
 });
 
+test("正在跑的那一轮图片不算待确认，回执来之前不弹恢复和丢弃", () => {
+  const { app, sent, nodes } = openPage();
+  app.state.pendingImages.push(image);
+  app.sendMessage();
+  // 已交给连接、这一轮还在跑：记下来备查，但不能立刻说「还没确认」
+  assert.equal(sent.length, 1);
+  assert.equal(rounds(app).length, 1);
+  assert.equal(nodes.has("pending-attachments"), false);
+  app.chatWS.onmessage({ data: JSON.stringify({ type: "done", clientMessageId: sent[0].clientMessageId }) });
+  assert.equal(rounds(app).length, 0);
+  assert.equal(nodes.has("pending-attachments"), false);
+});
+
+test("跑着的那轮滤掉以后，没有 clientId 的老条目仍按整份列表编号，点恢复找得到它", () => {
+  const { app, nodes } = openPage();
+  app.pendingSend = { text: "跑着", images: [image], index: 0, session: "A", clientId: "web_running" };
+  app.state.pendingAttachmentsBySession.A = [
+    { text: "跑着", images: [image], at: 2, clientId: "web_running" },
+    { text: "早先那轮", images: [second], at: 1, clientId: null },
+  ];
+  app.renderPendingAttachments();
+  const html = nodes.get("pending-attachments")!.innerHTML;
+  // 画面上只剩老的那条；它的键得是它在整份列表里的位置 idx1——先滤再编号会变成 idx0，点了找不到人
+  assert.match(html, /data-pending-round="idx1"/);
+  assert.doesNotMatch(html, /data-pending-round="idx0"/);
+  app.restorePendingRound("A", "idx1");
+  assert.equal(app.composerImages()[0], second);
+  assert.equal(rounds(app).length, 1);
+  assert.equal(rounds(app)[0].clientId, "web_running");
+});
+
+
 test("a full refresh recovers an unsaved image and confirms it only when its ID appears in history", async () => {
   const storage = new Map<string, string>();
   const first = openPage(storage);

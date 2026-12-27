@@ -1777,7 +1777,14 @@ class ConsoleApp {
   }
   renderPendingAttachments() {
     const session = this.state.session;
-    const list = this.state.pendingAttachmentsBySession[session] || [];
+    // 刚发出去、这一轮还在跑的那条不算「待确认」：发送时就记下它是为了刷新后还能找回，
+    // 不滤掉的话消息一发出去，输入框下面就冒出「上次那一轮的图还没确认」。勘 2026-12-27
+    const inflight = this.pendingSend?.session === session ? this.pendingSend.clientId : null;
+    // 键按滤之前的下标算：pendingRoundKey 对没有 clientId 的老条目用 idx+下标，
+    // 先 filter 再编号会让下标错位，按钮带着错键回来，restorePendingRound 找不到人、点了没反应。勘 2026-12-27
+    const list = (this.state.pendingAttachmentsBySession[session] || [])
+      .map((entry, index) => ({ entry, key: this.pendingRoundKey(entry, index) }))
+      .filter(({ entry }) => !inflight || entry.clientId !== inflight);
     let banner = $("pending-attachments");
     if (!list.length) {
       banner?.remove?.();
@@ -1792,8 +1799,7 @@ class ConsoleApp {
     }
     const warning = this.pendingAttachmentsSaveFailed
       ? '<p class="pending-note" role="alert">待确认附件未能保存，刷新前请处理。</p>' : "";
-    banner.innerHTML = warning + list.map((pending, index) => {
-      const key = this.pendingRoundKey(pending, index);
+    banner.innerHTML = warning + list.map(({ entry: pending, key }, index) => {
       const when = list.length > 1
         ? (index === list.length - 1 ? "最近那一轮" : "更早的一轮")
         : "上次那一轮";

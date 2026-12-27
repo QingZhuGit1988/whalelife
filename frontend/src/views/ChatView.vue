@@ -318,7 +318,14 @@ if (firstPendingMount) {
 const pendingRounds = ref<PendingRounds>(sessionPendingMemory.state)
 const pendingSaveFailed = ref(sessionPendingMemory.saveFailed)
 const pendingDiscardError = ref("")
-const currentPendingRounds = computed<PendingRound[]>(() => pendingRounds.value[sessionId.value] || [])
+// 刚发出去、这一轮还在跑的那条不算「待确认」（和旧控制台一致）：
+// 发送时就记下它是为了刷新后还能找回，不滤掉的话消息一发出去，
+// 输入框上面立刻冒出「上次那一轮的图还没确认」。勘 2026-12-27
+const currentPendingRounds = computed<PendingRound[]>(() => {
+  const list = pendingRounds.value[sessionId.value] || []
+  const sending = pendingSend.value?.sessionId === sessionId.value ? pendingSend.value.clientMessageId : null
+  return sending ? list.filter((item) => item.clientId !== sending) : list
+})
 
 function setPendingRounds(next: PendingRounds) {
   pendingRounds.value = next

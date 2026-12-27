@@ -531,6 +531,91 @@ for (const local of [true, false]) {
   });
 }
 
+for (const mode of ["改名", "首次只改正文", "反序并启用", "别窗改正文", "别窗改名", "旧草稿"]) {
+  test(`同窗两份人格草稿依次保存，配置与正文分别校验（${mode}）`, async t => {
+    const { bindPersonas, renderPersonas } = await import(new URL("../core/ui/personas.js", import.meta.url).href);
+    const { manager, config, root } = await fixture();
+    const files = new PersonaFiles(root, config);
+    await mkdir(join(root, "memory/personas"), { recursive: true });
+    const app = uiFixture(), s = app.state, before = manager.snapshot();
+    Object.assign(s, { page: "personas", config: before, personaDrafts: {} });
+    for (const p of before.personas) {
+      await writeFile(join(root, config.personas[p.id].file), p.name + "的原文");
+      s.personaDrafts[p.id] = { ...p, ...await files.get(p.id), configRevision: before.revision, dirty: false };
+    }
+    const writes: any[] = [];
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(url, "/api/persona/config");
+      const input = JSON.parse(String(init.body));
+      writes.push(input);
+      try {
+        return Response.json(await manager.savePersona(input));
+      } catch (err: any) {
+        return Response.json({ error: err.message }, { status: err.status });
+      }
+    });
+    app.refreshStatus = async () => {};
+    app.toast = () => {};
+    app.render = () => renderPersonas(app);
+    function select(id: string) {
+      s.personaSelection = id;
+      const draft = s.personaDrafts[id], error = { textContent: "" };
+      const name = { value: draft.name }, model = { value: draft.model }, prompt = { value: draft.prompt };
+      const form: any = {
+        elements: Object.assign([name, model, prompt], { name, model, prompt }),
+        querySelector: (key: string) => key === "#persona-error" ? error : { textContent: "" },
+      };
+      app.content = {
+        querySelector: (key: string) => key === "#persona-form" ? form : key === "[data-new-persona]" ? {} : null,
+        querySelectorAll: () => [],
+      };
+      bindPersonas(app);
+      return { error, save: (value = "save") => form.onsubmit({ preventDefault() {}, submitter: { value } }),
+        edit: (rename: boolean) => {
+          if (rename) name.value += "改名";
+          prompt.value = id + "的草稿";
+          form.oninput();
+        } };
+    }
+    const reverse = mode === "反序并启用";
+    const [a, b] = reverse ? ["helper", "whale"] : ["whale", "helper"];
+    select(a).edit(mode !== "首次只改正文");
+    select(b).edit(false);
+    const other = s.personaDrafts[b], bodyRevision = other.revision;
+    if (mode === "旧草稿") other.configRevision = "old";
+    const first = select(a);
+    await first.save(reverse ? "activate" : "save");
+    assert.equal(first.error.textContent, "");
+    const after = manager.snapshot();
+    assert.notEqual(after.revision, before.revision);
+    assert.equal(s.personaDrafts[b], other);
+    assert.equal(other.revision, bodyRevision);
+    assert.equal(other.dirty, true);
+    assert.equal((await files.get(b)).prompt, other.name + "的原文");
+    if (mode === "别窗改正文") await writeFile(join(root, config.personas[b].file), "别窗新正文");
+    if (mode === "别窗改名") await manager.savePersona({
+      ...await files.get(b), name: "别窗新名", model: other.model, configRevision: after.revision,
+    });
+    const second = select(b);
+    await second.save();
+    assert.equal(writes.length, 2);
+    assert.equal(writes[1].configRevision, mode === "旧草稿" ? "old" : after.revision);
+    assert.equal(writes[1].revision, bodyRevision);
+    assert.equal((await files.get(a)).prompt, a + "的草稿");
+    assert.equal(manager.snapshot().activePersona, a);
+    if (mode.startsWith("别窗") || mode === "旧草稿") {
+      assert.match(second.error.textContent, /其他窗口/);
+      assert.equal(s.personaDrafts[b].prompt, b + "的草稿");
+      assert.equal((await files.get(b)).prompt, mode === "别窗改正文" ? "别窗新正文" : other.name + "的原文");
+      if (mode === "别窗改名") assert.equal(config.personas[b].name, "别窗新名");
+    } else {
+      assert.equal(second.error.textContent, "");
+      assert.equal((await files.get(b)).prompt, b + "的草稿");
+      assert.equal(s.personaDrafts[b].dirty, false);
+    }
+  });
+}
+
 async function pendingPersona(t: TestContext) {
   const { bindPersonas } = await import(new URL("../core/ui/personas.js", import.meta.url).href);
   const app = uiFixture(), config = app.state.config;
@@ -718,6 +803,35 @@ test("persona save-and-activate keeps the current session and messages", async t
   assert.deepEqual(page.calls, ["POST /api/persona/config"]);
 });
 
+test("a delayed activation updates the list without replacing the other draft's editor", async t => {
+  const { watchEditors } = await import(new URL("../core/ui/persona-transfer.js", import.meta.url).href);
+  const { app, activated, finish } = await pendingActivation(t);
+  const { channel } = watchEditors(app);
+  t.after(() => channel?.close());
+  const s = app.state, other = s.personaDrafts.whale;
+  s.personaSelection = "whale";
+  other.prompt += "，刚刚补写";
+  const fields: Record<string, any> = {
+    "#persona-form": { querySelector: () => null },
+    ".page-heading strong": {}, "[data-test-persona]": {}, "[data-delete-hint]": {}, "[data-delete-persona]": {},
+  };
+  const labels: Record<string, any> = { ".avatar": {}, strong: {}, small: {} };
+  app.content = {
+    querySelector: (key: string) => fields[key],
+    querySelectorAll: () => [{ dataset: { persona: "helper" }, querySelector: (key: string) => labels[key] }],
+  };
+  app.render = () => assert.fail("replacing the active editor would lose focus and selection");
+  await finish();
+  assert.equal(s.personaDrafts.whale, other);
+  assert.equal(other.prompt, "另一份未保存的草稿，刚刚补写");
+  assert.equal(other.dirty, true);
+  assert.equal(other.configRevision, activated.revision);
+  assert.equal(labels.strong.textContent, "研究助手");
+  assert.equal(labels.small.textContent, "当前聊天人格");
+  assert.equal(fields["[data-delete-persona]"].disabled, false);
+  assert.equal(fields["[data-test-persona]"].hidden, true);
+});
+
 test("a late activation cannot undo another tab's confirmed switch back, even at the original revision", async t => {
   const page = await pendingActivation(t, () => Response.json(page.original));
   const { app, original } = page;
@@ -735,6 +849,7 @@ test("a late activation cannot undo another tab's confirmed switch back, even at
   assert.doesNotMatch(page.notices.join(""), /已启用「研究助手」/);
   assert.equal(app.state.personaDrafts.whale, other);
   assert.equal(other.dirty, true);
+  assert.equal(other.configRevision, original.revision);
   assert.equal(app.state.personaDrafts.helper.configRevision, "revision-two");
   assert.match(page.html, /配置已有更新/);
   assert.deepEqual(page.calls, ["POST /api/persona/config", "GET /api/model-config"]);
@@ -745,6 +860,7 @@ test("a refresh before the write completes still shows the successful activation
   page.app.state.config = structuredClone(page.original);
   await page.finish();
   assert.equal(page.app.state.config.activePersona, "helper");
+  assert.equal(page.app.state.personaDrafts.whale.configRevision, page.activated.revision);
   assert.match(page.notices.at(-1)!, /已启用「研究助手」/);
 });
 

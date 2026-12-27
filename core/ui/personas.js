@@ -4,24 +4,50 @@
  */
 import { api, escapeHTML as e } from "./api.js";
 import { icon } from "./icons.js";
-import { bindPersonaTransfer, checkPersonaEdits, markPersonaEdit } from "./persona-transfer.js";
+import { bindPersonaTransfer, checkPersonaEdits, markPersonaEdit, watchEditors } from "./persona-transfer.js";
 
 const savedStatus = active => active ? "已保存 · 当前聊天正在使用" : "已保存 · 尚未指定为聊天人格";
 
+// 同一窗口保存 A 可能更新整份配置。B 的配置版本只跟随这一次已确认的变更，
+// 正文版本仍用读取 B 时的值，让服务端能发现另一窗口对 B 的修改。
+function syncOtherDrafts(state, before, result) {
+  const after = result.config;
+  if (before.revision === after.revision || state.config.revision !== after.revision) return;
+  const advance = (id, draft) => {
+    if (id === result.persona.id || draft.configRevision !== before.revision) return;
+    if (id !== "new") {
+      const old = before.personas.find(p => p.id === id);
+      const current = after.personas.find(p => p.id === id);
+      if (!old || !current || old.name !== current.name || old.model !== current.model) return;
+    }
+    draft.configRevision = after.revision;
+  };
+  for (const [id, draft] of Object.entries(state.personaDrafts)) advance(id, draft);
+  if (state.personaLoading) advance(state.personaLoading.id, state.personaLoading);
+}
+
 export function syncPersonaBinding(app, before) {
-  const s = app.state, { config, personaDrafts, personaSelection: id } = s;
+  const s = app.state, { config, personaDrafts } = s;
   if (!personaDrafts || JSON.stringify(before.personas) !== JSON.stringify(config.personas)) return;
   // 只接续本窗口保存前的配置版本。正文仍须用读取时的独立版本校验。
   for (const draft of [s.personaLoading, ...Object.values(personaDrafts)])
     if (draft?.configRevision === before.revision) draft.configRevision = config.revision;
-  if (s.page !== "personas") return;
+  if (s.page === "personas") refreshPersonaStatus(app);
+}
 
+function refreshPersonaStatus(app, saved) {
+  const s = app.state, { config, personaDrafts, personaSelection: id } = s;
   // 当前聊天人格可以变化，正在编辑的人格和输入框保持原样。
   const root = app.content, active = config.activePersona;
   const heading = root.querySelector(".page-heading strong");
   if (heading) heading.textContent = config.personas.find(p => p.id === active)?.name || "未指定";
-  for (const row of root.querySelectorAll("[data-persona]"))
+  for (const row of root.querySelectorAll("[data-persona]")) {
+    if (row.dataset.persona === saved?.id) {
+      row.querySelector(".avatar").textContent = saved.name.slice(0, 1);
+      row.querySelector("strong").textContent = saved.name;
+    }
     row.querySelector("small").textContent = row.dataset.persona === active ? "当前聊天人格" : "未启用";
+  }
   const form = root.querySelector("#persona-form"), draft = personaDrafts[id];
   if (!form || !draft) return;
   if (draft.configRevision === config.revision) form.querySelector(".configuration-warning")?.remove();
@@ -264,6 +290,11 @@ export function bindPersonas(app) {
       delete app.state.personaDrafts.new;
       if (app.state.personaSelection === id) app.state.personaSelection = savedId;
     }
+    const syncDrafts = () => {
+      if (payload.configRevision === submittedConfig.revision)
+        syncOtherDrafts(app.state, submittedConfig, result);
+    };
+    syncDrafts();
     // A status refresh failure cannot undo a completed create or make it retryable.
     try {
       await app.refreshStatus();
@@ -273,7 +304,10 @@ export function bindPersonas(app) {
       // conflicting snapshots with a read, unless a newer one arrives meanwhile.
       if (current.revision !== result.config.revision || (active && active !== current.activePersona)) {
         const latest = await api("/api/model-config");
-        if (app.state.config === current) app.state.config = latest;
+        if (app.state.config === current) {
+          app.state.config = latest;
+          syncDrafts();
+        }
       }
       const config = app.state.config;
       const confirmed = config.personas.find(p => p.id === config.activePersona);
@@ -283,7 +317,15 @@ export function bindPersonas(app) {
     } catch {
       app.toast("人格已保存，刷新状态失败，请勿重复提交。", true);
     } finally {
-      if (app.state.page === "personas" || activate) app.render();
+      const s = app.state;
+      // 保存回执到达时可能已在输入另一份草稿。只更新列表与状态，保留输入框和光标。
+      if (s.page === "personas" && id !== "new" && s.personaSelection !== savedId &&
+          s.config.revision === result.config.revision &&
+          s.personaDrafts[s.personaSelection]?.configRevision === s.config.revision &&
+          app.content.querySelector("#persona-form")) {
+        watchEditors(app);
+        refreshPersonaStatus(app, result.persona);
+      } else if (s.page === "personas" || activate) app.render();
     }
   };
   root.querySelector("[data-test-persona]")?.addEventListener("click", async () => {

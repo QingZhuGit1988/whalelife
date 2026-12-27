@@ -99,7 +99,7 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "games",
-      "version": "0.1.15",
+      "version": "0.1.16",
       "name": "游戏平台",
       "author": "iinukami 和贡献者",
       "description": "邀请鲸鲸同桌游戏、聊天，保存和回看本地对局。",
@@ -2033,6 +2033,7 @@ window.WHALELIFE_CATALOG = {
           "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-game-duo-rpg/releases/download/v0.2.15/duo-rpg-0.2.15.wlpkg.gz",
           "sizeBytes": 393364,
           "sha256": "f36c636a4cf182d779390e776063e5d432b5ac889424774ee51f2694de07deb7",
+          "parentCompatibility": "minimum",
           "dependencies": {
             "games": "0.1.15"
           },
@@ -2049,6 +2050,7 @@ window.WHALELIFE_CATALOG = {
           "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-game-duo-rpg/releases/download/v0.2.15/duo-rpg-0.2.15.wlpkg.gz",
           "sizeBytes": 393364,
           "sha256": "f36c636a4cf182d779390e776063e5d432b5ac889424774ee51f2694de07deb7",
+          "parentCompatibility": "minimum",
           "dependencies": {
             "games": "0.1.15"
           },
@@ -2065,6 +2067,7 @@ window.WHALELIFE_CATALOG = {
           "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-game-duo-rpg/releases/download/v0.2.15/duo-rpg-0.2.15.wlpkg.gz",
           "sizeBytes": 393364,
           "sha256": "f36c636a4cf182d779390e776063e5d432b5ac889424774ee51f2694de07deb7",
+          "parentCompatibility": "minimum",
           "dependencies": {
             "games": "0.1.15"
           },

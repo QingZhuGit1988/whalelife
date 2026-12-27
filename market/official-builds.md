@@ -4,18 +4,22 @@
 
 浏览商店、识别手动安装和卸载使用宿主随附的文件清单，可以离线进行。下载中断或校验失败时，控制台会显示失败的步骤，可以直接重试。已安装的依赖版本不兼容时，商店会提示用户先升级。
 
+若插件会写回随包的 JSON 默认配置，按[随包配置](community-packages.md#随包配置)在 `official-releases.json` 的对应 `verifiedReleases[]` 中登记 `mutableJson`。配置文件保留在发行清单中，仍需核验原始摘要。单独存放的用户配置和存档继续按原有规则保留。
+
+如果插件在标准数据目录之外生成运行资料，在 `official-releases.json` 对应的 `verifiedReleases[]` 中按[运行数据路径](community-packages.md#运行数据路径)登记 `runtimePaths`。核对原包与新版的完整文件清单，并用已有数据验证升级和失败回滚。原有 `preserve` 记录继续生效。
+
 官方子插件声明它需要的最低父插件版本。例如，QQ 空间 0.5.2 要求 QQ 至少为 0.22.0。装有兼容版本时商店会沿用它，已停用时会提示启用。从空缓存安装时，商店会选择清单中适配当前宿主和平台、且达到最低要求的最新父插件。已使用旧版商店的用户需要更新宿主才能使用此规则。
 
 | 插件 | 版本 | 程序文件数 | 此版验证的必需插件 |
 | --- | --- | ---: | --- |
-| QQ | 0.32.0 | Windows x64 为 2926，Linux x64 和 ARM64 各 824 | — |
-| QQ 空间 | 0.5.2 | 136 | QQ 0.22.0、0.23.0、0.24.0、0.25.0、0.26.0、0.26.1、0.27.0、0.27.1、0.28.0、0.29.0、0.30.0、0.31.0、0.32.0（最低 0.22.0） |
-| 自主性 | 0.6.3 | 16 | — |
+| QQ | 0.32.1 | Windows x64 为 2926，Linux x64 和 ARM64 各 824 | — |
+| QQ 空间 | 0.5.2 | 136 | QQ 0.22.0、0.23.0、0.24.0、0.25.0、0.26.0、0.26.1、0.27.0、0.27.1、0.28.0、0.29.0、0.30.0、0.31.0、0.32.0、0.32.1（最低 0.22.0） |
+| 自主性 | 0.7.0 | 17 | — |
 | 图库 | 0.1.4 | 382 | — |
 | 网上冲浪 | 0.1.2 | 1239 | — |
 | B 站 | 0.2.11 | 339 | 网上冲浪 0.1.1、0.1.2（最低 0.1.1） |
 | 视听理解 | 0.6.0 | 386 | — |
-| 电脑与文件 | 0.4.0 | 28 | — |
+| 电脑与文件 | 0.5.0 | 28 | — |
 | 游戏平台 | 0.1.15 | 27 | — |
 | 鲸湾商街 | 0.9.10 | 31 | 游戏平台（最低 0.1.5） |
 
@@ -91,7 +95,7 @@ Linux 外接模式需要用户自行提供 OneBot v11 正向 WebSocket 服务，
 
 ### QQ 桌面组件
 
-QQ 0.22.0、0.23.0、0.24.0、0.25.0、0.26.0、0.26.1、0.27.0、0.27.1、0.28.0、0.29.0、0.30.0、0.31.0 和 0.32.0 桌面版使用相同的 NapCat 4.18.41 Shell、Framework 和 Frida 17.24.0 原生绑定。维护者可以使用插件作者 v0.19.3 Release 已提供的同版本原包，两项资产的 GitHub 摘要与当前 `engine.lock.json`、`desktop-engine.lock.json` 一致。第三方使用和再分发条件见插件的 `THIRD_PARTY_NOTICES.md` 与 NapCat 原许可证。[Shell 原包](https://github.com/iinukami/whalelife-plugin-qq/releases/download/v0.19.3/NapCat.Shell.Windows.Node.zip) · [Framework 原包](https://github.com/iinukami/whalelife-plugin-qq/releases/download/v0.19.3/NapCat.Framework.zip)
+QQ 0.22.0、0.23.0、0.24.0、0.25.0、0.26.0、0.26.1、0.27.0、0.27.1、0.28.0、0.29.0、0.30.0、0.31.0、0.32.0 和 0.32.1 桌面版使用相同的 NapCat 4.18.41 Shell、Framework 和 Frida 17.24.0 原生绑定。维护者可以使用插件作者 v0.19.3 Release 已提供的同版本原包，两项资产的 GitHub 摘要与当前 `engine.lock.json`、`desktop-engine.lock.json` 一致。第三方使用和再分发条件见插件的 `THIRD_PARTY_NOTICES.md` 与 NapCat 原许可证。[Shell 原包](https://github.com/iinukami/whalelife-plugin-qq/releases/download/v0.19.3/NapCat.Shell.Windows.Node.zip) · [Framework 原包](https://github.com/iinukami/whalelife-plugin-qq/releases/download/v0.19.3/NapCat.Framework.zip)
 
 0.23.0 保留了本次桌面构建中的文件换行。QQ 主程序和随包的图库入口均已从对应提交独立编译并逐字节比对。需要相同缓存字节时可直接使用本版商店附件。[QQ v0.23.0](https://github.com/iinukami/whalelife-plugin-qq/releases/tag/v0.23.0)
 
@@ -111,6 +115,8 @@ node ./market/tools/vision-without-decoders.mjs check $part
 ```
 
 ### 电脑与文件
+
+电脑与文件 0.5.0 的 Windows x64 包从源码提交 `e0c9ff0375cc237c3ffd3d008dd3ada59cdbd4ef` 独立构建。25 个文本及源码文件与 Git 原始字节一致，两个原生程序均从同版源码重新编译，连同 `BUILD.json` 共 28 个文件。[v0.5.0 公开附件](https://github.com/iinukami/whalelife-plugin-computer/releases/tag/v0.5.0) 经下载复核为 119828 字节。最低宿主版本仍为 0.1.0。新装和从 0.4.0 升级均保留离线沙箱，使用本机执行须手动开启。
 
 电脑与文件 0.4.0 的 Windows x64 包从源码提交 `caca7fb3746d9bba1bd9368d84700287ff78db87` 独立构建。25 个文本及源码文件保留该提交的 Git 原始字节，`SandboxRunner.exe` 与 `DesktopPointer.exe` 使用 Windows 自带的 .NET Framework C# 编译器从同版源码重新编译；连同 `BUILD.json` 共 28 个文件。发行包不附带 MouseMux、Chrome 或 .NET 运行时，也不包含用户资料。重新编译的原生文件可能有不同的构建标识，需要与商店缓存逐字节一致时，请使用 [v0.4.0 公开附件](https://github.com/iinukami/whalelife-plugin-computer/releases/tag/v0.4.0)。
 
@@ -215,3 +221,7 @@ B 站 0.2.11 由提交 `aa8b2a5a95ebb45689b1ad2d18dfef0693a60b8f` 构建。安�
 [视听理解 0.6.0](https://github.com/iinukami/whalelife-plugin-vision/releases/tag/v0.6.0)（[源码](https://github.com/iinukami/whalelife-plugin-vision/tree/a3ca1889f0db60e811b8e0eec74916efc5a585fc)）与 [QQ 0.31.0](https://github.com/iinukami/whalelife-plugin-qq/releases/tag/v0.31.0)（[源码](https://github.com/iinukami/whalelife-plugin-qq/tree/c68d72d5e58654eccdf889bb2d46a5d39372742e)）沿用各自原有的宿主要求和平台范围。Windows x64 的隔离联测使用合成视频、FFmpeg 和模拟的 QQ 与模型服务，覆盖智能选帧、均匀采样与图片数量受限时的拼图及时间标记。QQ 继续支持独立使用，Linux 两个架构的发行包仍为外接 OneBot v11 模式。
 
 [QQ 0.32.0](https://github.com/iinukami/whalelife-plugin-qq/releases/tag/v0.32.0)（[源码](https://github.com/iinukami/whalelife-plugin-qq/tree/381551a55b02d2c5330070a01d492ec10fa22d9b)）提供向白名单好友和已授权的群发送文件的[插件接口](https://github.com/iinukami/whalelife-plugin-qq/blob/381551a55b02d2c5330070a01d492ec10fa22d9b/FILE-SENDING.md)，各平台均随包附上接入说明。最低实测宿主保持 0.1.3。Windows x64 使用完整桌面包，Linux x64 和 ARM64 需外接 OneBot v11。群文件发送需要群聊插件授权和协议端支持。
+
+[自主性 0.7.0](https://github.com/iinukami/whalelife-plugin-autonomy/releases/tag/v0.7.0)（[源码](https://github.com/iinukami/whalelife-plugin-autonomy/tree/1d40a344c731168de9efab9f00961ba0b4ba5ee3)）继续使用纯 JavaScript 包。Windows x64、Linux x64 和 Linux ARM64 共用同一附件和文件清单，文件名沿用 win32-x64。最低实测宿主分别为 0.1.0、0.1.19 和 0.1.19。宿主提供商店接口时，自主判断可按需浏览并分别申请安装或更新，默认每次确认。旧宿主可继续使用已有功能。
+
+[QQ 0.32.1](https://github.com/iinukami/whalelife-plugin-qq/releases/tag/v0.32.1)（[源码](https://github.com/iinukami/whalelife-plugin-qq/tree/b6b7e3b05a7944f36165fea8e178ffdc52a732a2)）修复页面切换中断连接或设置保存、账号变更和多页面并发保存时的状态冲突，减少慢网下的重复请求。最低实测宿主仍为 0.1.3。Windows x64 为桌面包，Linux x64 和 ARM64 需外接 OneBot v11。

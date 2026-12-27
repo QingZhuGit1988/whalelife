@@ -26,7 +26,7 @@ export function pluginServices(config: any, modelConfig: ModelConfig, sessions: 
     }, connection(id: string) { return modelConfig.connection(id); } } satisfies ModelsAPI,
     // Plugins only receive the documented id/name/model fields; UI-only fields such as avatar stay in the host.
     personas: { list(): PersonaChoice[] { return modelConfig.snapshot().personas.map(({ id, name, model }: PersonaChoice) => ({ id, name, model })); } },
-    sessions: { plugin(owner: string, signal: AbortSignal): SessionAPI {
+    sessions: { plugin(owner: string, signal: AbortSignal, callTimeoutMs?: number): SessionAPI {
       const queueScope = {};
       const isolatedQueueScope = {};
       const taskQueueScope = {};
@@ -74,7 +74,7 @@ export function pluginServices(config: any, modelConfig: ModelConfig, sessions: 
         create(name = "") { check(); return sessions.create(name, signal); },
         current() { check(); return sessions.current({}, signal); },
         appendContext(input) { check(); return sessions.appendContext(owner, input, signal); },
-        registerContextProvider(provider) { check(); return sessions.contextProviders.register(owner, signal, provider); },
+        registerContextProvider(provider) { check(); return sessions.contextProviders.register(owner, signal, provider, callTimeoutMs); },
         async currentPersona() {
           check();
           const persona = config.channels.web.persona;

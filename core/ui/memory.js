@@ -53,9 +53,12 @@ function disableKnowledgePaging(app) {
   app.content?.querySelectorAll("[data-knowledge-control]").forEach(control => { control.disabled = true; });
 }
 
-export async function loadMemory(app, { knowledgeOnly = false } = {}) {
+export async function loadMemory(app, { knowledgeOnly = false, discardFacts = false } = {}) {
   const tab = app.state.memoryTab || "facts";
   const session = app.state.memorySession ||= app.state.session;
+  // Only discard a draft after a successful refresh of the same editor. Keep
+  // anything typed while the read was in flight, even when the response is late.
+  const beforeRead = tab === "local-facts" ? app.state.localFactsDrafts?.[session]?.text : app.state.memoryFactsDraft;
   const limit = knowledgeLimit(app.state);
   const key = knowledgeKey(app.state, session);
   if (app.state.knowledgePageKey !== key) app.state.knowledgeOffset = 0;
@@ -113,13 +116,16 @@ export async function loadMemory(app, { knowledgeOnly = false } = {}) {
         Object.create(null),
         app.state.localFactsDrafts,
       );
-      if (!Object.hasOwn(app.state.localFactsDrafts, session))
+      if (!Object.hasOwn(app.state.localFactsDrafts, session) ||
+          (discardFacts && app.state.localFactsDrafts[session].text === beforeRead))
         app.state.localFactsDrafts[session] = {
           text: details.text,
           revision: details.revision,
         };
     }
-    if (tab === "facts" && app.state.memoryFactsDraft === undefined) {
+    if (tab === "facts" && (app.state.memoryFactsDraft === undefined ||
+        (discardFacts && app.state.memoryFactsDraft === beforeRead))) {
+      delete app.state.memoryFactsSaving;
       app.state.memoryFactsDraft = details.text;
       app.state.memoryFactsRevision = details.revision;
     }
@@ -178,7 +184,7 @@ function renderTab(app, tab) {
       ? s.localFactsDrafts[viewedSession(s)]
       : data;
     const count = Array.from(draft.text || "").length;
-    return `<h2>所选档案的独立事实</h2><p class="muted">初始为空，切换人格时保留。你和 AI 都可以编辑；整份内容最多 100 个字符，标点、空格和换行也计入。共享事实对 AI 只读。</p><textarea id="memory-local-facts" aria-label="所选档案独立事实" rows="4" spellcheck="false" aria-describedby="local-facts-count">${e(draft.text || "")}</textarea><div class="row memory-actions"><small id="local-facts-count" class="${count > 100 ? "form-error" : "muted"}" aria-live="polite">${count} / 100 字符${count > 100 ? "，超出上限，无法保存" : ""}</small><div class="spacer"></div><button class="btn" data-local-facts-reload>重新读取</button><button class="btn primary" data-local-facts-save ${count > 100 ? "disabled" : ""}>保存独立事实</button></div>${
+    return `<h2>所选档案的独立事实</h2><p class="muted">初始为空，切换人格时保留。你和 AI 都可以编辑；整份内容最多 100 个字符，标点、空格和换行也计入。共享事实对 AI 只读。</p><textarea id="memory-local-facts" aria-label="所选档案独立事实" rows="4" spellcheck="false" aria-describedby="local-facts-count">${e(draft.text || "")}</textarea><div class="row memory-actions"><small id="local-facts-count" class="${count > 100 ? "form-error" : "muted"}" aria-live="polite">${count} / 100 字符${count > 100 ? "，超出上限，无法保存" : draft.text !== data.text ? " · 有未保存的修改" : ""}</small><div class="spacer"></div><button class="btn" data-local-facts-reload>重新读取</button><button class="btn primary" data-local-facts-save ${count > 100 ? "disabled" : ""}>保存独立事实</button></div>${
       data.history?.length
         ? `<details class="memory-local-history"><summary>恢复历史版本</summary><div class="row"><select id="local-facts-history" aria-label="选择独立事实历史版本">${data.history
             .map(
@@ -198,7 +204,7 @@ function renderTab(app, tab) {
   if (tab === "knowledge") return renderKnowledge(s, data);
   if (tab === "spaces") return renderSpaces(s, data);
   if (tab === "facts")
-    return `<div class="panel-header"><div><h2>共享事实</h2><p>每行一条事实，保存后用于下一轮对话。与所有人格共享；仅你可以编辑，AI 只读。</p></div><button class="btn small" data-facts-dedupe>去除重复行</button></div><textarea id="memory-facts" aria-label="共享事实内容" rows="14" spellcheck="false">${e(s.memoryFactsDraft)}</textarea><div class="row memory-actions"><small id="facts-state">编辑后点击保存；不会自动改写。</small><div class="spacer"></div><button class="btn" data-facts-reload>重新读取</button><button class="btn primary" data-facts-save>保存事实</button></div>`;
+    return `<div class="panel-header"><div><h2>共享事实</h2><p>每行一条事实，保存后用于下一轮对话。与所有人格共享；仅你可以编辑，AI 只读。</p></div><button class="btn small" data-facts-dedupe>去除重复行</button></div><textarea id="memory-facts" aria-label="共享事实内容" rows="14" spellcheck="false">${e(s.memoryFactsDraft)}</textarea><div class="row memory-actions"><small id="facts-state">${s.memoryFactsDraft !== data.text ? "有未保存的修改" : "编辑后点击保存；不会自动改写。"}</small><div class="spacer"></div><button class="btn" data-facts-reload>重新读取</button><button class="btn primary" data-facts-save>保存事实</button></div>`;
   if (tab === "sessions") {
     const list = s.memoryCatalog.sessions;
     return `<form id="memory-search-form" class="row"><input name="search" type="search" aria-label="搜索会话" placeholder="搜索名称、会话 ID 或内容" value="${e(s.memorySearch || "")}"><button class="btn" type="submit">搜索</button></form><div class="memory-table">${list.items.map((item) => `<div class="memory-item"><div><strong>${e(item.name || item.id)} ${item.id === s.session ? '<span class="badge green">当前会话</span>' : ""}</strong><small>${item.name ? e(item.id) + " · " : ""}${time(item.updated_at)} · ${bytes(item.bytes)}</small><small title="${e(item.last_persona?.id || "")}">最后使用人格：${e(item.last_persona?.name || "未记录")}</small></div><div class="row session-actions"><button class="btn small" data-session="${e(item.id)}">查看</button><button class="btn small tonal" data-memory-session="${e(item.id)}">查看记忆</button><button class="btn small" data-session-rename="${e(item.id)}">改名</button><button class="btn small danger" data-session-delete="${e(item.id)}">删除</button></div></div>`).join("") || '<p class="empty">暂无匹配的会话。</p>'}</div><div class="row memory-actions"><small>共 ${list.total} 个匹配会话</small><div class="spacer"></div><button class="btn small" data-memory-prev ${list.offset === 0 ? "disabled" : ""}>上一页</button><button class="btn small" data-memory-next ${list.offset + list.limit >= list.total ? "disabled" : ""}>下一页</button></div>`;
@@ -323,13 +329,16 @@ export function bindMemory(app) {
   const localFacts = root.querySelector("#memory-local-facts");
   if (localFacts) {
     const save = root.querySelector("[data-local-facts-save]");
+    const draft = s.localFactsDrafts[loadedSession];
+    const displayedHistory = s.memoryDetails.history;
+    save.disabled = !!draft.saving || Array.from(localFacts.value).length > 100;
     localFacts.oninput = () => {
       const count = Array.from(localFacts.value).length;
       const label = root.querySelector("#local-facts-count");
       label.textContent = `${count} / 100 字符${count > 100 ? "，超出上限，无法保存" : " · 有未保存的修改"}`;
       label.className = count > 100 ? "form-error" : "muted";
-      save.disabled = count > 100;
-      s.localFactsDrafts[loadedSession].text = localFacts.value;
+      save.disabled = !!draft.saving || count > 100;
+      draft.text = localFacts.value;
     };
     root.querySelector("[data-local-facts-reload]").onclick = () =>
       app.dialog(
@@ -337,8 +346,7 @@ export function bindMemory(app) {
         "<p>放弃当前未保存的编辑，重新读取此会话的事实？</p>",
         async () => {
           assertSession();
-          delete s.localFactsDrafts[loadedSession];
-          await loadMemory(app);
+          await loadMemory(app, { discardFacts: true });
         },
         "重新读取",
       );
@@ -346,32 +354,45 @@ export function bindMemory(app) {
       .querySelector("[data-local-facts-history]")
       ?.addEventListener("click", () => {
         const index = Number(root.querySelector("#local-facts-history").value);
-        const entry = s.memoryDetails.history?.[index];
+        const entry = displayedHistory?.[index];
         if (entry) {
           localFacts.value = entry.text;
           localFacts.oninput();
         }
       });
     save.onclick = async () => {
-      save.disabled = true;
+      if (draft.saving || s.localFactsDrafts[loadedSession] !== draft) return;
+      const text = localFacts.value;
+      save.disabled = draft.saving = true;
       try {
         assertSession();
-        if (Array.from(localFacts.value).length > 100)
+        if (Array.from(text).length > 100)
           throw Error("整份独立事实不能超过 100 个字符");
+        draft.text = text;
         const result = await api("/api/memory/local-facts", {
           id: loadedSession,
-          text: localFacts.value,
-          revision: s.localFactsDrafts[loadedSession].revision,
+          text,
+          revision: draft.revision,
         });
-        s.localFactsDrafts[loadedSession] = {
-          text: result.text,
-          revision: result.revision,
-        };
-        await loadMemory(app);
-        app.toast("独立事实已保存，下轮对话生效");
+        if (s.localFactsDrafts[loadedSession] !== draft) return;
+        const edited = draft.text !== text;
+        draft.revision = result.revision;
+        if (!edited) draft.text = result.text;
+        delete draft.saving;
+        app.toast(edited ? "独立事实已保存，补写的内容还未保存" : "独立事实已保存，下轮对话生效");
+        if (loadedSession === viewedSession(s) && s.memoryTab === "local-facts") {
+          if (!edited) await loadMemory(app);
+          else if (s.memoryLoadedSession === loadedSession && s.memoryLoadedTab === "local-facts")
+            s.memoryDetails = result;
+        }
       } catch (error) {
+        delete draft.saving;
         app.toast(error.message, true);
-        save.disabled = Array.from(localFacts.value).length > 100;
+      } finally {
+        if (s.localFactsDrafts[loadedSession] === draft && loadedSession === viewedSession(s)) {
+          const current = root.querySelector("[data-local-facts-save]");
+          if (current) current.disabled = !!draft.saving || Array.from(draft.text).length > 100;
+        }
       }
     };
   }
@@ -639,6 +660,8 @@ export function bindMemory(app) {
   };
   const facts = root.querySelector("#memory-facts");
   if (facts) {
+    const button = root.querySelector("[data-facts-save]");
+    button.disabled = !!s.memoryFactsSaving;
     facts.oninput = () => {
       s.memoryFactsDraft = facts.value;
       root.querySelector("#facts-state").textContent = "有未保存的修改";
@@ -659,26 +682,37 @@ export function bindMemory(app) {
         "重新读取共享事实",
         "<p>放弃当前未保存的编辑，重新读取磁盘上的事实？</p>",
         async () => {
-          s.memoryFactsDraft = undefined;
-          await loadMemory(app);
+          await loadMemory(app, { discardFacts: true });
         },
         "重新读取",
       );
-    root.querySelector("[data-facts-save]").onclick = async (event) => {
-      const button = event.currentTarget;
+    button.onclick = async () => {
+      if (s.memoryFactsSaving) return;
+      const pending = s.memoryFactsSaving = { text: facts.value };
+      s.memoryFactsDraft = pending.text;
       button.disabled = true;
       try {
         const result = await api("/api/memory/facts", {
-          text: facts.value,
+          text: pending.text,
           revision: s.memoryFactsRevision,
         });
-        s.memoryFactsDraft = result.text;
+        if (s.memoryFactsSaving !== pending) return;
+        const edited = s.memoryFactsDraft !== pending.text;
+        if (!edited) s.memoryFactsDraft = result.text;
         s.memoryFactsRevision = result.revision;
-        await loadMemory(app);
-        app.toast("共享事实已保存，下轮对话生效");
+        app.toast(edited ? "共享事实已保存，补写的内容还未保存" : "共享事实已保存，下轮对话生效");
+        if ((s.memoryTab || "facts") === "facts") {
+          if (!edited) await loadMemory(app);
+          else if (s.memoryLoadedTab === "facts") s.memoryDetails = result;
+        }
       } catch (error) {
         app.toast(error.message, true);
-        button.disabled = false;
+      } finally {
+        if (s.memoryFactsSaving === pending) {
+          delete s.memoryFactsSaving;
+          const current = root.querySelector("[data-facts-save]");
+          if (current) current.disabled = false;
+        }
       }
     };
   }
@@ -729,6 +763,7 @@ export function bindMemory(app) {
               id: b.dataset.restore,
             });
             s.memoryFactsDraft = undefined;
+            delete s.memoryFactsSaving;
             s.localFactsDrafts = Object.create(null);
             s.memoryCatalog = null;
             s.memoryLoadedTab = null;

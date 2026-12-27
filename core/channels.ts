@@ -11,6 +11,7 @@ import { validateOrigin, type Origin } from "./provenance.ts";
 import type { ToolTurn } from "./tool-retention.ts";
 import { TurnInput } from "./turn-input.ts";
 import { outgoingMessage, routingReceipt, validConfirmedText } from "./channel-history.ts";
+import { channelInputFingerprint } from "./channel-receipts.ts";
 import type { ChannelAdapter as PublicChannelAdapter, ChannelImage, ChannelSendOptions, ChannelTurn, DeliveryDisplay, DeliveryReference, IncomingMessageData, OutgoingMessage, SenderProfile, TurnAppendResult } from "./plugin-api.ts";
 import { channelImageFingerprint, containsAttachedImageBytes, snapshotChannelImages, withPrivateChannelImages } from "./channel-images.ts";
 import { normalizeSenderProfile } from "./sender-profile.ts";
@@ -120,6 +121,7 @@ type Receipt = {
   group_id?: string;
   /** Durable evidence of accepted input, including a cancelled/queued execution. Never auto-replayed. */
   input_text?: string;
+  input_image_digest?: string;
   input_sender?: string;
   input_sender_profile?: SenderProfile;
   received_at?: string;
@@ -150,8 +152,10 @@ function messageText(value: unknown, images?: ChannelImage[]) {
     throw Error("渠道入站正文不能包含所附图片的原始编码");
   return value;
 }
-function inputFingerprint(sender: string | undefined, text: string, images?: ChannelImage[]) {
-  return images?.length ? hash([sender, text, channelImageFingerprint(images)]) : hash([sender, text]);
+function inputIdentity(sender: string | undefined, text: string, images?: ChannelImage[]) {
+  const imageDigest = images?.length ? channelImageFingerprint(images) : undefined;
+  return { fingerprint: channelInputFingerprint(sender, text, imageDigest),
+    ...(imageDigest && { input_image_digest: imageDigest }) };
 }
 
 /** Text transport boundary. All model, tool, history and token handling stays in Sessions. */
@@ -160,6 +164,7 @@ export class Channels {
   sessions: Sessions;
   config: any;
   private registrations = new Map<string, Registration>();
+  private removingPersonas = new Set<string>();
   private flights = new Map<string, { fingerprint?: string; promise: Promise<ChannelResult> }>();
   private inputTurns = new Map<Registration, Map<string, { fingerprint: string; promise: Promise<ChannelTurn> }>>();
   private transportQueues = new Map<string, Promise<unknown>>();
@@ -361,7 +366,7 @@ export class Channels {
           sessionId: id, receipts: previous?.receipts ?? {},
         };
         return { route, result: id };
-      });
+      }, "binding");
     });
     this.bindingQueue = job.catch(() => {});
     return job;
@@ -401,29 +406,65 @@ export class Channels {
       return { result: { sessionId: own.sessionId, receipt: { ...leader.receipt,
         external_message_id: messageId, fingerprint: own.receipt.fingerprint,
         group_message_id: own.receipt.group_message_id } } };
-    });
+    }, { messageKey: this.receiptKey(messageId, direction), leader: true });
   }
-  private async save(id: string, route: ChannelRoute, receipt: Receipt, mode: "update" | "reserve" | "delivery" = "update"): Promise<StoredReceipt | undefined> {
+  private async commitReceipt(id: string, receipt: Receipt, mode: "update" | "reserve" | "delivery" | "unclaimed" = "update") {
     // Keep the delivery id/status for deduplication, never the temporary reply or echoed error.
     if (receipt.transient) receipt = { ...receipt, text: undefined,
       ...(receipt.error ? { error: "临时回复处理失败，原文及原始错误未保存；请核对实际投递状态。" } : {}) };
+    const key = this.receiptKey(receipt.external_message_id, receipt.direction);
     const previous = await this.memory.channelRoute(receipt.channel_key, async (state: RouteState | undefined) => {
       if (!state || state.sessionId !== id) throw Error("渠道绑定已改变，不能保存旧会话回执");
-      const key = this.receiptKey(receipt.external_message_id, receipt.direction);
       const stored = state.receipts[key];
-      if (mode === "reserve" && stored) return { result: stored };
-      if (mode === "delivery" && (!stored || !["generated", "delivery_failed"].includes(stored.receipt.status))) {
+      // A queued attempt may still hold a generated snapshot after another attempt completed.
+      // Check under the same index transaction, including on cancellation before claiming delivery.
+      if (stored && (mode === "reserve" || stored.receipt.status === "sent")) return { result: stored };
+      if (mode === "delivery" || mode === "unclaimed") {
         if (!stored) throw Error("待发送消息回执不存在");
-        return { result: stored };
+        // Only an actual new attempt can supersede an earlier transport failure.
+        if (stored.receipt.status !== "generated" && !(mode === "delivery" && stored.receipt.status === "delivery_failed"))
+          return { result: stored };
       }
       return { route: { ...state, receipts: {
         ...state.receipts, [key]: { sessionId: id, receipt: routingReceipt(receipt) },
       } }, result: undefined as StoredReceipt | undefined };
-    });
-    if (previous) return previous;
-    await this.memory.appendEvent({
+    }, { messageKey: key });
+    return { previous, receipt };
+  }
+  private archiveReceipt(id: string, route: ChannelRoute, receipt: Receipt, deferNotification?: (notify: () => void) => void) {
+    return this.memory.appendEvent({
       ...receipt, session: id, channel: route.channel, account: route.account, peer: route.peer,
-    });
+    }, { deferNotification });
+  }
+  private async save(id: string, route: ChannelRoute, receipt: Receipt, mode: "update" | "reserve" | "unclaimed" = "update",
+    deferNotification?: (notify: () => void) => void): Promise<StoredReceipt | undefined> {
+    const committed = await this.commitReceipt(id, receipt, mode);
+    if (committed.previous) return committed.previous;
+    await this.archiveReceipt(id, route, committed.receipt, deferNotification);
+  }
+  private async saveSent(id: string, route: ChannelRoute, sent: Receipt) {
+    if (sent.confirmed_text === undefined) return this.save(id, route, sent);
+    // The deduplication index deliberately contains only the descriptor. Commit the
+    // confirmed body in the original session before switching that index to sent.
+    // The receipt is written last but announced first, then the reply and any
+    // intervening commits from this session. Never await subscribers here.
+    const notifications = this.memory.deliveryNotifications(id);
+    const deferNotification = notifications.prepend;
+    try {
+      try {
+        const message = outgoingMessage(id, sent);
+        if (!message) throw Error("确认送达的聊天正文无效");
+        await this.memory.appendEvent(message, { once: true, deferNotification });
+      } catch {
+        // The sent receipt itself can project the original message. If both writes
+        // fail, leave delivering in place: no replay and no descriptor-only success.
+        this.sessions.services.logger.warn("渠道发送已确认，聊天记录保存失败；改用成功回执保留正文", { deliveryId: sent.delivery_id });
+        await this.archiveReceipt(id, route, sent, deferNotification);
+        await this.commitReceipt(id, sent);
+        return;
+      }
+      return await this.save(id, route, sent, "update", deferNotification);
+    } finally { notifications.flush(); }
   }
   private single(reg: Registration, peer: string, messageId: string, direction: "in" | "out", fingerprint: string | undefined, fn: () => Promise<ChannelResult>) {
     const key = JSON.stringify([reg.owner, this.key(reg, peer), messageId, direction]);
@@ -469,13 +510,15 @@ export class Channels {
     let privateErrors = receipt.transient || receipt.private_errors || receipt.confirmation_only;
     if (this.sessions.blockedSessions.has(id))
       throw Error("会话正在处理，请稍后重试发送");
-    let called = false;
+    let acquired = false, called = false;
     try {
       const meta = await this.memory.serial(() => this.memory.sessionMeta(id));
       if (meta?.deleted) throw Error("会话已删除");
       this.alive(reg, signal);
-      const claimed = await this.save(id, route, { ...receipt, status: "delivering" }, "delivery");
-      if (claimed) return this.duplicate(claimed);
+      const claim = await this.commitReceipt(id, { ...receipt, status: "delivering" }, "delivery");
+      if (claim.previous) return this.duplicate(claim.previous);
+      acquired = true;
+      await this.archiveReceipt(id, route, claim.receipt);
       this.alive(reg, signal);
       const reasoning = route.includeFinalReasoning && this.config.channel_reasoning_visible === true && !turn?.transient
         ? turn?.finalReasoning : undefined;
@@ -489,30 +532,6 @@ export class Channels {
         ...(receipt.transient ? { transient: true } : {}),
         ...(receipt.direction === "in" ? { replyTo: receipt.external_message_id } : {}),
       }, { signal });
-      // A confirmed transport completion is recorded even if disposal happened meanwhile.
-      const sent: Receipt = { ...receipt, status: "sent", error: undefined, sent_at: new Date().toISOString(),
-        ...(receipt.direction === "out" && !receipt.transient && confirmedText !== undefined && { confirmed_text: confirmedText }) };
-      try {
-        await this.save(id, route, sent);
-      } catch (error: any) {
-        // The transport already confirmed success. Storage failure cannot undo it.
-        sent.error = "发送已确认，但回执保存失败：" + (privateErrors ? "回执记录异常，原始错误未保存" : error.message);
-        this.sessions.services.logger.warn("渠道发送已确认，回执保存失败", { error: privateErrors ? sent.error : error });
-      }
-      if (receipt.direction === "out") {
-        await this.recordSent(id, sent);
-        try {
-          await this.sessions.services.memoryEngine?.experience(id, "channel:" + reg.owner, {
-            event_id: receipt.delivery_id, outcome: "succeeded",
-            origin: { ...route.origin, action: "发送消息" },
-            text: Array.from("已通过 " + route.channel + " 向 " + route.peer + " 发送文本：" + (sent.confirmed_text ?? sent.text!)).slice(0, 500).join(""),
-          });
-        } catch (error: any) {
-          // Projection failure must never turn a confirmed delivery into a resend.
-          this.sessions.services.logger.warn("渠道发送已确认，经历投影失败", { error });
-        }
-      }
-      return this.result(id, sent);
     } catch (error: any) {
       // Preserve opt-in segment counts for recovery, never raw provider or storage errors.
       const summary = confirmedText !== undefined && sanitizedErrors && called && error instanceof Error &&
@@ -524,13 +543,39 @@ export class Channels {
           (summary ?? (receipt.transient ? "临时回复未保存，不能重试原文" : privateErrors ? "投递失败，原始错误未保存" : error.message)),
       };
       try {
-        await this.save(id, route, failed);
+        // A failure before acquiring the delivery cannot release a previous
+        // attempt's delivering marker, even when its sent commit failed.
+        const current = await this.save(id, route, failed, acquired ? "update" : "unclaimed");
+        if (current) return this.duplicate(current);
       } catch (storageError: any) {
         failed.status = "uncertain";
         failed.error += "；投递回执保存失败：" + (privateErrors ? "回执记录异常，原始错误未保存" : storageError.message);
       }
       return this.result(id, failed);
     }
+    // Once the adapter confirms, no storage or projection error may re-enter
+    // the delivery_failed path. This also covers cancellation during send().
+    const sent: Receipt = { ...receipt, status: "sent", error: undefined, sent_at: new Date().toISOString(),
+      ...(receipt.direction === "out" && !receipt.transient && confirmedText !== undefined && { confirmed_text: confirmedText }) };
+    try {
+      await this.saveSent(id, route, sent);
+    } catch (error: any) {
+      sent.error = "发送已确认，但回执保存失败：" + (privateErrors ? "回执记录异常，原始错误未保存" : error.message);
+      this.sessions.services.logger.warn("渠道发送已确认，回执保存失败", { error: privateErrors ? sent.error : error });
+    }
+    if (receipt.direction === "out") {
+      if (sent.confirmed_text === undefined) await this.recordSent(id, sent);
+      try {
+        await this.sessions.services.memoryEngine?.experience(id, "channel:" + reg.owner, {
+          event_id: receipt.delivery_id, outcome: "succeeded",
+          origin: { ...route.origin, action: "发送消息" },
+          text: Array.from("已通过 " + route.channel + " 向 " + route.peer + " 发送文本：" + (sent.confirmed_text ?? sent.text!)).slice(0, 500).join(""),
+        });
+      } catch (error: any) {
+        this.sessions.services.logger.warn("渠道发送已确认，经历投影失败", privateErrors ? { deliveryId: receipt.delivery_id } : { error });
+      }
+    }
+    return this.result(id, sent);
     });
   }
   private incoming(reg: Registration, input: IncomingMessage | SendMessage, options: ChannelSendOptions, direction: "in" | "out") {
@@ -546,7 +591,7 @@ export class Channels {
     const sender = direction === "in" ? identifier((input as IncomingMessage).sender, "sender") : undefined;
     const senderProfile = direction === "in" ? normalizeSenderProfile((input as IncomingMessage).senderProfile) : undefined;
     const message = { peer, sender: sender ?? reg.adapter.account, senderProfile, messageId, text, images };
-    const fingerprint = inputFingerprint(sender, text, images);
+    const { fingerprint } = inputIdentity(sender, text, images);
     const signal = AbortSignal.any([reg.controller.signal, ...(options.signal ? [options.signal] : [])]);
     const route = this.sessions.captureRoute(peer, this.route(reg, peer, message, signal));
     return this.single(reg, peer, messageId, direction, fingerprint, () => this.operation(reg, signal, () => this.lease(reg, peer, async () => {
@@ -613,7 +658,8 @@ export class Channels {
     this.alive(reg, options.signal);
     const message = this.turnMessage(input);
     const key = this.key(reg, message.peer), groupKey = hash([key, message.messageId, "in"]);
-    const fingerprint = inputFingerprint(message.sender, message.text, message.images);
+    const identity = inputIdentity(message.sender, message.text, message.images);
+    const { fingerprint } = identity;
     const groups = this.inputTurns.get(reg) ?? new Map<string, { fingerprint: string; promise: Promise<ChannelTurn> }>();
     this.inputTurns.set(reg, groups);
     const existing = groups.get(groupKey);
@@ -640,7 +686,7 @@ export class Channels {
         if (signal.aborted) return { status: "cancelled", messageId: next.messageId };
         this.alive(reg);
         const previous = await this.receipt(key, next.messageId, "in");
-        if (previous && previous.receipt.fingerprint !== inputFingerprint(next.sender, next.text, next.images)) throw Error("相同消息 ID 的内容不一致");
+        if (previous && previous.receipt.fingerprint !== inputIdentity(next.sender, next.text, next.images).fingerprint) throw Error("相同消息 ID 的内容不一致");
         const same = next.messageId === message.messageId || (saved.receipt.group_id && saved.receipt.group_id === previous?.receipt.group_id);
         return { status: previous && same ? "duplicate" : "closed", messageId: next.messageId };
       },
@@ -658,7 +704,7 @@ export class Channels {
         this.alive(reg, signal);
         const groupId = "turn_" + hash([key, message.messageId]);
         let receipt: Receipt = { type: "channel_receipt", channel_key: key, external_message_id: message.messageId,
-          direction: "in", fingerprint, delivery_id: "delivery_" + hash([key, message.messageId, "in"]), status: "pending",
+          direction: "in", ...identity, delivery_id: "delivery_" + hash([key, message.messageId, "in"]), status: "pending",
           group_id: groupId, input_text: message.text, input_sender: message.sender,
           ...(reg.adapter.personaMode === "active" && { persona_id: route.persona }),
           ...(message.senderProfile && { input_sender_profile: message.senderProfile }), received_at: route.receivedAt };
@@ -707,18 +753,18 @@ export class Channels {
             if (reg.adapter.personaMode === "active" && this.policy(reg.adapter).persona !== route.persona)
               inbox.closeInput();
             const arrival = new Date().toISOString();
-            const fingerprint = inputFingerprint(next.sender, next.text, next.images);
+            const identity = inputIdentity(next.sender, next.text, next.images);
             return inbox.append({ messageId: next.messageId, text: next.text, images: next.images, senderProfile: next.senderProfile, receivedAt: arrival, timezone: route.timezone! }, async () => {
               this.alive(reg, route.signal);
               let previous: StoredReceipt | undefined;
               try { previous = await this.receipt(key, next.messageId, "in"); }
               catch (error) { failure.abort(Error("追加输入回执读取失败")); throw error; }
               if (previous) {
-                if (previous.receipt.fingerprint !== fingerprint) throw Error("相同消息 ID 的内容不一致");
+                if (previous.receipt.fingerprint !== identity.fingerprint) throw Error("相同消息 ID 的内容不一致");
                 throw Error("此消息已经属于其他轮次，不能再次加入当前轮");
               }
               const member: Receipt = { type: "channel_receipt", channel_key: key, external_message_id: next.messageId, direction: "in",
-                fingerprint, delivery_id: receipt.delivery_id, status: "pending", group_id: groupId,
+                ...identity, delivery_id: receipt.delivery_id, status: "pending", group_id: groupId,
                 group_message_id: message.messageId, input_text: next.text, input_sender: next.sender,
                 ...(receipt.persona_id && { persona_id: receipt.persona_id }),
                 ...(next.senderProfile && { input_sender_profile: next.senderProfile }), received_at: arrival };
@@ -757,6 +803,16 @@ export class Channels {
       origin: { plugin: "core", channel: "web", platform: "控制台" },
       ...this.policy({ id: "web", account: "local" }) }, onChunk, onContext, expectedPersona, images, input));
   }
+  // A plugin may bind an ID directly without adding it to config.channels.
+  // Keep registration and the final configuration rename mutually exclusive.
+  reservePersonaRemoval(id: string) {
+    for (const { adapter } of this.registrations.values()) {
+      if (adapter.personaMode !== "active" && this.policy(adapter).persona === id)
+        throw Object.assign(Error("仍有渠道指定了该人格，请先更换渠道的人格设置"), { status: 409 });
+    }
+    this.removingPersonas.add(id);
+    return () => this.removingPersonas.delete(id);
+  }
   register(adapter: ChannelAdapter, owner = "core"): ChannelHandle {
     if (this.closing) throw Error("渠道服务已关闭");
     if (!adapter || !/^[a-z][a-z0-9-]{0,39}$/.test(adapter.id) || adapter.id === "web")
@@ -767,7 +823,7 @@ export class Channels {
     if (adapter.describeImages !== undefined && typeof adapter.describeImages !== "function") throw Error("渠道 describeImages 必须是函数");
     if (adapter.personaMode !== undefined && (adapter.personaMode !== "active" || adapter.persona !== undefined))
       throw Error("渠道 personaMode 只支持 active，且不能同时指定固定 persona");
-    this.policy(adapter);
+    if (this.removingPersonas.has(this.policy(adapter).persona)) throw Error("该人格正在删除，请稍后重试");
     const key = this.registrationKey(adapter.id, adapter.account);
     if (this.registrations.has(key)) throw Error("渠道账号已注册");
     const reg = { adapter: { ...adapter }, owner, controller: new AbortController() } as Registration;

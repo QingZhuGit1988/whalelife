@@ -112,7 +112,11 @@ async function bindAndSubmit(draftPatch: Record<string, unknown>) {
   elements.model = elements[1];
   elements.prompt = elements[2];
   const errorBox = { textContent: "" };
-  const form: any = { elements, querySelector: () => errorBox };
+  const saveState = { textContent: "" };
+  const form: any = {
+    elements,
+    querySelector: (selector: string) => selector === "#persona-error" ? errorBox : selector === "#persona-save-state" ? saveState : null,
+  };
   app.content = {
     querySelector: (key: string) =>
       key === "#persona-form" ? form : key === "[data-new-persona]" ? {} : null,
@@ -169,6 +173,9 @@ test("同名人格仅有名字时不取第一个头像；带 personaId 时精确
   const byId = personaAvatarMarkup(state, { personaId: "p2", personaName: "同名" });
   assert.match(byId, /id=p2&amp;v=2/);
   assert.doesNotMatch(byId, /id=p1&amp;v=1/);
+  // CSP 会拦截内联 onerror，改用 data 标记交给统一脚本做一次性回退
+  assert.match(byId, /data-avatar-fallback="1"/);
+  assert.doesNotMatch(byId, /onerror=/);
 
   const ambiguous = personaAvatarMarkup(state, { personaName: "同名" });
   assert.match(ambiguous, /\/ui\/default-avatar\.png/);
@@ -177,6 +184,25 @@ test("同名人格仅有名字时不取第一个头像；带 personaId 时精确
 
   const unique = personaAvatarMarkup(state, { personaName: "唯一" });
   assert.match(unique, /id=q1&amp;v=3/);
+
+  // 明确人格 ID 但当前配置里已没有该 ID：不得退而按同名人格匹配
+  const missingId = personaAvatarMarkup(state, { personaId: "gone", personaName: "唯一" });
+  assert.match(missingId, /\/ui\/default-avatar\.png/);
+  assert.doesNotMatch(missingId, /id=q1&amp;v=3/);
+  assert.equal(personaAvatar(state, { personaId: "gone", personaName: "唯一" }).isDefault, true);
+
+  // 没有任何人格信息且非当前人格兜底场景（历史消息）：使用默认头像
+  const noInfo = personaAvatarMarkup(state, {});
+  assert.match(noInfo, /\/ui\/default-avatar\.png/);
+  assert.doesNotMatch(noInfo, /id=p1&amp;v=1|id=q1&amp;v=3/);
+
+  // 页头/思考中气泡显式允许 activeFallback 时使用当前聊天人格
+  const activeState = {
+    config: { ...state.config, activePersona: "p1" },
+    status: { persona: "p1", personaName: "同名" },
+  };
+  const active = personaAvatarMarkup(activeState, { activeFallback: true });
+  assert.match(active, /id=p1&amp;v=1/);
 });
 
 test("流式正文记录当前轮 personaId；旧记录同名且无 ID 时不误取第一个头像", async () => {
@@ -226,4 +252,146 @@ test("流式正文记录当前轮 personaId；旧记录同名且无 ID 时不误
   app.renderMessages();
   assert.match(box.innerHTML, /\/ui\/default-avatar\.png/);
   assert.doesNotMatch(box.innerHTML, /id=p1&amp;v=1|id=p2&amp;v=2/);
+
+  // 旧记录带明确但已不存在的 personaId，即使当前配置里只剩一个同名人格，也不能套用其头像
+  app.state.config.personas = [{ id: "q1", name: "唯一", avatar: "/api/persona/avatar?id=q1&v=3" }];
+  app.state.messages = [{ role: "assistant", text: "旧消息2", personaId: "gone", personaName: "唯一" }];
+  app.renderMessages();
+  assert.match(box.innerHTML, /\/ui\/default-avatar\.png/);
+  assert.doesNotMatch(box.innerHTML, /id=q1&amp;v=3/);
+
+  // 旧渠道回执连人格信息都没有：不随当前聊天人格变化
+  app.state.status = { persona: "q1", personaName: "唯一" };
+  app.state.messages = [{ role: "assistant", text: "无归属旧消息" }];
+  app.renderMessages();
+  assert.match(box.innerHTML, /\/ui\/default-avatar\.png/);
+  assert.doesNotMatch(box.innerHTML, /id=q1&amp;v=3/);
+});
+
+test("头像选择并发与失败：最后一次操作生效、处理中禁止保存、失败保留原草稿", async () => {
+  const { bindPersonas } = await loadPersonas();
+  const app: any = appFixture();
+  app.state.page = "personas";
+  const avatarInput: any = { files: [], listeners: {}, addEventListener(type: string, fn: any) { this.listeners[type] = fn; } };
+  const removeBtn: any = { listeners: {}, addEventListener(type: string, fn: any) { this.listeners[type] = fn; } };
+  const newBtn: any = {};
+  const errorBox = { textContent: "" };
+  const saveState = { textContent: "" };
+  const elements: any = [{ value: "鲸鲸", dataset: {} }, { value: "", dataset: {} }, { value: "你是鲸鲸。", dataset: {} }];
+  elements.name = elements[0];
+  elements.model = elements[1];
+  elements.prompt = elements[2];
+  const form: any = {
+    elements,
+    querySelector: (sel: string) => sel === "#persona-error" ? errorBox : sel === "#persona-save-state" ? saveState : null,
+  };
+  app.content = {
+    querySelector: (sel: string) =>
+      sel === "#persona-form" ? form : sel === "[data-new-persona]" ? newBtn : sel === "[data-avatar-file]" ? avatarInput : sel === "[data-remove-avatar]" ? removeBtn : null,
+    querySelectorAll: () => [],
+  };
+  let renders = 0;
+  const toasts: string[] = [];
+  app.render = () => { renders += 1; };
+  app.toast = (msg: string) => { toasts.push(msg); };
+  app.refreshStatus = async () => {};
+  let fetchCalls = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { fetchCalls += 1; return new Response(JSON.stringify({ config: app.state.config, persona: { id: "whale", name: "鲸鲸", model: null, prompt: "你是鲸鲸。", revision: "rev-r" } })); };
+
+  // 受控的浏览器图片读取环境
+  const g: any = globalThis;
+  const saved = { document: g.document, Image: g.Image, FileReader: g.FileReader };
+  const readers: any[] = [];
+  class FakeReader {
+    result = ""; onload: any; onerror: any; file: any;
+    readAsDataURL(file: any) { this.file = file; readers.push(this); }
+  }
+  class FakeImage {
+    naturalWidth = 1000; naturalHeight = 768; width = 1000; height = 768; onload: any; onerror: any; _src = "";
+    set src(value: string) {
+      this._src = value;
+      queueMicrotask(() => value.includes("BAD") ? this.onerror?.() : this.onload?.());
+    }
+    get src() { return this._src; }
+  }
+  g.FileReader = FakeReader;
+  g.Image = FakeImage;
+  g.document = {
+    createElement() {
+      let drawn = "";
+      return {
+        width: 0, height: 0,
+        getContext() { return { drawImage(img: any) { drawn = img._src; } }; },
+        toDataURL() {
+          const marker = drawn.includes("QkxVRQ") ? "QkxVRQ==" : drawn.includes("UkVE") ? "UkVE" : "AAAA";
+          return "data:image/png;base64," + marker;
+        },
+      };
+    },
+  };
+  const flush = async () => { for (let i = 0; i < 6; i += 1) await Promise.resolve(); };
+  const resolveRead = async (reader: any, dataUrl: string) => {
+    reader.result = dataUrl;
+    reader.onload?.();
+    await flush();
+  };
+  try {
+    bindPersonas(app);
+    const draft = app.state.personaDrafts.whale;
+    const change = avatarInput.listeners.change;
+    const remove = removeBtn.listeners.click;
+
+    // 1) 选大图后立刻保存：头像处理中应拒绝保存，不调用接口也不误报成功
+    const p1 = change({ currentTarget: { files: [{ type: "image/png", size: 1024 }], value: "x" } });
+    assert.equal(draft.avatarProcessing, true);
+    assert.equal(saveState.textContent, ""); // app.render 为桩；状态由真实渲染禁用按钮
+    await form.onsubmit({ preventDefault() {}, submitter: { value: "save" } });
+    assert.match(errorBox.textContent, /头像正在处理中/);
+    assert.equal(fetchCalls, 0);
+
+    // 2) 连续换图：先选红图，再选蓝图；迟到红图结果不得覆盖蓝图
+    const p2 = change({ currentTarget: { files: [{ type: "image/png", size: 1024 }], value: "x" } });
+    assert.equal(readers.length, 2);
+    await resolveRead(readers[0], "data:image/png;base64,UkVE");
+    // 第一张完成时令牌已过期
+    assert.equal(draft.avatarProcessing, true);
+    assert.equal(draft.avatarPngBase64, undefined);
+    assert.equal(readers.length, 2);
+    await resolveRead(readers[1], "data:image/png;base64,QkxVRQ==");
+    await Promise.all([p1, p2]);
+    assert.equal(draft.avatarProcessing, false);
+    assert.match(draft.avatarPreview, /QkxVRQ==$/);
+    assert.equal(draft.avatarPngBase64, "QkxVRQ==");
+    assert.equal(draft.dirty, true);
+
+    // 3) 移除头像时仍有慢速读图：以移除为最后一次操作，迟到结果不得复活头像
+    const p3 = change({ currentTarget: { files: [{ type: "image/png", size: 1024 }], value: "x" } });
+    remove();
+    assert.equal(draft.avatarProcessing, false);
+    assert.equal(draft.avatarPngBase64, null);
+    assert.equal("avatarPreview" in draft, false);
+    await resolveRead(readers[2], "data:image/png;base64,UkVE");
+    await p3;
+    assert.equal(draft.avatarPngBase64, null);
+    assert.equal("avatarPreview" in draft, false);
+
+    // 4) 选图失败：保留原文字草稿与未保存状态，不标脏、不回退已有内容
+    const before = { dirty: draft.dirty, prompt: draft.prompt, name: draft.name, avatarPngBase64: draft.avatarPngBase64 };
+    const p4 = change({ currentTarget: { files: [{ type: "image/png", size: 1024 }], value: "x" } });
+    await resolveRead(readers[3], "data:image/png;base64,BAD");
+    await p4;
+    assert.equal(draft.avatarProcessing, false);
+    assert.equal(draft.dirty, before.dirty);
+    assert.equal(draft.prompt, before.prompt);
+    assert.equal(draft.name, before.name);
+    assert.equal(draft.avatarPngBase64, before.avatarPngBase64);
+    assert.ok(toasts.some((msg) => /无法读取这张图片/.test(msg)));
+    assert.ok(renders >= 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    g.document = saved.document;
+    g.Image = saved.Image;
+    g.FileReader = saved.FileReader;
+  }
 });

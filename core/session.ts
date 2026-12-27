@@ -3,6 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import { persona, personaIdentity } from "./persona.ts";
+import { memoryTurn } from "./memory-tools.ts";
 import { conversationRows } from "./channel-history.ts";
 import { channelFailureReason } from "./channel-errors.ts";
 import { storageFailureDetails } from "./storage-errors.ts";
@@ -11,7 +12,7 @@ import { logUsage, ModelHistoryReasoningError, officialDeepSeek } from "./model-
 import { performanceSnapshot } from "./inference-performance.ts";
 import { glmToolProvider } from "./glm-compat.ts";
 import { reasoningLanguageMessages } from "./reasoning-language.ts";
-import { EmptyModelResponseError } from "./model-response-error.ts";
+import { EmptyModelResponseError, incompleteToolMessage, ToolStreamGuard } from "./model-response-error.ts";
 import { requestsProtocolExample, ToolProtocolStream } from "./tool-protocol-stream.ts";
 import { promptText, toolContentMessage, TOOL_CONTENT_LIMITS } from "./tool-content.ts";
 import { channelImageParts, containsAttachedImageBytes, isUnsupportedChannelImage, safeChannelDescription, withPrivateChannelImages } from "./channel-images.ts";
@@ -21,7 +22,7 @@ import { SessionContextProviders, contextReference } from "./session-context-pro
 import { transientContext } from "./session-isolation.ts";
 import { taskReference, type TransientTaskSnapshot } from "./session-task.ts";
 import { timezone, timeContext, timeLabel, messageTime, summaryTime, TIME_GUIDANCE } from "./time.ts";
-import { safeId } from "./memory.ts";
+import { safeId, type EpisodeSnapshot } from "./memory.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { estimateTokens, remainingMemoryTokens, DEFAULT_DAILY_MEMORY_TOKENS, LEGACY_DAILY_MEMORY_TOKENS, MAX_DAILY_MEMORY_TOKENS } from "./memory-engine.ts";
 import type { ChannelRoute } from "./channels.ts";
@@ -218,7 +219,8 @@ export class Sessions {
     );
     const limit = await this.modelLimit(p.provider, signal);
     const policy = contextPolicy(this.config.memory, meta?.context);
-    const storedRows = conversationRows(await this.services.memory.readSession(id)).filter(
+    const episodes: EpisodeSnapshot = new Map();
+    const storedRows = conversationRows(await this.services.memory.readSession(id, Infinity, episodes)).filter(
       (row: any) => row.type !== "channel_receipt",
     );
     const engine = this.services.memoryEngine;
@@ -260,10 +262,11 @@ export class Sessions {
     const facts = policy.include_facts ? [...new Set<string>(await this.services.memory.readFacts())].slice(-(this.config.memory.facts_max_lines ?? 100)) : [];
     const local = engine ? await engine.localFacts(id) : { text: "" };
     const query = String(history.findLast((row: any) => row.role === "user")?.text ?? "").slice(0, 16000);
-    const recalled = engine ? await engine.search(id, query, { persistTrace: false,
+    const recalled = engine ? await engine.search(id, query, { persistTrace: false, episodes,
       exclude: [...selected.map((row: any) => String(row.text)), ...facts],
       revision: policy.history_scope === "persona" ? p.revision : undefined,
       budget: Math.min(state?.settings.recall_tokens ?? 800, Math.floor(policy.budget_tokens / 3)) }) : { items: [] };
+    episodes.clear();
     const overview = legacy && policy.history_enabled ? (engine ? await engine.readSummary(id, summaryKey) : await this.services.memory.readSummary(summaryKey)) : "";
     const previewAt = new Date().toISOString();
     const materials = { persona: p, facts, origin: source, zone, engine: !!engine, local: local.text,
@@ -582,7 +585,10 @@ export class Sessions {
         ...(contextScope ? { contextScope, allowedTools: [] as readonly string[], contextScopeId: undefined as string | undefined } : {}),
         ...(task ? { transientContext: true } : {}),
       };
-      const storedHistory = isolated ? [] : (engine ? await engine.contextRows(id) : conversationRows(await memory.readSession(id))).filter(
+      const episodes: EpisodeSnapshot = new Map();
+      const storedHistory = isolated ? [] : (engine
+        ? await engine.contextRows(id, await memory.readSession(id, Infinity, episodes))
+        : conversationRows(await memory.readSession(id))).filter(
         (row: any) => row.type !== "channel_receipt",
       );
       // Adopt the newest previous all-persona checkpoint once; it must not be
@@ -675,6 +681,10 @@ export class Sessions {
       const allFacts = !isolated && policy.include_facts ? [...new Set<string>(await memory.readFacts())] : [];
       const facts = allFacts.slice(-(cfg.facts_max_lines ?? 100));
       const local = engine && !isolated ? await engine.localFacts(id) : { text: "" };
+      const memorySnapshot = {
+        historyRevision: policy.history_scope === "persona" ? p.revision : undefined,
+        factsRevision: local.revision ?? null,
+      };
       const legacy = !isolated && policy.memory_mode === "legacy";
       let summary = policy.history_enabled && legacy
         ? Array.from(engine ? await engine.readSummary(id, summaryId) : await memory.readSummary(summaryId)).slice(0, 200).join("")
@@ -702,6 +712,10 @@ export class Sessions {
       }
       const allowed: Map<string, any> | undefined = toolScope?.entries;
       const toolList = session.permission === "off" ? [] : tools.list().filter((item: any) => !allowed || allowed.has(item.function.name));
+      // A normal chat has no task scope, but its model also sees one snapshot.
+      // Compare registrations, not worker PIDs: waking a sleeping tool keeps its entry.
+      const registrations = allowed ?? (tools.entries instanceof Map ? new Map<string, any>(tools.entries) : undefined);
+      const changedTool = (name: string) => registrations && registrations.get(name) !== tools.entries.get(name);
       let historyReference = this.historyFormat(p, toolList, legacy, selected);
       let recent = historyEntries(selected, historyReference);
       // A time window can contain many messages. Count once and slice once, not N full serializations.
@@ -709,11 +723,13 @@ export class Sessions {
       const provisional = legacy ? tail(recent, budget).rows : recent;
       const memoryState = engine && !isolated ? await engine.state(id) : undefined;
       const recalled = engine && !isolated ? await engine.search(id, text, {
+        episodes,
         persistTrace: !transient,
         exclude: [...provisional.map((x: any) => x.content), text, ...facts],
-        revision: policy.history_scope === "persona" ? p.revision : undefined,
+        revision: memorySnapshot.historyRevision,
         budget: Math.min(memoryState.settings.recall_tokens, Math.floor(budget / 3)),
       }) : { items: [] };
+      episodes.clear();
       const snippets = recalledMaterial(recalled.items, zone);
       const plainChat = !transient && !isolated && !task && policy.memory_mode === "full" &&
         policy.history_enabled && shortRows.every((row: any) => row.type === "message");
@@ -880,7 +896,8 @@ export class Sessions {
       let sample: ContextSample | undefined;
       let temporaryPrompt = transient || channelPictures.length > 0;
       let missingInputUsage = false;
-      let toolsAfterWriteRejection: any[] | undefined;
+      let activeTools = toolList;
+      let factWriteRejected = false;
       const executedToolIds = new Set<string>();
       const mediaSignals: AbortSignal[] = [];
       let mediaImages = 0, mediaBytes = 0;
@@ -917,12 +934,20 @@ export class Sessions {
       let receivedResponse = false;
       for (let round = 0; ; round++) {
         turn.round = round + 1;
-        const activeTools = toolsAfterWriteRejection ?? toolList;
         while (input?.hasPending()) await consumeInput();
         signal.throwIfAborted();
         const requestSignal = mediaSignals.length ? AbortSignal.any([signal, ...mediaSignals]) : signal;
         requestSignal.throwIfAborted();
         if (describePictures) await prepareDescriptions(requestSignal);
+        if (registrations && activeTools.some((item: any) => changedTool(item.function.name))) {
+          activeTools = activeTools.filter((item: any) => {
+            const name = item.function.name;
+            if (!changedTool(name)) return true;
+            offeredNames.delete(name);
+            return false;
+          });
+          stripClaudeThinkingBlocks(messages);
+        }
         let requestTime = timing();
         frame.refreshTime(requestTime);
         if (exceedsBudget(activeTools)) {
@@ -954,6 +979,7 @@ export class Sessions {
         // attempt and continue with a temporary caption instead of a reply.
         if (round === initialRound && sampleKey && !transient)
           temporaryPrompt = !!reference || !!channelPictures.length || messages.at(-1)?.content !== currentText;
+        const toolStream = new ToolStreamGuard();
         let reply;
         try {
           reply = await llm.chat({
@@ -966,7 +992,7 @@ export class Sessions {
             }),
             ...(channelPictures.length && { privateChannelImages: true }),
             ...((task || reference) && { privateTaskData: true }),
-          }, this.services.toolOrder);
+          }, this.services.toolOrder, toolStream);
           receivedResponse = true;
           frame.markSent(requestTime);
         } catch (error) {
@@ -1010,8 +1036,10 @@ export class Sessions {
         // supplied literal markup in content. Never construct calls from text.
         if (reply.toolCalls.length) stream?.flushUnclassified();
         metrics = performanceSnapshot(reply.performance);
+        const completion = toolStream.inspect(reply);
         await execution?.write("model_result", { round: turn.round, elapsed_ms: Date.now() - modelStarted,
-          usage: logUsage(reply.usage), tool_calls: reply.toolCalls.length, final_reply: !reply.toolCalls.length,
+          finish_reason: completion.reason, ...(completion.legacyTrailer && { tool_completion: "legacy_trailer" }),
+          usage: logUsage(reply.usage), tool_calls: reply.toolCalls.length, final_reply: !reply.toolCalls.length && completion.args !== null,
           ...(metrics && { performance: metrics }) });
         measured = requestUsage(reply.usage, p.provider, limit.tokens);
         // Later calls can include ephemeral tool output and reasoning. The public
@@ -1024,6 +1052,12 @@ export class Sessions {
         if (contextScope && measured) measured.context_scope = contextScope;
         if (engine) await engine.usage(id, "chat", reply.usage);
         requestSignal.throwIfAborted();
+        const toolArgs = completion.args;
+        if (!toolArgs) {
+          await execution?.write("blocked", { round: turn.round, finish_reason: completion.reason,
+            reason: reply.toolCalls.length ? "incomplete_tool_response" : "missing_tool_calls" });
+          throw Error(incompleteToolMessage);
+        }
         if (!reply.toolCalls.length) {
           // Seal synchronously after the last await. Unsent candidates never enter history.
           if (input && !input.tryFinish()) {
@@ -1064,19 +1098,19 @@ export class Sessions {
         });
         diagnostics?.event("context.change", { operation: "append", source: "model_tool_calls", after: messages.at(-1) });
         // Protect the entire batch before any call can log parameters or fail.
-        if (reply.toolCalls.some((call: any) => (!allowed || (offeredNames.has(call.name) && allowed.has(call.name) &&
-            tools.entries?.get(call.name) === allowed.get(call.name))) && tools.entries?.get(call.name)?.transientResult)) turn.transient = true;
+        if (reply.toolCalls.some((call: any) => (!allowed || offeredNames.has(call.name)) &&
+            (registrations?.get(call.name)?.transientResult || (!allowed && tools.entries?.get(call.name)?.transientResult)))) turn.transient = true;
         const attachments = [];
         let superseded = false;
-        for (const call of reply.toolCalls) {
+        for (const [index, call] of reply.toolCalls.entries()) {
           const toolSignal = mediaSignals.length ? AbortSignal.any([signal, ...mediaSignals]) : signal;
           toolSignal.throwIfAborted();
-          const toolOrigin = tools.entries?.get(call.name)?.origin;
+          const toolOrigin = (registrations ?? tools.entries)?.get(call.name)?.origin;
           let result;
           superseded ||= input?.hasPending() ?? false;
           const factWrite = FACT_WRITE_TOOLS.has(call.name);
           // Also guard calls already in this batch or returned despite the narrower tool list.
-          if (superseded || (toolsAfterWriteRejection && factWrite)) {
+          if (superseded || (factWriteRejected && factWrite)) {
             result = superseded
               ? { ok: false, executed: false, reason: "user_input_appended",
                   result: "未执行：用户补充了消息，请结合补充内容重新判断是否仍需调用此工具。" }
@@ -1087,13 +1121,19 @@ export class Sessions {
             await execution?.write("tool_skipped", { round: turn.round, ...(!turn.transient && { tool_call_id: call.id }),
               tool: turn.transient && !toolOrigin ? "[未注册工具]" : call.name, reason: result.reason });
           } else try {
-            if (allowed && (!offeredNames.has(call.name) || !allowed.has(call.name) || tools.entries?.get(call.name) !== allowed.get(call.name)))
+            if (allowed && (!offeredNames.has(call.name) || !allowed.has(call.name) || changedTool(call.name)))
               throw Error("工具不在本次隔离任务允许的范围内，或已被停用/重载");
+            // A removed tool still follows the ordinary "missing tool" path,
+            // including its failed tool/called event. Never hand off to a replacement.
+            if (changedTool(call.name) && tools.entries.has(call.name))
+              throw Error("工具注册已变更，本次未执行。请勿在本轮重试此工具。");
             if (route?.describeImages) executedToolIds.add(call.id);
+            const toolSession = factWrite || call.name === "recall_memory"
+              ? { ...session, [memoryTurn]: memorySnapshot } : session;
             const runTool = () => tools.call(
               call.name,
-              JSON.parse(call.arguments),
-              mediaSignals.length ? { ...session, signal: toolSignal } : session,
+              toolArgs[index],
+              mediaSignals.length ? { ...toolSession, signal: toolSignal } : toolSession,
               call.id,
               turn,
             );
@@ -1108,9 +1148,10 @@ export class Sessions {
               tool: turn.transient && !toolOrigin ? "[未注册工具]" : call.name, error: result.result,
               ...(turn.transient ? {} : { arguments: call.arguments }) });
           }
-          if (!superseded && !result.ok && factWrite && !toolsAfterWriteRejection) {
+          if (!superseded && !result.ok && factWrite && !factWriteRejected) {
             // Keep the original scoped tools, including any plugin's completion action.
-            toolsAfterWriteRejection = toolList.filter((item: any) => !FACT_WRITE_TOOLS.has(item.function.name));
+            factWriteRejected = true;
+            activeTools = activeTools.filter((item: any) => !FACT_WRITE_TOOLS.has(item.function.name));
             for (const name of FACT_WRITE_TOOLS) offeredNames.delete(name);
             // Narrowing tools invalidates earlier Claude thinking signatures bound to the old tool list.
             stripClaudeThinkingBlocks(messages);

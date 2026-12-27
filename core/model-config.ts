@@ -6,14 +6,17 @@ import type { CacheCostBaseline } from "./cache-advice.ts";
 import type { Diagnostics } from "./diagnostics.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { timezone } from "./time.ts";
+import { managedPersonaFile, readPersonaPrompt, relocatedPersonaFile } from "./persona-config.ts";
 import { readFileSync } from "node:fs";
-import { readFile, writeFile, rename, unlink, mkdir } from "node:fs/promises";
+import { readFile, writeFile, rename, unlink, mkdir, lstat } from "node:fs/promises";
 import { join, resolve, dirname, relative, isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Logger } from "./logger.ts";
 import { proxyURL, timeoutSeconds, withModelResponse } from "./model-http.ts";
 import { normalizeProxyURL, proxyAddressError, redactProxyURL } from "./network-proxy.ts";
 import { defaultDownloadMode, normalizeDownloadSettings, type DownloadSettings } from "./download-sources.ts";
+import { defaultCallTimeoutMs, validCallTimeout, validCallTimeoutId } from "./plugin-process.ts";
+import { normalizeHibernation, hibernationFromRuntime, hibernationToRuntime, type HibernationSettings } from "./plugin-hibernation.ts";
 import type { ModelConnection } from "./model-connection.ts";
 import type { ModelPreset } from "./plugin-api.ts";
 import { modelContextMetadata } from "./model-context.ts";
@@ -402,7 +405,7 @@ function modelRecord(model: ModelDefinition) {
 }
 
 // The selected legacy provider is migrated explicitly; array order never selects a model.
-function normalize(config: any) {
+function normalize(config: any, root: string) {
   const legacy = Array.isArray(config.providers) ? config.providers : [];
   const migrating = !Array.isArray(config.models);
   const models: ModelDefinition[] = migrating
@@ -449,6 +452,14 @@ function normalize(config: any) {
     MODEL_ROLES.map((role) => [role, config.model_bindings?.[role] ?? null]),
   ) as any;
   const personas = structuredClone(config.personas ?? {});
+  const relocatedPersonas: string[] = [];
+  for (const [id, p] of Object.entries<any>(personas)) {
+    const local = relocatedPersonaFile(root, id, config.memory?.root, p.file);
+    if (local) {
+      p.file = local;
+      relocatedPersonas.push(id);
+    }
+  }
   if (migrating) {
     const selected = config.channels?.web?.persona;
     const chosen = legacyModel.get(personas[selected]?.provider) ?? null;
@@ -468,6 +479,7 @@ function normalize(config: any) {
     models,
     bindings,
     personas,
+    relocatedPersonas,
     activePersona: config.channels?.web?.persona,
     channelReasoningVisible: config.channel_reasoning_visible === true,
     openBrowserOnStart: config.web?.open_browser_on_start !== false,
@@ -547,6 +559,7 @@ type ConsoleAccessSettings = {
 
 export class ModelConfig {
   diagnostics?: Diagnostics;
+  private root: string;
   file: string;
   config: any;
   logger: Logger;
@@ -555,13 +568,35 @@ export class ModelConfig {
   queue: Promise<unknown> = Promise.resolve();
   private compatibilityRunning = false;
   constructor(root: string, config: any, logger: Logger) {
+    this.root = resolve(root);
     this.file = join(root, "config", "config.json");
     this.config = config;
     this.logger = logger;
     const raw = readFileSync(this.file, "utf8");
     this.revision = hash(raw);
-    this.source = normalize(parseConfig(raw));
+    this.source = normalize(parseConfig(raw), this.root);
     this.apply();
+  }
+  // The original launcher takes its backup from config.json, independently of the running host.
+  async migratePersonaPaths(ready: Set<string>) {
+    const ids = this.source.relocatedPersonas.filter((id: string) => ready.has(id));
+    if (!ids.length) return;
+    const expected = this.revision;
+    const raw = await readFile(this.file, "utf8");
+    if (hash(raw) !== expected) throw new ModelConfigError("迁移人格路径时配置已变化，请重新启动", 409);
+    const disk = parseConfig(raw);
+    for (const id of ids) disk.personas[id].file = this.source.personas[id].file;
+    try {
+      const config = await lstat(this.file);
+      if (!(await lstat(dirname(this.file))).isDirectory() || !config.isFile() || config.nlink !== 1) {
+        this.logger.warn("配置使用了链接，已在本次运行使用实例内人格，未自动改写配置。");
+        return;
+      }
+      await this.writeConfig(disk, expected, "自定义人格路径已改为相对路径");
+    } catch (error) {
+      if (error instanceof ModelConfigError) throw error;
+      this.logger.warn("已使用本实例的人格文件，路径未能保存。请检查配置文件权限后重启再更新本体。");
+    }
   }
   private protectKeys(providers: Array<{ api_key?: unknown }>) {
     for (const provider of providers)
@@ -587,7 +622,7 @@ export class ModelConfig {
   snapshot() {
     const raw = readFileSync(this.file, "utf8");
     if (hash(raw) !== this.revision) {
-      this.source = normalize(parseConfig(raw));
+      this.source = normalize(parseConfig(raw), this.root);
       this.revision = hash(raw);
       this.apply();
       this.logger.info("模型配置已从磁盘刷新");
@@ -738,10 +773,11 @@ export class ModelConfig {
         enabled: network.enabled === true,
         url: storedProxyURL(network.url),
         no_proxy: typeof network.no_proxy === "string" ? network.no_proxy : "",
+        direct_fallback: network.direct_fallback === true,
       },
     };
   }
-  setNetworkSettings(revision: string, settings: DownloadSettings & { enabled?: boolean; url?: string; no_proxy?: string }) {
+  setNetworkSettings(revision: string, settings: DownloadSettings & { enabled?: boolean; url?: string; no_proxy?: string; direct_fallback?: boolean }) {
     const task = this.queue.then(async () => {
       const raw = await readFile(this.file, "utf8");
       if (!revision || hash(raw) !== revision)
@@ -762,14 +798,105 @@ export class ModelConfig {
         url = old.url;
       }
       const downloads = normalizeDownloadSettings(next);
-      const known = { enabled, url, no_proxy, ...downloads };
-      if (enabled || url || no_proxy || downloads.download_mode !== defaultDownloadMode || downloads.mirror_url ||
+      // 独立开关默认关闭；旧配置没有这个键时保持原样（不回退直连），不往磁盘写多余字段。
+      const directFallback = next.direct_fallback === true;
+      const known: Record<string, unknown> = { enabled, url, no_proxy, ...downloads };
+      if (directFallback || (disk.network && Object.hasOwn(disk.network, "direct_fallback"))) known.direct_fallback = directFallback;
+      if (enabled || url || no_proxy || directFallback || downloads.download_mode !== defaultDownloadMode || downloads.mirror_url ||
           Object.keys(disk.network ?? {}).some(key => !Object.hasOwn(known, key)))
         disk.network = { ...disk.network, ...known };
       else delete disk.network;
       await this.persist(disk, revision, "网络设置已保存");
       this.config.network = disk.network;
       return this.networkSettings();
+    });
+    this.queue = task.catch(() => {});
+    return task;
+  }
+  private readRuntimeSettings() {
+    let raw: string;
+    try {
+      raw = readFileSync(this.file, "utf8");
+    } catch {
+      throw new ModelConfigError("无法读取插件运行设置，请检查配置文件和权限。", 500);
+    }
+    return { disk: parseConfig(raw), revision: hash(raw) };
+  }
+  pluginHibernationSettings() {
+    const { disk, revision } = this.readRuntimeSettings();
+    return { revision, ...hibernationFromRuntime(disk.plugin_runtime) };
+  }
+  setPluginHibernationSettings(revision: string, input: HibernationSettings) {
+    return this.changeRuntimeSettings(revision, "插件休眠设置已保存", (disk) => {
+      let settings: HibernationSettings;
+      try {
+        settings = normalizeHibernation(input);
+      } catch (error) {
+        throw new ModelConfigError((error as Error).message);
+      }
+      // 旧版严格检查 hibernation 的键：这里只写它认识的三个；单插件闲置时间与它平级存放，旧版会忽略。
+      const runtime: Record<string, unknown> = disk.plugin_runtime && typeof disk.plugin_runtime === "object" && !Array.isArray(disk.plugin_runtime)
+        ? { ...disk.plugin_runtime } : {};
+      const stored = hibernationToRuntime(settings);
+      runtime.hibernation = stored.hibernation;
+      if (stored.idleMinutesByPlugin) runtime.idleMinutesByPlugin = stored.idleMinutesByPlugin;
+      else delete runtime.idleMinutesByPlugin;
+      disk.plugin_runtime = runtime;
+    }).then(({ disk, revision }) => ({ revision, ...hibernationFromRuntime(disk.plugin_runtime) }));
+  }
+  /** 插件调用时长：全局 callTimeoutMs（重启宿主后生效）与单插件覆盖 callTimeouts（reload 该插件后生效）。 */
+  pluginRuntimeSettings() {
+    const { disk, revision } = this.readRuntimeSettings();
+    return this.runtimeSettingsFrom(disk, revision);
+  }
+  private runtimeSettingsFrom(disk: any, revision: string) {
+    const runtime = disk.plugin_runtime && typeof disk.plugin_runtime === "object" && !Array.isArray(disk.plugin_runtime)
+      ? disk.plugin_runtime : {};
+    const callTimeouts: Record<string, number> = {};
+    if (runtime.callTimeouts && typeof runtime.callTimeouts === "object" && !Array.isArray(runtime.callTimeouts))
+      for (const [id, value] of Object.entries(runtime.callTimeouts))
+        if (validCallTimeoutId(id) && validCallTimeout(value)) callTimeouts[id] = value;
+    return {
+      revision,
+      callTimeoutMs: validCallTimeout(runtime.callTimeoutMs) ? runtime.callTimeoutMs : defaultCallTimeoutMs,
+      callTimeouts,
+    };
+  }
+  setPluginRuntimeSettings(revision: string, input: { callTimeoutMs?: number; overrides?: Record<string, number | null> }) {
+    return this.changeRuntimeSettings(revision, "插件调用时长设置已保存", (disk) => {
+      const current = this.runtimeSettingsFrom(disk, revision);
+      const callTimeoutMs = input.callTimeoutMs === undefined ? current.callTimeoutMs : input.callTimeoutMs;
+      if (!validCallTimeout(callTimeoutMs)) throw new ModelConfigError("调用时长无效");
+      const callTimeouts = { ...current.callTimeouts };
+      for (const [id, value] of Object.entries(input.overrides ?? {})) {
+        if (value === null) { delete callTimeouts[id]; continue; }
+        if (!validCallTimeoutId(id) || !validCallTimeout(value)) throw new ModelConfigError("单个插件的调用时长无效：" + id);
+        callTimeouts[id] = value;
+      }
+      const stored: Record<string, unknown> = {
+        ...(disk.plugin_runtime && typeof disk.plugin_runtime === "object" && !Array.isArray(disk.plugin_runtime) ? disk.plugin_runtime : {}),
+        callTimeoutMs,
+      };
+      if (Object.keys(callTimeouts).length) stored.callTimeouts = callTimeouts; else delete stored.callTimeouts;
+      // 全是默认值且没有别的插件运行字段时，不把这段写进配置。
+      if (callTimeoutMs === defaultCallTimeoutMs && !stored.callTimeouts && Object.keys(stored).length === 1) delete disk.plugin_runtime;
+      else disk.plugin_runtime = stored;
+    }).then(({ disk, revision }) => this.runtimeSettingsFrom(disk, revision));
+  }
+  private changeRuntimeSettings(revision: string, message: string, update: (disk: any) => void) {
+    const task = this.queue.then(async () => {
+      const raw = await readFile(this.file, "utf8");
+      if (!revision || hash(raw) !== revision)
+        throw new ModelConfigError("插件运行设置已变化，请刷新后重新编辑", 409);
+      const disk = parseConfig(raw);
+      update(disk);
+      await this.persist(disk, revision, message);
+      this.config.plugin_runtime = disk.plugin_runtime;
+      return { disk, revision: this.revision };
+    }).catch((error) => {
+      if (error instanceof ModelConfigError) throw error;
+      this.logger.error("插件运行设置保存失败", { error });
+      throw new ModelConfigError("插件运行设置保存失败，请检查磁盘和配置文件权限。", 500);
     });
     this.queue = task.catch(() => {});
     return task;
@@ -794,6 +921,34 @@ export class ModelConfig {
   }
   savePersona(input: any) {
     return this.persistPersona(input);
+  }
+  /** Remove the registration only. A prompt may be shared or supplied by the user. */
+  deletePersona(input: any, beforeCommit: () => void) {
+    const { id: target, revision, configRevision, confirmed } = input ?? {};
+    const task = this.queue.then(async () => {
+      const personaId = id(target, "人格 ID");
+      if (confirmed !== true) throw new ModelConfigError("请先确认删除人格");
+      const raw = await readFile(this.file, "utf8");
+      const conflict = () => new ModelConfigError("配置或人格已更改，请重新读取后再确认删除", 409);
+      if (configRevision !== this.revision || hash(raw) !== configRevision) throw conflict();
+      const disk = parseConfig(raw);
+      if (!Object.hasOwn(disk.personas ?? {}, personaId))
+        throw new ModelConfigError("人格不存在", 404);
+      if (Object.keys(disk.personas).length <= 1)
+        throw new ModelConfigError("至少保留一个人格，请先新建并启用其他人格", 409);
+      if (disk.channels?.web?.persona === personaId)
+        throw new ModelConfigError("请先启用其他人格，再删除当前聊天人格", 409);
+      for (const channel of Object.values<any>(disk.channels ?? {})) {
+        if (channel?.persona === personaId ||
+            Object.values<any>(channel?.accounts ?? {}).some(account => account?.persona === personaId))
+          throw new ModelConfigError("仍有渠道指定了该人格，请先更换渠道的人格设置", 409);
+      }
+      if (hash(await readPersonaPrompt(this.root, this.config, personaId)) !== revision) throw conflict();
+      delete disk.personas[personaId];
+      return this.persist(disk, configRevision, "人格配置已删除", beforeCommit);
+    });
+    this.queue = task.catch(() => {});
+    return task;
   }
   /** Host-only. Pin the reviewed fields before waiting for other config writes. */
   async importPersona(
@@ -835,7 +990,11 @@ export class ModelConfig {
       disk.providers = structuredClone(this.source.providers);
       disk.models = structuredClone(this.source.models);
       disk.model_bindings = { ...this.source.bindings };
+      const storedPersonas = disk.personas;
       disk.personas = structuredClone(this.source.personas);
+      // Do not rewrite unresolved legacy entries when saving an unrelated persona.
+      for (const id of this.source.relocatedPersonas)
+        if (id !== input.id) disk.personas[id].file = storedPersonas[id].file;
       const creating = input.id === undefined;
       const personaId = creating
         ? `persona_${randomUUID().replaceAll("-", "")}`
@@ -855,33 +1014,39 @@ export class ModelConfig {
       if (input.activate)
         resolveModel(this.config, selected ?? this.source.bindings.chat);
       const previous = disk.personas?.[personaId];
-      const projectRoot = resolve(dirname(this.file), "..");
-      const file = creating
-        ? resolve(
-            projectRoot,
-            disk.memory?.root ?? "memory",
-            "personas",
-            personaId + ".md",
-          )
-        : resolve(projectRoot, previous.file);
-      const original = creating ? null : await readFile(file, "utf8");
+      const storedFile = creating
+        ? managedPersonaFile(personaId, disk.memory?.root) ??
+          resolve(this.root, disk.memory?.root ?? "memory", "personas", personaId + ".md")
+        : previous.file;
+      const file = resolve(this.root, storedFile);
+      const original = creating ? null : await readPersonaPrompt(this.root, disk, personaId);
       if (!creating && hash(original!) !== input.revision) throw conflict();
       disk.personas ??= {};
       // Avatar (PNG, ≤ 2 MiB): undefined keeps the current one, null removes it, base64 replaces it.
       const AVATAR_MAX = 2 * 1024 * 1024;
-      // All avatars written by this feature live in a dedicated managed directory,
-      // using a content-addressed file name. Never reuse an adjacent <persona>.png
-      // path: it may belong to the user and must not be overwritten or deleted.
+      // All avatars written by this feature live in a dedicated managed directory under
+      // content-addressed names; never reuse an adjacent <persona>.png path or legacy user file.
+      const projectRoot = this.root;
       const memoryRoot = resolve(projectRoot, disk.memory?.root ?? "memory");
       const avatarDir = resolve(memoryRoot, "personas", "avatars");
       const managedAvatar = (candidate: string) => {
         const rel = relative(avatarDir, candidate);
         return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
       };
-      const previousAvatarPath =
-        typeof previous?.avatar === "string" && previous.avatar
-          ? resolve(projectRoot, previous.avatar)
-          : null;
+      // Only files created by this feature are eligible for cleanup: inside avatarDir,
+      // carrying a recorded 64-hex avatarRevision, and named with that revision.
+      const managedAvatarPath = (entry: any): string | null => {
+        if (!entry || typeof entry.avatar !== "string" || !entry.avatar) return null;
+        const revision = typeof entry.avatarRevision === "string" ? entry.avatarRevision : "";
+        if (!/^[a-f0-9]{64}$/.test(revision)) return null;
+        const candidate = resolve(projectRoot, entry.avatar);
+        if (!managedAvatar(candidate)) return null;
+        return candidate.toLowerCase().endsWith(`.${revision}.png`) ? candidate : null;
+      };
+      const previousAvatarPath = typeof previous?.avatar === "string" && previous.avatar
+        ? resolve(projectRoot, previous.avatar)
+        : null;
+      const previousManagedAvatar = managedAvatarPath(previous);
       let avatarAction: "keep" | "set" | "remove" = "keep";
       let avatarBytes: Buffer | null = null;
       if (input.avatarPngBase64 !== undefined) {
@@ -897,7 +1062,7 @@ export class ModelConfig {
         } else throw new ModelConfigError("头像必须是 PNG 图片的 base64");
       }
       const nextPersona: any = {
-        ...(previous ?? { file, permission: "ask" }),
+        ...(previous ?? { file: storedFile, permission: "ask" }),
         name,
         model: selected,
       };
@@ -905,8 +1070,7 @@ export class ModelConfig {
       if (avatarAction === "set") {
         const revision = hash(avatarBytes!.toString("base64"));
         nextAvatarPath = resolve(avatarDir, `${personaId}.${revision}.png`);
-        const stored = relative(projectRoot, nextAvatarPath).replaceAll("\\", "/");
-        nextPersona.avatar = stored;
+        nextPersona.avatar = relative(projectRoot, nextAvatarPath).replaceAll("\\", "/");
         nextPersona.avatarRevision = revision;
       } else if (avatarAction === "remove") {
         delete nextPersona.avatar;
@@ -918,7 +1082,8 @@ export class ModelConfig {
       const temp = file + "." + randomUUID() + ".tmp";
       const configTemp = this.file + "." + randomUUID() + ".tmp";
       let promptWritten = false;
-      let avatarCreatedPath: string | null = null;
+      let avatarWritten = false;
+      let avatarPreviousBytes: Buffer | null = null;
       let avatarTempPath: string | null = null;
       try {
         await mkdir(dirname(file), { recursive: true });
@@ -934,23 +1099,23 @@ export class ModelConfig {
         });
         if (hash(await readFile(this.file, "utf8")) !== expected)
           throw conflict();
-        if (!creating && hash(await readFile(file, "utf8")) !== input.revision)
+        if (!creating && hash(await readPersonaPrompt(this.root, disk, personaId)) !== input.revision)
           throw conflict();
         guard?.();
         await rename(temp, file);
         promptWritten = true;
         if (avatarAction === "set" && nextAvatarPath) {
           await mkdir(avatarDir, { recursive: true });
-          // If the exact content-addressed file already exists (e.g. re-saving the
-          // same image, or the same hash as the bound avatar), reuse it as-is.
-          let exists = false;
-          try { await readFile(nextAvatarPath); exists = true; } catch { exists = false; }
-          if (!exists) {
+          let existing: Buffer | null = null;
+          try { existing = await readFile(nextAvatarPath); } catch { existing = null; }
+          // Reuse only a byte-identical file; an empty/corrupt leftover is replaced.
+          if (!existing || !existing.equals(avatarBytes!)) {
+            if (existing) avatarPreviousBytes = existing;
             avatarTempPath = nextAvatarPath + "." + randomUUID() + ".tmp";
             await writeFile(avatarTempPath, avatarBytes!, { flag: "wx", mode: 0o600 });
             await rename(avatarTempPath, nextAvatarPath);
             avatarTempPath = null;
-            avatarCreatedPath = nextAvatarPath;
+            avatarWritten = true;
           }
         }
         if (hash(await readFile(this.file, "utf8")) !== expected)
@@ -958,10 +1123,25 @@ export class ModelConfig {
         guard?.();
         await rename(configTemp, this.file);
       } catch (error) {
+        // Roll back only our own writes if publishing configuration failed.
+        if (avatarTempPath) await unlink(avatarTempPath).catch(() => {});
+        if (avatarWritten && nextAvatarPath) {
+          if (avatarPreviousBytes) {
+            const restoreTemp = nextAvatarPath + "." + randomUUID() + ".tmp";
+            try {
+              await writeFile(restoreTemp, avatarPreviousBytes, { flag: "wx", mode: 0o600 });
+              await rename(restoreTemp, nextAvatarPath);
+            } catch {
+              await unlink(restoreTemp).catch(() => {});
+            }
+          } else {
+            await unlink(nextAvatarPath).catch(() => {});
+          }
+        }
         // Roll back only our own prompt write if publishing configuration failed.
         if (
           promptWritten &&
-          hash(await readFile(file, "utf8")) === hash(input.prompt)
+          hash(await readPersonaPrompt(this.root, disk, personaId)) === hash(input.prompt)
         ) {
           if (creating) await unlink(file);
           else {
@@ -969,28 +1149,30 @@ export class ModelConfig {
             await rename(temp, file);
           }
         }
-        if (avatarTempPath) await unlink(avatarTempPath).catch(() => {});
-        // New managed avatar is created under a fresh path; remove it on failure.
-        // The previously bound avatar was never touched before a successful publish.
-        if (avatarCreatedPath && avatarCreatedPath !== previousAvatarPath)
-          await unlink(avatarCreatedPath).catch(() => {});
         throw error;
       } finally {
         await unlink(temp).catch(() => {});
         await unlink(configTemp).catch(() => {});
       }
-      // Publish succeeded: only now clean up the previous avatar, and only when it
-      // is clearly a file managed by this feature and no longer referenced.
+      // Publish succeeded: clean up the previous managed avatar only if it was created
+      // by this feature, differs from the new path, and no other persona references it.
+      // Paths are compared case-insensitively because Windows/macOS filesystems are.
       if (
         avatarAction !== "keep" &&
+        previousManagedAvatar &&
         previousAvatarPath &&
-        previousAvatarPath !== nextAvatarPath &&
-        managedAvatar(previousAvatarPath)
+        (!nextAvatarPath || previousAvatarPath.toLowerCase() !== nextAvatarPath.toLowerCase())
       ) {
-        await unlink(previousAvatarPath).catch(() => {});
+        const target = previousAvatarPath.toLowerCase();
+        const referencedByOther = Object.entries<any>(disk.personas).some(([otherId, other]) => {
+          if (otherId === personaId) return false;
+          if (!other || typeof other.avatar !== "string" || !other.avatar) return false;
+          return resolve(projectRoot, other.avatar).toLowerCase() === target;
+        });
+        if (!referencedByOther) await unlink(previousAvatarPath).catch(() => {});
       }
       this.revision = hash(content);
-      this.source = normalize(disk);
+      this.source = normalize(disk, this.root);
       this.apply();
       this.logger.info(creating ? "人格已创建" : "人格已保存", {
         persona: personaId,
@@ -1032,7 +1214,7 @@ export class ModelConfig {
     if (input.providers.length > 100 || input.models.length > 500)
       throw new ModelConfigError("提供商或模型数量过多");
     const disk = parseConfig(raw);
-    const previous = normalize(disk);
+    const previous = normalize(disk, this.root);
     const providerIds = new Set<string>();
     const providers: ProviderConfig[] = input.providers.map((p: any) => {
       const old = previous.providers.find((o) => o.id === p?.id);
@@ -1151,7 +1333,12 @@ export class ModelConfig {
     };
     return this.persist(next, expectedRevision);
   }
-  private async persist(next: any, expectedRevision: string, logMessage = "模型配置已保存") {
+  private async persist(next: any, expectedRevision: string, logMessage = "模型配置已保存", beforeCommit?: () => void) {
+    await this.writeConfig(next, expectedRevision, logMessage, beforeCommit);
+    return this.snapshot();
+  }
+  // Startup migrations must not require the editor to validate unrelated model parameters.
+  private async writeConfig(next: any, expectedRevision: string, logMessage: string, beforeCommit?: () => void) {
     const content = JSON.stringify(next, null, 2) + "\n";
     const temporary = `${this.file}.${randomUUID()}.tmp`;
     try {
@@ -1165,6 +1352,7 @@ export class ModelConfig {
           "保存期间配置已被外部修改，请刷新后重试",
           409,
         );
+      beforeCommit?.();
       await rename(temporary, this.file);
     } finally {
       await unlink(temporary).catch((e: NodeJS.ErrnoException) => {
@@ -1173,13 +1361,12 @@ export class ModelConfig {
       });
     }
     this.revision = hash(content);
-    this.source = normalize(next);
+    this.source = normalize(next, this.root);
     this.apply();
     this.logger.info(logMessage, {
       providers: this.source.providers.length,
       models: this.source.models.length,
     });
-    return this.snapshot();
   }
   private provider(providerId: string): ProviderConfig {
     const provider = this.config.providers.find(

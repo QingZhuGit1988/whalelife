@@ -76,7 +76,7 @@ peer.bind("entry", {
       facades.set(service, facade);
       return facade;
     };
-    for (const key of ["apiVersion", "logger", "signal", "config", "llm", "memory", "approval", "channels", "models", "modelPresets", "personas", "sessions"])
+    for (const key of ["apiVersion", "logger", "signal", "config", "llm", "memory", "approval", "channels", "models", "modelPresets", "marketplace", "personas", "sessions"])
       Object.defineProperty(ctx, key, { enumerable: true, get: () => serviceFacade(key, remote[key]) });
     const registerTool = (tool: any, mode: "register" | "registerTransient" | "registerMultimodal") => remote.tools[mode]({ ...tool, run: async (...args: any[]) => {
         try { return await tool.run(...args); }
@@ -161,6 +161,20 @@ peer.bind("entry", {
     if (typeof module.apply !== "function") throw Error("插件缺少 apply");
     await module.apply(Object.freeze(ctx));
     peer.flush();
+    return { hasEffects: cleanups.size > 0 };
+  },
+  // Only queried for an opt-in process after its host-side idle deadline.
+  idleCheck() {
+    if (stopping || http?.busy) return "busy";
+    if (cleanups.size) return "resident";
+    // The relay heartbeat and the HTTP watchdog use unref'ed timeouts.
+    // This is an extra guard, not proof that arbitrary private work is idle.
+    const resources = process.getActiveResourcesInfo();
+    if (resources.some(name => ["FSEventWrap", "StatWatcher", "ProcessWrap", "Worker"].includes(name)) ||
+        resources.filter(name => name === "TCPServerWrap").length > 1) return "resident";
+    return resources.some(name =>
+      ["Timeout", "Immediate", "TCPSocketWrap", "UDPSocketWrap"].includes(name))
+      ? "busy" : "ready";
   },
   async stop() {
     if (stopping) return; stopping = true;

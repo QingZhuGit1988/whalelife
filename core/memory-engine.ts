@@ -5,7 +5,7 @@
 import { readFile, mkdir, lstat } from "node:fs/promises";
 import { join, relative, resolve, dirname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { atomic, safeId, type Memory } from "./memory.ts";
+import { atomic, safeId, type EpisodeSnapshot, type Memory } from "./memory.ts";
 import { contextPolicy } from "./session-context.ts";
 import { occurrence, collectTimes, timestamp } from "./time.ts";
 import { applyCognitions, cognitionRevision, undoCognition, type CognitionMaintenance } from "./cognition.ts";
@@ -58,6 +58,7 @@ export function remainingMemoryTokens(state?: { settings: MemoryBudget; daily?: 
 }
 export type MemoryReservation = Readonly<{ id: string; day: string; reserved: number }>;
 type SearchOptions = {
+  episodes?: EpisodeSnapshot;
   manual?: boolean;
   budget?: number;
   exclude?: string[];
@@ -370,9 +371,9 @@ export class MemoryEngine {
   private async valid(id: string) {
     safeId(id);
     if (this.maintenance(id)) throw Error("记忆维护中，请稍后重试");
-    const meta = await this.memory.sessionMeta(id);
+    const { meta, carry } = await this.memory.knowledgeMeta(id);
     if (meta?.deleted) throw Error("会话已删除");
-    return meta?.context;
+    return { context: meta?.context, carry };
   }
   private async documentFile(id: string, owner: string, key: string) {
     await this.valid(id);
@@ -428,10 +429,17 @@ export class MemoryEngine {
     });
   }
   async state(id: string) {
-    const context = await this.valid(id);
+    const { context, carry } = await this.valid(id);
     const saved = await this.json(await this.file(id), undefined);
     const s = saved === undefined ? initial() : saved;
     validateMemoryState(s);
+    // A caller can recreate a named session after restoring an older snapshot.
+    // The existing index read includes its floor even before the first state write.
+    if (carry && carry.day === new Date().toISOString().slice(0, 10)) {
+      const reserved = carry.reserved[hash(id)];
+      if (Number.isSafeInteger(reserved) && reserved > (s.daily?.day === carry.day ? s.daily.reserved : 0))
+        s.daily = { day: carry.day, reserved };
+    }
     // Old releases wrote 20k even when nobody edited the limit. Never lift
     // explicit choices, including zero, or change the old summary policy.
     const settings = s.settings;
@@ -474,14 +482,16 @@ export class MemoryEngine {
       return result;
     });
   }
-  async localFacts(id: string) {
-    const s = await this.state(id);
+  private factsSnapshot(s: ReturnType<typeof initial>) {
     return {
       ...s.facts,
       chars: charCount(s.facts.text),
       max: 100,
       history: s.history,
     };
+  }
+  async localFacts(id: string) {
+    return this.factsSnapshot(await this.state(id));
   }
   async contextRevision(id: string, rows?: any[]) {
     const s = await this.state(id);
@@ -577,21 +587,25 @@ export class MemoryEngine {
   async saveLocalFacts(
     id: string,
     text: unknown,
-    revision?: string,
+    revision?: string | null,
     append = false,
     actor: "user" | "assistant" = "user",
-  ) {
+  ): ReturnType<MemoryEngine["localFacts"]> {
     if (typeof text !== "string") throw Error("事实必须是文字");
-    await this.update(id, (s) => {
-      if (revision !== undefined && revision !== s.facts.revision)
-        throw Object.assign(Error("事实已变更，请重新读取后编辑"), {
+    // Return the revision committed by this queue entry, even if a second writer
+    // is already waiting. A separate localFacts() read could adopt their revision.
+    return this.update(id, (s) => {
+      if (revision !== undefined && revision !== (s.facts.revision ?? null))
+        throw Object.assign(Error(actor === "assistant"
+          ? "独立事实在本轮对话中已变更，本次写入未执行。请保留最新内容，勿重试。"
+          : "事实已变更，请重新读取后编辑"), {
           status: 409,
         });
       const next = append && s.facts.text ? s.facts.text + "\n" + text : text;
-      if (append && s.facts.text.split("\n").includes(text)) return;
+      if (append && s.facts.text.split("\n").includes(text)) return this.factsSnapshot(s);
       if (charCount(next) > 100)
         throw Error("独立事实合计不能超过100个字符，请精简已有内容后再保存");
-      if (next === s.facts.text) return;
+      if (next === s.facts.text) return this.factsSnapshot(s);
       s.history = [
         { ...s.facts, at: new Date().toISOString() },
         ...s.history,
@@ -602,8 +616,8 @@ export class MemoryEngine {
         updated_by: actor,
         updated_at: new Date().toISOString(),
       };
+      return this.factsSnapshot(s);
     });
-    return this.localFacts(id);
   }
   private async spaceData() {
     return this.json(await this.path("shared", "spaces.json"), {
@@ -746,9 +760,10 @@ export class MemoryEngine {
       event_id: input.event_id + ":" + input.outcome,
     }, options);
   }
-  private async candidates(id: string, inspection?: MemoryInspection) {
+  private async candidates(id: string, inspection?: MemoryInspection, opts?: SearchOptions) {
+    const historyRevision = opts?.revision;
     const s = await this.state(id),
-      rows = effectiveRows(id, await this.memory.readSession(id), s);
+      rows = effectiveRows(id, await this.memory.readSession(id, Infinity, opts?.episodes), s);
     // Keep legacy experience records on disk, but do not recall the shortened
     // delivery summary again when the same communication has complete history.
     const outgoing = rows.filter(row => row.type === "message" && row.delivery_id);
@@ -781,6 +796,9 @@ export class MemoryEngine {
         continue;
       }
       if (row.type !== "message" || !row.text) continue;
+      // A legacy conversation row with no known author version cannot establish
+      // membership in a persona's history. Non-chat records keep their own scope.
+      if (historyRevision && row.persona_revision !== historyRevision) continue;
       const rid = row.id || hash(JSON.stringify(row)).slice(0, 32);
       const speaker = speakerOf(row);
       // Older channels submitted a standalone fingerprint notice as the retained text.
@@ -814,10 +832,10 @@ export class MemoryEngine {
       .filter((x) => x.kind !== "event-state" && !x.context_excluded)
       .map((x) => ({ ...x, session: id }));
   }
-  private async visible(id: string, inspectBackground = false, routes?: Map<string, ChannelDeliveryRef>) {
+  private async visible(id: string, inspectBackground = false, routes?: Map<string, ChannelDeliveryRef>, opts?: SearchOptions) {
     const inspection = inspectBackground ? { session: id, routes } : undefined;
     const s = await this.state(id),
-      items = await this.candidates(id, inspection),
+      items = await this.candidates(id, inspection, opts),
       data = await this.spaceData();
     const seen = new Set(items.map((x) => x.session + ":" + x.id));
     const sources = new Map<string, any[]>();
@@ -825,6 +843,8 @@ export class MemoryEngine {
       s.memberships.includes(x.id),
     )) {
       for (const ref of space.refs) {
+        // Local rows were already considered under this turn's history scope.
+        if (ref.session === id) continue;
         if ((await this.memory.sessionMeta(ref.session))?.deleted) continue;
         const key = ref.session + ":" + ref.record;
         if (seen.has(key)) continue;
@@ -877,7 +897,7 @@ export class MemoryEngine {
   private async searchRecords(id: string, query: string, opts: SearchOptions, inspectBackground: boolean) {
     if (typeof query !== "string" || query.length > 16000)
       throw Error("检索文字无效");
-    const s = await this.state(id), all = await this.visible(id, inspectBackground);
+    const s = await this.state(id);
     if (!opts.manual && !s.settings.enabled)
       return {
         items: [],
@@ -889,6 +909,8 @@ export class MemoryEngine {
           omitted: 0,
         },
       };
+    const all = await this.visible(id, inspectBackground, undefined, opts);
+    const excluded = new Set(opts.exclude);
     const historical =
       opts.manual || /以前|过去|当时|去年|上个月|曾经|\d{4}[-年]/.test(query);
     const candidates = all.filter(
@@ -903,7 +925,7 @@ export class MemoryEngine {
           x.shared_space ||
           (!x.persona_revision && !x.delivery_id) ||
           x.persona_revision === opts.revision) &&
-        !(opts.exclude || []).some((text) => text === x.text),
+        !excluded.has(x.text),
     );
     const { terms, scored } = this.ranked(query, candidates, s.settings.half_life_days, !!historical);
     scored.sort((a, b) => b.score - a.score);

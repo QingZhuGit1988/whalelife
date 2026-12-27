@@ -5,7 +5,7 @@
 import { api, escapeHTML as e } from "./api.js";
 import { icon } from "./icons.js";
 import { imageFileToAvatarPng, AVATAR_WIDTH, AVATAR_HEIGHT } from "./avatar-image.js";
-import { bindPersonaTransfer, markPersonaEdit } from "./persona-transfer.js";
+import { bindPersonaTransfer, checkPersonaEdits, markPersonaEdit } from "./persona-transfer.js";
 
 const DEFAULT_AVATAR = "/ui/default-avatar.png";
 
@@ -21,6 +21,7 @@ export function renderPersonas(app) {
   app.state.personaSelection = selected;
   const d = app.state.personaDrafts[selected];
   const current = c.personas.find((p) => p.id === c.activePersona);
+  const protectedPersona = selected === c.activePersona || c.personas.length <= 1;
   const models = c.models.filter(
     (m) =>
       m.type === "chat" &&
@@ -35,6 +36,7 @@ export function renderPersonas(app) {
       ? DEFAULT_AVATAR
       : d?.avatarPreview || selectedPersona?.avatar || DEFAULT_AVATAR;
   const hasAvatar = d?.avatarPngBase64 === null ? false : Boolean(d?.avatarPngBase64 || selectedPersona?.avatar);
+  const avatarBusy = d?.avatarProcessing === true;
   return `<div class="page-heading"><div><h1>人格配置</h1><p>当前聊天人格：<strong>${e(current?.name || "未指定")}</strong></p></div>
   <div class="heading-actions"><button class="btn" data-persona-transfer aria-haspopup="dialog">导入 / 导出</button><button class="btn primary" data-new-persona>${icon("plus")}新建人格</button></div></div><div class="persona-layout"><aside class="panel persona-list">${creating ? '<div class="connection-item active"><strong>新建人格 · 未保存</strong></div>' : ""}${c.personas.map((p) => `<button class="connection-item ${p.id === selected ? "active" : ""}" data-persona="${e(p.id)}"><span class="avatar${p.avatar ? "" : " default"}"><img src="${e(p.avatar || DEFAULT_AVATAR)}" alt=""></span><span><strong>${e(p.name)}</strong><small>${p.id === c.activePersona ? "当前聊天人格" : "未启用"}</small></span></button>`).join("")}</aside><section class="panel persona-editor">${
     !selected
@@ -44,10 +46,15 @@ export function renderPersonas(app) {
         : `
   <form id="persona-form"><div class="panel-header"><h2>${creating ? "新建人格" : e(d.name)}</h2><button type="button" class="btn small link" data-reload-persona>放弃修改</button></div>
   ${d.configRevision !== c.revision ? '<div class="configuration-warning">配置已有更新。请重新读取后再保存，当前输入尚未丢弃。</div>' : ""}
-  <div class="persona-avatar-row"><label class="persona-avatar-pick" title="点击更换头像"><span class="persona-avatar${avatarSrc === DEFAULT_AVATAR ? " default" : ""}"><img src="${e(avatarSrc)}" alt="人设头像"></span><input type="file" accept="image/*" data-avatar-file hidden></label><div class="persona-avatar-copy"><strong>头像</strong><p class="hint">点击头像更换图片：支持 JPG / PNG / WebP / GIF 等常见格式，会自动转成 PNG 并裁剪为 ${AVATAR_WIDTH}×${AVATAR_HEIGHT}；未设置时显示默认头像。</p><button type="button" class="btn small link" data-remove-avatar ${hasAvatar ? "" : "hidden"}>移除头像，恢复默认</button></div></div>
+  <div class="persona-avatar-row"><label class="persona-avatar-pick" title="点击更换头像"><span class="persona-avatar${avatarSrc === DEFAULT_AVATAR ? " default" : ""}"><img src="${e(avatarSrc)}" alt="人设头像"></span><input type="file" accept="image/*" data-avatar-file hidden></label><div class="persona-avatar-copy"><strong>头像</strong><p class="hint">点击头像更换图片：支持 JPG / PNG / WebP / GIF 等常见格式，会自动转成 PNG 并裁剪为 ${AVATAR_WIDTH}×${AVATAR_HEIGHT}；未设置时显示默认头像。</p>${avatarBusy ? '<p class="hint" id="persona-avatar-state" role="status">头像处理中，请稍候…</p>' : ""}<button type="button" class="btn small link" data-remove-avatar ${hasAvatar ? "" : "hidden"}>移除头像，恢复默认</button></div></div>
   <div class="persona-meta-fields"><label class="form-field"><span>人格名称</span><input name="name" required maxlength="100" placeholder="例如：写作助手" value="${e(d.name)}"></label><label class="form-field"><span>对话模型</span><select name="model"><option value="">跟随工作空间选择</option>${models.map((m) => `<option value="${e(m.id)}" ${m.id === d.model ? "selected" : ""}>${e(m.name)}</option>`).join("")}</select></label></div>
   <div class="persona-prompt-body"><label for="persona-prompt-text"><strong>人格内容</strong></label><p class="hint">具体写明身份、性格、回答方式和行为要求。这段内容会作为系统提示词发送给模型。</p><textarea id="persona-prompt-text" name="prompt" aria-label="人格内容" spellcheck="false" required placeholder="例如：你是一位严谨的写作助手。回答简洁，先给结论，再说明理由。">${e(d.prompt)}</textarea>
-  <p class="form-error" id="persona-error" role="alert"></p><div class="persona-save-row row"><span class="muted" id="persona-save-state">${d.dirty ? "有未保存的修改" : selected === c.activePersona ? "已保存 · 当前聊天正在使用" : "已保存 · 尚未指定为聊天人格"}</span><div class="row"><button class="btn" type="submit" value="save">保存</button><button class="btn primary" type="submit" value="activate">${icon("check")}保存并启用</button></div></div><p class="hint persona-help">保存：保留配置。保存并启用：同时指定给聊天，保持当前会话不变。</p>${!creating && selected === c.activePersona ? '<button type="button" class="btn small tonal" data-test-persona>开始新会话测试</button>' : ""}</div></form>`
+  <p class="form-error" id="persona-error" role="alert"></p><div class="persona-save-row row"><span class="muted" id="persona-save-state">${avatarBusy ? "头像处理中…" : d.dirty ? "有未保存的修改" : creating ? "新建人格（未填写内容）" : selected === c.activePersona ? "已保存 · 当前聊天正在使用" : "已保存 · 尚未指定为聊天人格"}</span><div class="row"><button class="btn" type="submit" value="save"${avatarBusy ? " disabled" : ""}>保存</button><button class="btn primary" type="submit" value="activate"${avatarBusy ? " disabled" : ""}>${icon("check")}保存并启用</button></div></div><p class="hint persona-help">保存：保留配置。保存并启用：同时指定给聊天，保持当前会话不变。</p>
+  ${creating ? "" : `<div class="row persona-save-row">
+    ${selected === c.activePersona ? '<button type="button" class="btn small tonal" data-test-persona>开始新会话测试</button>' : ""}
+    <div class="row">${protectedPersona ? '<small>启用其他人格后可删除</small>' : ""}
+    <button type="button" class="btn small danger" data-delete-persona${protectedPersona ? " disabled" : ""}>删除人格</button></div>
+  </div>`}</div></form>`
   }</section></div>`;
 }
 async function loadPersona(app, id) {
@@ -72,6 +79,47 @@ async function loadPersona(app, id) {
     if (app.state.page === "personas") app.render();
   }
 }
+function setSaving(form, saving) {
+  for (const control of form.elements) {
+    if (saving && control.disabled) control.dataset.keepDisabled = "true";
+    control.disabled = saving || !!control.dataset?.keepDisabled;
+    if (!saving && control.dataset) delete control.dataset.keepDisabled;
+  }
+  form.querySelector("#persona-save-state").textContent = saving ? "正在保存…" : "有未保存的修改";
+}
+
+function confirmDeletion(app, id, draft) {
+  const s = app.state;
+  const target = s.config.personas.find(p => p.id === id);
+  if (!target || id === s.config.activePersona || s.config.personas.length <= 1) return;
+  if (draft.dirty) return app.toast("请先保存或放弃该人格的修改，再删除。", true);
+  if (s.personaSaving || s.personaLoading) return app.toast("请等待人格读写完成。", true);
+  const { revision, configRevision } = draft;
+  const duplicate = s.config.personas.some(p => p.id !== id && p.name === target.name);
+  app.dialog(
+    "删除人格？",
+    `<p>确定删除「<strong>${e(target.name)}</strong>」${duplicate ? `（${e(id)}）` : ""} 吗？</p>
+     <p>删除后无法在控制台撤销。已有聊天记录、记忆和人格原文文件都会保留。</p>`,
+    async () => {
+      await checkPersonaEdits(app, id, configRevision);
+      if (s.page !== "personas" || s.personaSelection !== id || s.personaDrafts[id] !== draft ||
+          s.personaSaving || s.personaLoading || s.config.revision !== configRevision)
+        throw Error("当前人格或页面已变化，请重新确认。");
+      const config = await api("/api/persona/delete", { id, revision, configRevision, confirmed: true });
+      delete s.personaDrafts[id];
+      if (s.personaSelection === id) s.personaSelection = config.activePersona;
+      // Only this registration changed. Preserve unrelated edits and older conflicts.
+      for (const other of Object.values(s.personaDrafts))
+        if (other.configRevision === configRevision) other.configRevision = config.revision;
+      s.config = config;
+      if (s.page === "personas") app.render();
+      app.toast("已删除人格，聊天记录和记忆已保留。");
+    },
+    "确认删除",
+    true,
+  );
+}
+
 export function bindPersonas(app) {
   const root = app.content;
   bindPersonaTransfer(app);
@@ -81,7 +129,7 @@ export function bindPersonas(app) {
       model: "",
       prompt: "",
       configRevision: app.state.config.revision,
-      dirty: true,
+      dirty: false,
     };
     app.state.personaSelection = "new";
     app.render();
@@ -90,6 +138,10 @@ export function bindPersonas(app) {
     (b) =>
       (b.onclick = () => {
         app.state.personaSelection = b.dataset.persona;
+        // Switching the active persona can leave a clean cached editor at an old revision.
+        const cached = app.state.personaDrafts[b.dataset.persona];
+        if (cached && !cached.dirty && cached.configRevision !== app.state.config.revision)
+          delete app.state.personaDrafts[b.dataset.persona];
         app.render();
       }),
   );
@@ -120,31 +172,48 @@ export function bindPersonas(app) {
     return;
   }
   const form = root.querySelector("#persona-form");
+  root.querySelector("[data-delete-persona]")?.addEventListener("click", () => confirmDeletion(app, id, d));
+  // Navigation replaces the form. Only the draft being submitted stays locked.
+  if (app.state.personaSaving === d) setSaving(form, true);
   form.oninput = () => {
+    if (app.state.personaSaving === d) return;
     d.name = form.elements.name.value;
     d.model = form.elements.model.value;
     d.prompt = form.elements.prompt.value;
-    d.dirty = true;
+    d.dirty = !!(d.name.trim() || d.model || d.prompt.trim());
     markPersonaEdit(app, id);
-    form.querySelector("#persona-save-state").textContent = "有未保存的修改";
+    form.querySelector("#persona-save-state").textContent = d.dirty ? "有未保存的修改" : (app.state.personaSelection === "new" ? "新建人格（未填写内容）" : "已保存");
   };
   root.querySelector("[data-avatar-file]")?.addEventListener("change", async (event) => {
     const input = event.currentTarget;
     const file = input.files && input.files[0];
     if (!file) return;
+    // 以最后一次选图/移除操作为准：每次操作递增令牌，迟到的读取结果直接丢弃。
+    const token = (d.avatarToken || 0) + 1;
+    d.avatarToken = token;
+    d.avatarProcessing = true;
+    app.render();
     try {
       const avatar = await imageFileToAvatarPng(file);
+      if (d.avatarToken !== token || app.state.personaDrafts[id] !== d) return;
       d.avatarPngBase64 = avatar.base64;
       d.avatarPreview = avatar.dataUrl;
+      d.avatarProcessing = false;
       d.dirty = true;
       markPersonaEdit(app, id);
       app.render();
     } catch (error) {
+      if (d.avatarToken !== token || app.state.personaDrafts[id] !== d) return;
+      d.avatarProcessing = false;
+      // 失败时保留选图前的头像、文字草稿与未保存状态，不额外标记修改。
+      if (app.state.page === "personas" && app.state.personaSelection === id) app.render();
       app.toast(error.message || "读取图片失败", true);
-      input.value = "";
     }
   });
   root.querySelector("[data-remove-avatar]")?.addEventListener("click", () => {
+    // 让仍在读取的旧选图结果失效；移除是用户最后一次操作。
+    d.avatarToken = (d.avatarToken || 0) + 1;
+    d.avatarProcessing = false;
     d.avatarPngBase64 = null;
     delete d.avatarPreview;
     d.dirty = true;
@@ -156,6 +225,10 @@ export function bindPersonas(app) {
     if (app.state.personaSaving) return;
     const activate = event.submitter?.value === "activate";
     const errorBox = form.querySelector("#persona-error");
+    if (d.avatarProcessing) {
+      errorBox.textContent = "头像正在处理中，请稍候再保存。";
+      return;
+    }
     if (activate && app.state.chatBusy) {
       errorBox.textContent = "请等待当前回复结束后切换人格。";
       return;
@@ -170,32 +243,61 @@ export function bindPersonas(app) {
       activate,
       ...(d.avatarPngBase64 !== undefined ? { avatarPngBase64: d.avatarPngBase64 } : {}),
     };
-    app.state.personaSaving = true;
-    const controls = [...form.elements];
-    controls.forEach((el) => (el.disabled = true));
+    const submittedConfig = app.state.config;
+    app.state.personaSaving = d;
+    errorBox.textContent = "";
+    setSaving(form, true);
+    let result;
     try {
-      const result = await api("/api/persona/config", payload);
-      app.state.config = result.config;
-      app.state.personaDrafts[result.persona.id] = {
+      result = await api("/api/persona/config", payload);
+    } catch (error) {
+      const current = app.state.personaSelection === id && app.state.personaDrafts[id] === d
+        ? app.content.querySelector("#persona-form") : null;
+      if (current) {
+        setSaving(current, false);
+        current.querySelector("#persona-error").textContent = error.message;
+      } else app.toast(error.message, true);
+      return;
+    } finally {
+      app.state.personaSaving = false;
+    }
+    // A refresh can observe A → B → A with the original revision hash.
+    // Never replace a snapshot read during the save with its delayed receipt.
+    if (app.state.config === submittedConfig) app.state.config = result.config;
+    const savedId = result.persona.id;
+    const editor = app.state.personaDrafts[savedId];
+    if (!editor || editor === d) {
+      app.state.personaDrafts[savedId] = {
         ...result.persona,
         model: result.persona.model || "",
         configRevision: result.config.revision,
         dirty: false,
       };
-      if (id === "new") delete app.state.personaDrafts.new;
-      app.state.personaSelection = result.persona.id;
+    }
+    if (id === "new" && app.state.personaDrafts.new === d) {
+      delete app.state.personaDrafts.new;
+      if (app.state.personaSelection === id) app.state.personaSelection = savedId;
+    }
+    // A status refresh failure cannot undo a completed create or make it retryable.
+    try {
       await app.refreshStatus();
-      app.render();
-      app.toast(
-        activate
-          ? `已启用「${result.persona.name}」，继续使用当前会话`
-          : "人格已保存",
-      );
-    } catch (error) {
-      errorBox.textContent = error.message;
+      const current = app.state.config;
+      const active = app.state.status?.persona;
+      // A concurrent refresh may also have read *before* the write. Resolve
+      // conflicting snapshots with a read, unless a newer one arrives meanwhile.
+      if (current.revision !== result.config.revision || (active && active !== current.activePersona)) {
+        const latest = await api("/api/model-config");
+        if (app.state.config === current) app.state.config = latest;
+      }
+      const config = app.state.config;
+      const confirmed = config.personas.find(p => p.id === config.activePersona);
+      if (!activate || !confirmed) app.toast("人格已保存");
+      else if (confirmed.id === savedId) app.toast(`已启用「${confirmed.name}」，继续使用当前会话`);
+      else app.toast(`人格已保存，当前聊天人格为「${confirmed.name}」`);
+    } catch {
+      app.toast("人格已保存，刷新状态失败，请勿重复提交。", true);
     } finally {
-      app.state.personaSaving = false;
-      controls.forEach((el) => (el.disabled = false));
+      if (app.state.page === "personas" || activate) app.render();
     }
   };
   root.querySelector("[data-test-persona]")?.addEventListener("click", async () => {

@@ -44,6 +44,12 @@ function openPage(storage = new Map<string, string>(), options: { failWrites?: b
   const history: HistoryRow[] = [];
   const App = vm.runInNewContext(source + "\nConsoleApp", {
     pages: {},
+    // 由测试控制读取何时结束。下方的坏图没有可用的解码器。
+    FileReader: class {
+      result = "data:image/png;base64,AA==";
+      onload!: () => void;
+      readAsDataURL(file: { ready: Promise<void> }) { void file.ready.then(() => this.onload()); }
+    },
     document: {
       getElementById: (id: string) => nodes.get(id) ?? null,
       querySelectorAll: () => [],
@@ -156,6 +162,122 @@ const pageOf = (items: unknown[], start: number, total = 41) => ({
   items, start, end: start + items.length, total, hasMore: start > 0,
   positions: items.map((_, i) => start + i),
 });
+
+test("自动同步时保留原会话的未发图片，移除后才能跟随另一窗口", async () => {
+  const storage = new Map<string, string>();
+  const { app, sent } = openPage(storage, {
+    page: url => url === "/api/session/current" ? { id: "B" } : pageOf([], 0, 0),
+  });
+  const notices: string[] = [];
+  app.toast = (message: string) => notices.push(message);
+  app.sessionReady = true;
+  app.state.pendingImages.push(image);
+  await app.syncSession();
+  await app.reconcileSession();
+  assert.equal(app.state.session, "A");
+  assert.equal(app.composerImages()[0], image);
+  assert.equal(app.sessionFollowPaused, true);
+  assert.match(notices.at(-1)!, /未发图片/);
+  app.sendMessage();
+  assert.equal(sent.length, 0);
+  assert.equal(storage.size, 0);
+  app.state.pendingImages.pop();
+  await app.reconcileSession();
+  assert.equal(app.state.session, "B");
+  assert.equal(app.sessionFollowPaused, false);
+  assert.equal(app.composerImages().length, 0);
+  assert.equal(sent.length, 0);
+});
+
+function unreadableImage() {
+  let finish!: () => void;
+  const ready = new Promise<void>(resolve => { finish = resolve; });
+  return { file: { type: "image/png", size: 1, ready }, finish };
+}
+
+test("最后一张坏图解码结束才恢复跟随，文字留在原会话且不自动发送", async () => {
+  let checks = 0;
+  const { app, sent } = openPage(new Map(), {
+    page: url => url === "/api/session/current" ? (checks++, { id: "B" }) : pageOf([], 0, 0),
+  });
+  app.state.chatDraft = "仅属于甲";
+  const first = unreadableImage(), last = unreadableImage();
+  const one = app.addImages([first.file]);
+  const two = app.addImages([last.file]);
+  await app.syncSession({ id: "B" }, { adopt: true });
+  assert.equal(app.sessionFollowPaused, true);
+  first.finish();
+  await one;
+  assert.equal(checks, 0);
+  assert.equal(app.sessionFollowPaused, true);
+  last.finish();
+  await two;
+  assert.equal(checks, 1);
+  assert.equal(app.sessionFollowPaused, false);
+  assert.equal(app.state.session, "B");
+  assert.equal(app.state.chatDraft, "");
+  assert.equal(app.chatDrafts.get("A"), "仅属于甲");
+  assert.equal(sent.length, 0);
+});
+
+test("坏图解码结束时仍有有效图片，继续暂停跟随并保留切版确认", async () => {
+  let checks = 0;
+  const { app, sent } = openPage(new Map(), { page: url => {
+    if (url === "/api/session/current") checks++;
+    return pageOf([], 0, 0);
+  } });
+  app.state.pendingImages.push(image);
+  const bad = unreadableImage();
+  const decoding = app.addImages([bad.file]);
+  await app.syncSession({ id: "B" }, { adopt: true });
+  bad.finish();
+  await decoding;
+  assert.equal(checks, 0);
+  assert.equal(app.state.session, "A");
+  assert.equal(app.sessionFollowPaused, true);
+  assert.equal(app.composerImages()[0], image);
+  assert.equal(app.hasUnsentComposer(), true);
+  assert.equal(sent.length, 0);
+});
+
+test("手动换会话后才结束的旧图片读取不能解除新会话的暂停", async () => {
+  let checks = 0;
+  const { app } = openPage(new Map(), { page: url => {
+    if (url === "/api/session/current") checks++;
+    return pageOf([], 0, 0);
+  } });
+  const bad = unreadableImage();
+  const decoding = app.addImages([bad.file]);
+  await app.syncSession({ id: "B" }, { adopt: true });
+  assert.equal(app.sessionFollowPaused, true);
+  app.state.session = "C";
+  app.state.pendingImages = [];
+  bad.finish();
+  await decoding;
+  assert.equal(checks, 0);
+  assert.equal(app.state.session, "C");
+  assert.equal(app.sessionFollowPaused, true);
+});
+
+test("跟随请求在途时开始解码也暂停切换，原会话恢复后可以继续", async () => {
+  let current = "B";
+  const { app, sent } = openPage(new Map(), {
+    page: url => url === "/api/session/current" ? { id: current } : pageOf([], 0, 0),
+  });
+  const syncing = app.syncSession({ id: "B" }, { adopt: true });
+  app.state.decodingBySession.A = 1;
+  await syncing;
+  assert.equal(app.state.session, "A");
+  assert.equal(app.sessionFollowPaused, true);
+  app.state.pendingImages.push(image);
+  delete app.state.decodingBySession.A;
+  current = "A";
+  await app.reconcileSession();
+  assert.equal(app.sessionFollowPaused, false);
+  assert.equal(app.composerImages()[0], image);
+  assert.equal(sent.length, 0);
+});
+
 const latest = (start = 1) => pageOf(Array.from({ length: 40 }, (_, i) => ({
   ...delivered, id: "recent" + i, external_message_id: "web_recent" + i,
 })), start, start + 40);

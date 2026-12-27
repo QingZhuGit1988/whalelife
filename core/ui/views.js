@@ -19,6 +19,9 @@ import { bindHostUpdate, hostUpdateContent } from "./host-updates.js";
 import { bindConsoleAccess, consoleAccessContent, refreshConsoleAccess, setStartupControlsBusy } from "./console-access.js";
 import { bindNetworkSettings, networkSettingsContent } from "./network-settings.js";
 import { bindPluginUpdateCheck, checkPluginsButton, checkPluginsStatus } from "./plugin-updates.js";
+import { bindMarketplace, marketplaceButton } from "./marketplace.js";
+import { bindPluginTimeouts, pluginTimeoutsButton } from "./plugin-timeouts.js";
+import { bindPluginHibernation, pluginHibernationButton } from "./plugin-hibernation.js";
 import { personaAvatarMarkup } from "./rich.js";
 
 const typeIcon = (type) =>
@@ -155,12 +158,30 @@ function personaRoutingText(config, personaId) {
   return `「${persona.name}」未设置专用模型，将使用左侧选择的工作空间对话模型。人格专用模型一旦设置，会优先于工作空间选择。`;
 }
 
+function bindingSessionOptions(app) {
+  const sessions = app.state.sessions?.length ? app.state.sessions : app.state.session ? [{ id: app.state.session, name: sessionName(app.state) }] : [];
+  return sessions.map(item => `<option value="${e(item.id)}" ${item.id === app.state.session ? "selected" : ""}>${e(item.name || item.id)}${item.id === app.state.session ? "（正在使用）" : ""}</option>`).join("");
+}
+
+// 解码结束后可能已在编辑模型或人格，只刷新会话信息，保留用户另选但尚未应用的选项。
+export function refreshBindingSession(app) {
+  const select = document.querySelector("#active-session");
+  if (!select) return;
+  const picked = select.selectedOptions[0];
+  const current = document.querySelector("#binding-current-session");
+  current.querySelector("strong").textContent = sessionName(app.state);
+  current.querySelector("small").textContent = app.state.session;
+  select.innerHTML = bindingSessionOptions(app);
+  if (picked && !picked.defaultSelected) select.value = picked.value;
+  document.querySelector("#apply-session").disabled = app.state.chatBusy || !select.value || select.value === app.state.session;
+  document.querySelector("#session-switch-error").textContent = "";
+}
+
 export function renderBindings(app) {
   const time = app.state.status?.clock;
   const timeSettings = `<div class="binding-field"><div class="binding-label"><h3>时间与日期</h3></div><p class="hint">主干当前时间（读取时）：${time ? e(`${time.local} ${time.weekday}`) : "刷新后查看"}</p></div>`;
   const c = app.state.config;
-  const sessions = app.state.sessions?.length ? app.state.sessions : app.state.session ? [{ id: app.state.session, name: sessionName(app.state) }] : [];
-  const sessionSettings = `<section class="panel panel-body" style="margin-bottom:22px"><h2>当前会话</h2><p>正在使用：<strong>${e(sessionName(app.state))}</strong> <small>${e(app.state.session)}</small></p><div class="row context-session-select"><label for="active-session">切换到</label><select id="active-session" ${app.state.chatBusy ? "disabled" : ""}>${sessions.map(item => `<option value="${e(item.id)}" ${item.id === app.state.session ? "selected" : ""}>${e(item.name || item.id)}${item.id === app.state.session ? "（正在使用）" : ""}</option>`).join("")}</select><button id="apply-session" class="btn primary small" type="button" disabled>切换会话</button><button id="new-session" class="btn small" type="button" ${app.state.chatBusy ? "disabled" : ""}>${icon("plus")}新建并使用</button></div><p class="hint">选好后点击“切换会话”才生效。网页和跟随当前会话的插件共用此选择，正在处理的请求仍留在原会话。浏览记忆档案不会切换这里。</p><p id="session-switch-error" class="form-error" role="alert"></p></section>`;
+  const sessionSettings = `<section class="panel panel-body" style="margin-bottom:22px"><h2>当前会话</h2><p id="binding-current-session">正在使用：<strong>${e(sessionName(app.state))}</strong> <small>${e(app.state.session)}</small></p><div class="row context-session-select"><label for="active-session">切换到</label><select id="active-session" ${app.state.chatBusy ? "disabled" : ""}>${bindingSessionOptions(app)}</select><button id="apply-session" class="btn primary small" type="button" disabled>切换会话</button><button id="new-session" class="btn small" type="button" ${app.state.chatBusy ? "disabled" : ""}>${icon("plus")}新建并使用</button></div><p class="hint">选好后点击“切换会话”才生效。网页和跟随当前会话的插件共用此选择，正在处理的请求仍留在原会话。浏览记忆档案不会切换这里。</p><p id="session-switch-error" class="form-error" role="alert"></p></section>`;
   const activePersona = c.activePersona || app.state.status?.persona || "";
   const personaSettings = `<label class="form-field"><span>当前聊天人格</span><select id="active-persona" name="activePersona" required ${app.state.chatBusy || !c.personas.length ? "disabled" : ""}>${!activePersona ? '<option value="">请选择人格</option>' : ""}${c.personas.map((p) => `<option value="${e(p.id)}" ${p.id === activePersona ? "selected" : ""}>${e(p.name)}</option>`).join("")}</select></label><p id="active-persona-routing" class="hint" style="margin-top:16px">${e(personaRoutingText(c, activePersona))}</p><p class="hint" style="margin-top:12px">与模型选择一起保存后生效。切换人格保持当前会话和聊天记录；请等待当前回复结束后切换。</p><a href="#personas" class="btn tonal" style="margin-top:18px">编辑人格 ${icon("arrow")}</a>`;
   const options = (type, selected, inherit = false) =>
@@ -185,7 +206,18 @@ export function renderBindings(app) {
     <label class="checkbox-label"><input type="checkbox" id="channel-reasoning" aria-describedby="channel-reasoning-hint" ${c.channelReasoningVisible === true ? "checked" : ""}>向聊天渠道显示思考过程</label>
     <p class="hint" id="channel-reasoning-hint">开启后，支持此功能的渠道可以把模型返回的思考过程发给聊天对象。此开关立即保存，网页对话始终可以展开查看。</p>
     <p class="form-error" id="channel-reasoning-error" role="alert"></p></section>`;
-  return `<div class="page-heading"><div><div class="eyebrow">MODEL ROUTING</div><h1>使用配置</h1><p>明确选择每种能力使用的模型。未配置的用途保持关闭。</p></div><div class="heading-actions"><button type="submit" form="bindings-form" class="btn primary" id="save-bindings">${icon("check")}保存配置</button></div></div><div class="info-banner">${icon("info")}选择已启用的模型，保存后从下一次请求开始生效。</div>${sessionSettings}<form id="bindings-form"><div class="bindings-grid"><section class="panel"><div class="panel-header"><h2>工作空间模型</h2><a href="#models" class="btn small link">管理模型 ${icon("arrow")}</a></div><div class="panel-body">${field("chat", "用于鲸鲸的日常对话和会话摘要。")}${field("embedding", "供插件使用的向量模型。当前支持配置与接口测试；检索由插件实现。")}${field("rerank", "供重排序插件使用的模型选择，可留空。")}<details style="margin-top:20px"><summary class="muted">更多模型用途</summary><div style="margin-top:20px">${field("image", "图像生成服务的模型选择。")}${field("stt", "语音识别服务的模型选择。")}${field("tts", "语音合成服务的模型选择。")}<p class="hint" style="margin-top:16px">这里保存模型选择，图像、语音与重排序的具体调用由对应插件实现。</p></div></details></div></section><section class="panel"><div class="panel-header"><h2>人格配置</h2></div><div class="panel-body">${personaSettings}${timeSettings}</div></section></div><p id="bindings-error" class="form-error" role="alert"></p></form>${channelSetting}`;
+  return `<div class="page-heading"><div><div class="eyebrow">MODEL ROUTING</div><h1>使用配置</h1><p>明确选择每种能力使用的模型。未配置的用途保持关闭。</p></div><div class="heading-actions"><button type="submit" form="bindings-form" class="btn primary" id="save-bindings">${icon("check")}保存配置</button></div></div><div class="info-banner">${icon("info")}选择已启用的模型，保存后从下一次请求开始生效。</div>${sessionSettings}<form id="bindings-form"><div class="bindings-grid"><section class="panel"><div class="panel-header"><h2>工作空间模型</h2><a href="#models" class="btn small link">管理模型 ${icon("arrow")}</a></div><div class="panel-body">${field("chat", "用于鲸鲸的日常对话和会话摘要。")}${field("embedding", "供插件使用的向量模型。当前支持配置与接口测试；检索由插件实现。")}${field("rerank", "供重排序插件使用的模型选择，可留空。")}<details style="margin-top:20px"><summary class="muted">更多模型用途</summary><div style="margin-top:20px">${field("image", "图像生成服务的模型选择。")}${field("stt", "语音识别服务的模型选择。")}${field("tts", "语音合成服务的模型选择。")}<p class="hint" style="margin-top:16px">这里保存模型选择，图像、语音与重排序的具体调用由对应插件实现。</p></div></details></div></section>
+    <div class="bindings-side">
+      <section class="panel"><div class="panel-header"><h2>人格配置</h2></div><div class="panel-body">${personaSettings}${timeSettings}</div></section>
+      <section class="panel">
+        <div class="panel-header"><h2>控制台界面</h2><span class="badge">Beta</span></div>
+        <div class="panel-body console-preference">
+          <p>社区贡献的 Vue 新版支持深色模式。两版共用本地数据，切换后此浏览器会记住你的选择。</p>
+          <a id="switch-new-console" class="btn" href="/new">体验新版控制台 ${icon("arrow")}</a>
+        </div>
+      </section>
+    </div>
+  </div><p id="bindings-error" class="form-error" role="alert"></p></form>${channelSetting}`;
 }
 export function bindBindings(app) {
   app.bindingsDirty = false;
@@ -211,9 +243,17 @@ export function bindBindings(app) {
   const sessionSelect = document.querySelector("#active-session");
   const applySession = document.querySelector("#apply-session");
   if (sessionSelect && applySession) {
+    if (app.sessionFollowPaused) {
+      // 原会话若已删除，不要默认选中列表中的另一个会话。
+      sessionSelect.value = app.state.session;
+      document.querySelector("#session-switch-error").textContent = sessionSelect.value
+        ? "有未发图片，当前窗口仍停在原会话。点击「切换会话」切回原会话后即可继续发送。"
+        : "原会话已不在列表中。请先处理未发图片，再选择其他会话。";
+      applySession.disabled = app.state.chatBusy || !sessionSelect.value;
+    }
     sessionSelect.onchange = () => {
       app.bindingsDirty = true;
-      applySession.disabled = app.state.chatBusy || !sessionSelect.value || sessionSelect.value === app.state.session;
+      applySession.disabled = app.state.chatBusy || !sessionSelect.value || (sessionSelect.value === app.state.session && !app.sessionFollowPaused);
     };
     applySession.onclick = async () => {
       if (applySession.disabled) return;
@@ -226,6 +266,13 @@ export function bindBindings(app) {
     document.querySelector("#new-session").onclick = () => app.newSession();
   }
   const form = document.querySelector("#bindings-form");
+  const switchLink = form.querySelector("#switch-new-console");
+  if (switchLink) switchLink.onclick = (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (app.hasUnsentComposer()) app.confirmSwitchConsole();
+    else app.openNewConsole();
+  };
   form.oninput = () => { app.bindingsDirty = true; };
   const select = form.querySelector("#active-persona");
   select.onchange = () => {
@@ -267,10 +314,12 @@ export function renderPlugins(app) {
   const cards = visiblePluginCards(app.state.status);
   return `<header class="page-heading plugin-hub-heading">
     <div><h1>插件管理</h1><p>${plugins.length} 个扩展插件${cards.length !== plugins.length ? ` · ${cards.length} 个入口` : ""}</p></div>
-    <div class="plugin-heading-actions">${checkPluginsButton(app.state)}
+    <div class="plugin-heading-actions">${pluginHibernationButton()}${pluginTimeoutsButton()}${marketplaceButton()}${checkPluginsButton(app.state)}
       <a class="btn primary store-launch" href="#market" aria-haspopup="dialog" aria-controls="store-drawer">${icon("cube")}插件商店</a></div>
   </header>
+  <section id="marketplace-panel" class="panel" aria-label="AI 商店权限" hidden></section>
   <section id="installed-plugins" aria-label="已安装插件">
+    <div data-package-progress hidden></div>
     ${checkPluginsStatus(app.state)}
     <div data-official-read-status role="status"></div>
     <div class="plugin-grid">${cards.map(p => pluginCard(app.state.status, p, app.state)).join("")}</div>${plugins.length ? "" : '<div class="panel empty">尚未安装扩展插件</div>'}
@@ -282,8 +331,11 @@ export function renderPlugins(app) {
   </footer>`;
 }
 export function bindPlugins(app) {
+  bindMarketplace(app);
   bindPluginActions(app);
   bindPluginUpdateCheck(app, app.content);
+  bindPluginTimeouts(app);
+  bindPluginHibernation(app);
   bindManagementIcons(app);
 }
 
@@ -298,7 +350,7 @@ export function bindChat(app) {
   app.renderMessages();
   const input = document.querySelector("#chat-input");
   input.value = app.state.chatDraft || "";
-  input.oninput = () => (app.state.chatDraft = input.value);
+  input.oninput = () => app.editChatDraft(input.value);
   app.bindImageComposer();
   input.onkeydown = (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {

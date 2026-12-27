@@ -17,6 +17,7 @@ import { basename, join, dirname, relative, resolve, sep, parse } from "node:pat
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { outgoingMessage } from "./channel-history.ts";
+import { ChannelReceipts, type ReceiptSelection } from "./channel-receipts.ts";
 import { captureAtomicWriteFailure, storageErrorCode, storageFailureDetails } from "./storage-errors.ts";
 import type { Logger } from "./logger.ts";
 import { directoryIdentity, renameDirectory } from "./instance-directory.ts";
@@ -30,6 +31,8 @@ export const safeId = (id: string) => {
 export type SessionIndex = {
   version?: number;
   sessions: Record<string, any>;
+  // Only sessions absent from a restored snapshot need a separate daily floor.
+  diary_carry?: { day: string; reserved: Record<string, number> };
   [key: string]: any;
 };
 export function parseSessionIndex(raw: string): SessionIndex {
@@ -192,12 +195,36 @@ async function regularTree(folder: string): Promise<string[]> {
   }
   return result;
 }
-type DeliveryLines = { receipt?: number; message?: number };
+type DeliveryLines = { receipt?: number; confirmedOnly?: boolean; message?: number };
+// Shared only by history selection and recall within one request, never across turns.
+export type EpisodeSnapshot = Map<string, { version: string; rows: any[] }>;
 type EpisodeIndex = {
   size: number; ino: number; dev: number; mtimeMs: number; ctimeMs: number; terminated: boolean;
   lines: number; marks: number[]; deliveries: Map<string, DeliveryLines>;
 };
 const markInterval = 256;
+
+// Most appends follow a complete line. Only a missing newline needs the existing
+// full-file check to distinguish an intact last record from an interrupted write.
+async function unfinishedEpisode(file: string) {
+  let handle;
+  try {
+    handle = await open(file, "r");
+  } catch (error: any) {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  }
+  try {
+    const { size } = await handle.stat();
+    if (!size) return "";
+    const last = Buffer.alloc(1);
+    const { bytesRead } = await handle.read(last, 0, 1, size - 1);
+    if (bytesRead !== 1) throw Error("读取期间记忆文件发生变化");
+    if (last[0] === 10) return "";
+    // The positional read above leaves the file position at zero.
+    return await handle.readFile("utf8");
+  } finally { await handle.close(); }
+}
 
 // Byte offsets refer to physical lines, including blanks. Decode only complete UTF-8 records.
 async function* episodeLines(file: string, start: number, end: number) {
@@ -230,9 +257,45 @@ export class Memory {
   logger: Logger;
   queue: Promise<any> = Promise.resolve();
   onChange?: (name: string, payload: any) => void;
+  private readonly pendingNotifications = new Map<string, { ready: boolean; events: (() => void)[] }[]>();
   notify(name: string, payload: any) {
+    this.afterDelivery(payload?.session, () => this.publish(name, payload));
+  }
+  private afterDelivery(session: string, notify: () => void) {
+    const pending = this.pendingNotifications.get(session)?.at(-1);
+    if (pending) pending.events.push(notify);
+    else notify();
+  }
+  private publish(name: string, payload: any) {
     try { this.onChange?.(name, payload); }
-    catch (error) { this.logger.warn("记忆通知失败", { error }); }
+    catch (error) {
+      try { this.logger.warn("记忆通知失败", { error }); }
+      catch { /* A broken logger must not suppress later committed notifications. */ }
+    }
+  }
+  // Reserve the position only when the first append commits inside serial().
+  // Two channel instances sharing this memory can finish in reverse order.
+  deliveryNotifications(session: string) {
+    const group = { ready: false, events: [] as (() => void)[] };
+    return {
+      prepend: (notify: () => void) => {
+        if (!group.events.length) {
+          const pending = this.pendingNotifications.get(session) ?? [];
+          pending.push(group);
+          this.pendingNotifications.set(session, pending);
+        }
+        group.events.unshift(notify);
+      },
+      flush: () => {
+        group.ready = true;
+        const pending = this.pendingNotifications.get(session);
+        if (!pending) return;
+        while (pending[0]?.ready) {
+          for (const notify of pending.shift()!.events) notify();
+        }
+        if (!pending.length) this.pendingNotifications.delete(session);
+      },
+    };
   }
   constructor(root: string, logger: Logger) {
     this.root = root;
@@ -277,6 +340,7 @@ export class Memory {
   }
   async init() {
     await recoverInterruptedRestore(resolve(this.root), this.logger);
+    if (!(await exists(join(this.root, "index.json")))) await this.guardMissingIndex();
     for (const dir of ["sessions", "summaries", "personas"])
       await directory(join(this.root, dir));
     try {
@@ -439,7 +503,7 @@ export class Memory {
       this.logger.info("旧记忆迁移完成", { sessions: legacy.length, backup });
     }
     index.version = 2;
-    await atomic(join(this.root, "index.json"), JSON.stringify(index, null, 2));
+    await new ChannelReceipts(this.root, index, true).commit(atomic, this.logger);
   }
   serial<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.queue.then(fn);
@@ -452,19 +516,30 @@ export class Memory {
     });
     return next;
   }
+  private async guardMissingIndex() {
+    if (await exists(join(this.root, "channel-receipts")))
+      throw Error("发现渠道回执目录但缺少 index.json，已停止创建空索引以防重复投递，请核对完整记忆备份");
+  }
   private async sessionIndex(): Promise<SessionIndex> {
     try {
       return parseSessionIndex(
         await readFile(join(this.root, "index.json"), "utf8"),
       );
     } catch (error: any) {
-      if (error.code === "ENOENT") return { version: 1, sessions: {} };
+      if (error.code === "ENOENT") {
+        await this.guardMissingIndex();
+        return { version: 1, sessions: {} };
+      }
       throw error;
     }
   }
   // Atomic index replacement makes this a snapshot read, so callers holding serial can use it too.
   async sessionMeta(id: string) {
     return indexSessionMeta(await this.sessionIndex(), safeId(id));
+  }
+  async knowledgeMeta(id: string) {
+    const index = await this.sessionIndex();
+    return { meta: indexSessionMeta(index, safeId(id)), carry: index.diary_carry };
   }
   // Includes deletion tombstones so channel bindings cannot silently resurrect them.
   async listSessionMeta() {
@@ -515,13 +590,15 @@ export class Memory {
   channelRoute<T>(
     key: string,
     update: (route: any, sessions: Record<string, any>) => Promise<{ route?: any; result: T }>,
+    selection?: ReceiptSelection,
   ): Promise<T> {
     if (!/^[a-f0-9]{64}$/.test(key)) throw Error("渠道绑定键无效");
     return this.serial(async () => {
       const index = await this.sessionIndex();
       if (index.channel_routes !== undefined && (!index.channel_routes || typeof index.channel_routes !== "object" || Array.isArray(index.channel_routes)))
         throw Error("渠道回执索引损坏，请检查记忆备份");
-      const changed = await update(index.channel_routes?.[key], index.sessions);
+      const receipts = new ChannelReceipts(this.root, index);
+      const changed = await update(await receipts.route(key, selection), index.sessions);
       if (changed.route === undefined) return changed.result;
       const route = changed.route, id = safeId(route.sessionId);
       const binding = { channel: route.channel, account: route.account, peer: route.peer, owner: route.owner };
@@ -541,9 +618,8 @@ export class Memory {
         mirrors.add(id);
       }
       for (const sessionId of mirrors) await directory(this.sessionDir(sessionId));
-      index.channel_routes = { ...index.channel_routes, [key]: route };
-      // One rename commits the route, both binding ends and all deduplication receipts.
-      await atomic(join(this.root, "index.json"), JSON.stringify(index, null, 2));
+      await receipts.update(key, route);
+      await receipts.commit(atomic, this.logger);
       for (const sessionId of mirrors) {
         try {
           await atomic(join(this.sessionDir(sessionId), "session.json"), JSON.stringify(index.sessions[sessionId], null, 2));
@@ -602,12 +678,22 @@ export class Memory {
       return "已记下：" + text;
     });
   }
-  async readSession(id: string, limit = Infinity) {
+  async readSession(id: string, limit = Infinity, snapshot?: EpisodeSnapshot) {
     const result: any[] = [];
     for (const file of await this.episodePaths(id)) {
-      const info = await lstat(file);
-      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1)
+      const info = await lstat(file, { bigint: true });
+      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n)
         throw Error("记忆文件不能为链接");
+      // Re-enumerate and check each file again. In particular the current
+      // month's file can contain new messages since we selected the history.
+      const version = snapshot && info.ino
+        ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":") : undefined;
+      const previous = snapshot?.get(file);
+      if (previous && previous.version === version) {
+        for (const row of previous.rows) result.push(row);
+        continue;
+      }
+      const start = result.length;
       const lines = (await readFile(file, "utf8")).split("\n");
       for (let i = 0; i < lines.length; i++) {
         if (!lines[i].trim()) continue;
@@ -618,6 +704,8 @@ export class Memory {
           this.logger.warn("忽略 JSONL 最后半行", { file });
         }
       }
+      if (snapshot && version && !previous && lines.at(-1) === "")
+        snapshot.set(file, { version, rows: result.slice(start) });
     }
     return result.slice(-limit);
   }
@@ -647,9 +735,9 @@ export class Memory {
           row.id.startsWith("sent_") ? row.id : undefined);
         if (key) {
           const refs = index.deliveries.get(key);
-          index.deliveries.set(key, projected
-            ? { ...refs, receipt: refs?.receipt ?? index.lines }
-            : { ...refs, message: index.lines });
+          if (!projected) index.deliveries.set(key, { ...refs, message: index.lines });
+          else if (refs?.receipt === undefined)
+            index.deliveries.set(key, { ...refs, receipt: index.lines, confirmedOnly: !!row.confirmation_only });
         }
       }
       index.lines += 1;
@@ -688,7 +776,7 @@ export class Memory {
       if (++at >= end) break;
     }
   }
-  /** Project at the first sent receipt, using the last materialized message when present. */
+  /** Match conversationRows even when the confirmed text arrived before its receipt. */
   async readConversationPage(id: string, limit: number, before?: number) {
     const { files, total } = await this.indexedEpisodes(id);
     const until = Math.min(before ?? total, total);
@@ -708,13 +796,16 @@ export class Memory {
           if (typeof key === "string" && key.startsWith("sent_")) {
             const first = files.find(part => part.index.deliveries.get(key)?.receipt !== undefined);
             if (first) {
-              if (!projected || first !== files[i] || first.index.deliveries.get(key)!.receipt !== at) continue;
-              message = projected;
+              const refs = first.index.deliveries.get(key)!;
               const last = files.findLast(part => part.index.deliveries.get(key)?.message !== undefined);
-              if (last) {
+              const receiptAt = first.base + refs.receipt!;
+              const messageAt = last && last.base + last.index.deliveries.get(key)!.message!;
+              const anchor = refs.confirmedOnly && messageAt !== undefined ? Math.min(receiptAt, messageAt) : receiptAt;
+              if (base + at !== anchor) continue;
+              if (last && projected) {
                 const line = last.index.deliveries.get(key)!.message!;
                 for await (const entry of this.readEpisodeRows(last.file, last.index, line, line + 1)) message = entry.row;
-              }
+              } else message = projected ?? row;
             }
           }
           newest.push({ at: base + at, row: message });
@@ -767,7 +858,7 @@ export class Memory {
       return { id: input.id, recordIds: [...input.recordIds], duplicate: false };
     });
   }
-  appendEvent(line: any, options: { once?: boolean } = {}) {
+  appendEvent(line: any, options: { once?: boolean; deferNotification?: (notify: () => void) => void } = {}) {
     return this.serial(async () => {
       // Check under the same write queue: a previous append may have committed
       // before a later metadata write failed. Never repeat that message/event.
@@ -789,12 +880,7 @@ export class Memory {
         previous = indexSessionMeta(index, line.session);
       if (previous?.deleted) throw Error("会话已删除，请新建会话");
       await directory(dirname(file));
-      let raw = "";
-      try {
-        raw = await readFile(file, "utf8");
-      } catch (e: any) {
-        if (e.code !== "ENOENT") throw e;
-      }
+      const raw = await unfinishedEpisode(file);
       if (raw && !raw.endsWith("\n")) {
         const tailStart = raw.lastIndexOf("\n") + 1;
         let complete = true;
@@ -831,8 +917,12 @@ export class Memory {
         JSON.stringify(index.sessions[line.session], null, 2),
       );
       this.logger.info("记忆写入", { file, count: 1 });
-      this.notify("memory/recorded", saved);
-      if (saved.type === "message") this.notify(saved.role === "user" ? "channel/message" : "channel/reply", saved);
+      const notify = () => {
+        this.publish("memory/recorded", saved);
+        if (saved.type === "message") this.publish(saved.role === "user" ? "channel/message" : "channel/reply", saved);
+      };
+      if (options.deferNotification) options.deferNotification(notify);
+      else this.afterDelivery(saved.session, notify);
     });
   }
   writeSummary(id: string, md: string, sessionId?: string) {

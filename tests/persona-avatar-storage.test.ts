@@ -149,6 +149,101 @@ test("头像必须是 PNG 且不超过 2 MiB；提示词不能为空", async () 
   }), /人格内容不能为空/);
 });
 
+test("大小写不同或共用路径的其他人格仍引用旧头像时，换图/移除不删除旧文件", async () => {
+  for (const mode of ["same", "case"]) {
+    const root = await temporaryDirectory("whale-persona-avatar-shared-");
+    await mkdir(join(root, "config"), { recursive: true });
+    await mkdir(join(root, "memory", "personas"), { recursive: true });
+    await writeFile(join(root, "memory", "personas", "one.md"), "one");
+    await writeFile(join(root, "memory", "personas", "two.md"), "two");
+    const config: any = {
+      providers: [], models: [], model_bindings: { chat: null },
+      personas: {
+        one: { name: "one", model: null, file: "memory/personas/one.md", permission: "ask" },
+        One: { name: "One", model: null, file: "memory/personas/two.md", permission: "ask" },
+      },
+      channels: { web: { persona: "one" } }, memory: { root: "memory" },
+    };
+    const configFile = join(root, "config", "config.json");
+    await writeFile(configFile, JSON.stringify(config, null, 2));
+    const logger: any = { secrets: [], info() {}, warn() {}, error() {} };
+    const manager = new ModelConfig(root, config, logger);
+    const pf = new PersonaFiles(root, config, logger);
+    const detail = await pf.get("one");
+    const first = await manager.savePersona({
+      id: "one", name: "one", model: null, prompt: "one", revision: detail.revision,
+      configRevision: manager.snapshot().revision, activate: false, avatarPngBase64: PNG_1X1,
+    });
+    const disk1 = JSON.parse(await readFile(configFile, "utf8"));
+    const oldPath = disk1.personas.one.avatar as string;
+    const oldRevision = disk1.personas.one.avatarRevision as string;
+    await access(join(root, oldPath));
+    // 另一个人格引用同一文件（相同路径或 Windows 下仅大小写不同的路径）
+    disk1.personas.One.avatar = mode === "same" ? oldPath : oldPath.replace("one.", "One.");
+    disk1.personas.One.avatarRevision = oldRevision;
+    await writeFile(configFile, JSON.stringify(disk1, null, 2) + "\n");
+    const manager2 = new ModelConfig(root, disk1, logger);
+    const pf2 = new PersonaFiles(root, disk1, logger);
+    const detail2 = await pf2.get("one");
+    const altBase64 = Buffer.concat([Buffer.from(PNG_1X1, "base64"), Buffer.from("alt")]).toString("base64");
+    const replaced = await manager2.savePersona({
+      id: "one", name: "one", model: null, prompt: "one", revision: detail2.revision,
+      configRevision: manager2.snapshot().revision, activate: false, avatarPngBase64: altBase64,
+    });
+    assert.equal((await readFile(join(root, oldPath))).toString("base64"), PNG_1X1, `旧头像仍被 One 使用（${mode}）`);
+    await manager2.savePersona({
+      id: "one", name: "one", model: null, prompt: "one", revision: replaced.persona.revision,
+      configRevision: replaced.config.revision, activate: false, avatarPngBase64: null,
+    });
+    assert.equal((await readFile(join(root, oldPath))).toString("base64"), PNG_1X1, `移除后仍保留共享头像（${mode}）`);
+  }
+});
+
+test("头像目录内没有 avatarRevision 的旧用户图片，换图或移除都不删除", async () => {
+  const f = await fixture();
+  const avatarDir = join(f.root, "memory", "personas", "avatars");
+  await mkdir(avatarDir, { recursive: true });
+  const own = join(avatarDir, "user-own.png");
+  await writeFile(own, "user-own");
+  const configFile = join(f.root, "config", "config.json");
+  const disk: any = JSON.parse(await readFile(configFile, "utf8"));
+  disk.personas.a.avatar = "memory/personas/avatars/user-own.png";
+  delete disk.personas.a.avatarRevision;
+  await writeFile(configFile, JSON.stringify(disk, null, 2) + "\n");
+  const logger: any = { secrets: [], info() {}, warn() {}, error() {} };
+  const manager = new ModelConfig(f.root, disk, logger);
+  const detail = await new PersonaFiles(f.root, disk).get("a");
+  const saved = await manager.savePersona({
+    id: "a", name: "A", model: null, prompt: "你是 A。", revision: detail.revision,
+    configRevision: manager.snapshot().revision, activate: false, avatarPngBase64: PNG_1X1,
+  });
+  assert.equal(await readFile(own, "utf8"), "user-own");
+  await manager.savePersona({
+    id: "a", name: "A", model: null, prompt: "你是 A。", revision: saved.persona.revision,
+    configRevision: saved.config.revision, activate: false, avatarPngBase64: null,
+  });
+  assert.equal(await readFile(own, "utf8"), "user-own");
+});
+
+test("内容寻址头像文件被清空或损坏后，重传同一原图会写回正确字节", async () => {
+  const f = await fixture();
+  const detail = await f.personaFiles.get("a");
+  const saved = await f.manager.savePersona({
+    id: "a", name: "A", model: null, prompt: "你是 A。", revision: detail.revision,
+    configRevision: f.manager.snapshot().revision, activate: false, avatarPngBase64: PNG_1X1,
+  });
+  const disk = JSON.parse(await readFile(join(f.root, "config", "config.json"), "utf8"));
+  const avatarPath = join(f.root, disk.personas.a.avatar);
+  await writeFile(avatarPath, ""); // 模拟空文件残留
+  const again = await f.manager.savePersona({
+    id: "a", name: "A", model: null, prompt: "你是 A。", revision: saved.persona.revision,
+    configRevision: saved.config.revision, activate: false, avatarPngBase64: PNG_1X1,
+  });
+  assert.equal(again.persona.id, "a");
+  assert.equal((await readFile(avatarPath)).toString("base64"), PNG_1X1);
+  assert.equal((await f.personaFiles.avatar("a"))?.bytes.toString("base64"), PNG_1X1);
+});
+
 test("普通插件拿到的 personas.list 只包含 id/name/model，不暴露头像地址", async () => {
   const f = await fixture();
   const detail = await f.personaFiles.get("a");

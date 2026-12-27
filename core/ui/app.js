@@ -461,10 +461,14 @@ class ConsoleApp {
     }
   }
   async load() {
+    const previous = this.state.config;
     const config = await api("/api/model-config");
     const status = await api("/api/status");
-    this.state.status = status;
-    this.state.config = config;
+    // 读取期间可能已经收到了保存回执，不能把旧版本放回表单。
+    if (this.state.config === previous) {
+      this.state.status = status;
+      this.state.config = config;
+    }
     await this.syncSession();
   }
   async login() {
@@ -498,7 +502,9 @@ class ConsoleApp {
     this.connect("logs");
   }
   async refreshStatus() {
-    this.state.status = await api("/api/status");
+    const config = this.state.config;
+    const status = await api("/api/status");
+    if (this.state.config === config) this.state.status = status;
   }
   async useSession(id) {
     if (this.state.chatBusy || this.sessionChanging) throw Error("请等待当前操作结束后切换会话");
@@ -1178,6 +1184,11 @@ class ConsoleApp {
     this.syncing = true;
     try {
       await this.load();
+      // 会话列表返回时，用户可能已在首屏选好人格或模型。
+      if (this.state.page === page && page === "bindings" && this.bindingsDirty) {
+        if (!this.sessionChanging) refreshBindingSession(this);
+        return;
+      }
       if (this.state.page === page && !this.state.chatBusy &&
           !(page === "overview" && this.content.querySelector("[data-console-access] :focus"))) this.render();
     } catch (error) {
@@ -1272,12 +1283,30 @@ class ConsoleApp {
     };
   }
   async saveConfig(next) {
+    const before = this.state.config;
     const result = await api("/api/model-config", next);
-    this.state.config = result;
+    if (this.state.config === before) {
+      this.state.config = result;
+      // 使用配置也走此入口。即使状态暂时不可用，聊天也要用已确认的人格。
+      if (next.activePersona && this.state.status) {
+        const active = result.personas.find(p => p.id === result.activePersona);
+        if (active) Object.assign(this.state.status, { persona: active.id, personaName: active.name });
+      }
+    }
     this.state.probes = {};
-    await this.refreshStatus();
-    this.render();
-    this.toast("配置已保存，将用于下一次请求");
+    // 写入已确认。后续读取失败不能让编辑器拿旧版本再次提交。
+    try {
+      const current = this.state.config;
+      if (current.revision !== result.revision) {
+        const latest = await api("/api/model-config");
+        if (this.state.config === current) this.state.config = latest;
+      }
+      await this.refreshStatus();
+      this.toast("配置已保存，将用于下一次请求");
+    } catch {
+      this.toast("配置已保存，刷新状态失败，请稍后刷新核对，无需重复保存。", true);
+    }
+    if (this.state.page === "chat" || (this.state.page === "bindings" && !this.bindingsDirty)) this.render();
   }
   toast(message, error = false) {
     clearTimeout(this.toastTimer);

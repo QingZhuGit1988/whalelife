@@ -1,5 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { runInNewContext } from "node:vm";
 
 test("overview counts usable models and running extensions consistently with navigation and plugins", async () => {
   const { availableModels, extensionPlugins } = await import(
@@ -771,6 +773,120 @@ test("the repair dialog escapes legacy names and backend diagnostic text", () =>
       Object.defineProperty(globalThis, "document", originalDocument);
     else Reflect.deleteProperty(globalThis, "document");
   }
+});
+
+async function settingsController(app: any, api: (path: string, next?: any) => Promise<unknown>) {
+  const source = await readFile(new URL("../core/ui/app.js", import.meta.url), "utf8");
+  const controller = source.slice(source.indexOf("class ConsoleApp {"), source.indexOf("const app = new ConsoleApp();"));
+  const notices: string[] = [];
+  const prototype = runInNewContext(controller + "\nConsoleApp.prototype", {
+    api, $: () => ({ open: false }), refreshBindingSession: (ui: any) => ui.refreshSessionList(),
+  });
+  Object.setPrototypeOf(app, prototype);
+  app.authenticated = true;
+  app.toast = (message: string) => notices.push(message);
+  return notices;
+}
+
+test("模型保存成功后仅状态刷新失败，清理草稿并用新版本再次编辑", async () => {
+  const app = appFor();
+  app.state.page = "models";
+  const calls: string[] = [];
+  const notices = await settingsController(app, async (path: string, next: any) => {
+    calls.push(next ? next.revision : path);
+    if (path === "/api/status") throw Error("模拟状态读取失败");
+    return { ...next, revision: "revision-two" };
+  });
+  await withFormData(async () => {
+    const { form, node } = formHarness(app);
+    form.values.set("model", "mountain");
+    form.oninput();
+    await form.onsubmit({ preventDefault() {} });
+    assert.deepEqual(calls, ["revision-one", "/api/status"]);
+    assert.match(notices[0], /配置已保存.*刷新状态失败/);
+    assert.equal(node("#connection-error").textContent, "");
+    assert.match(renderModels(app), /id="draft-state">已保存</);
+    const second = formHarness(app);
+    assert.equal(second.draft.model, "mountain");
+    second.form.values.set("name", "新名字");
+    second.form.oninput();
+    await second.form.onsubmit({ preventDefault() {} });
+    assert.deepEqual(calls, ["revision-one", "/api/status", "revision-two", "/api/status"]);
+  });
+});
+
+test("旧读取晚于使用配置保存结束，不能覆盖已确认的人格或版本", async () => {
+  const app = appFor();
+  const original = { ...fixture(), activePersona: "one" };
+  const saved = { ...original, revision: "revision-two", activePersona: "two", personas: [{ id: "two", name: "小河" }] };
+  app.state.config = original;
+  app.state.status = { persona: "one" };
+  let statusReads = 0;
+  let release!: () => void;
+  const previous = new Promise<void>(resolve => { release = resolve; });
+  await settingsController(app, async (path, next) => {
+    if (path === "/api/status") {
+      if (++statusReads === 1) throw Error("模拟状态读取失败");
+      return { persona: "one" };
+    }
+    if (next) return saved;
+    await previous;
+    return structuredClone(original);
+  });
+  app.syncSession = async () => {};
+  const pending = app.load();
+  await app.saveConfig({ revision: original.revision, activePersona: "two" });
+  release();
+  await pending;
+  assert.equal(app.state.config.revision, saved.revision);
+  assert.equal(app.state.status.persona, "two");
+  assert.equal(app.state.status.personaName, "小河");
+});
+
+test("模型写入失败保留当前草稿，切页重绘后仍能看到原因并重试", async () => {
+  const app = appFor();
+  app.state.page = "models";
+  let reject!: (error: Error) => void;
+  const notices = await settingsController(app, () => new Promise((_, fail) => { reject = fail; }));
+  await withFormData(async () => {
+    const { form } = formHarness(app);
+    form.values.set("model", "未保存");
+    form.oninput();
+    const saving = form.onsubmit({ preventDefault() {} });
+    const current = formHarness(app);
+    assert.equal(current.form.inert, true);
+    reject(Error("配置已被其他窗口修改"));
+    await saving;
+    assert.deepEqual(notices, []);
+    assert.equal(current.form.inert, false);
+    assert.equal(current.node("#connection-save").disabled, false);
+    assert.match(current.node("#connection-error").textContent, /其他窗口修改/);
+    assert.equal(app.state.modelDraft.dirty, true);
+    assert.equal(app.state.modelDraft.model, "未保存");
+    assert.equal(app.state.config.revision, "revision-one");
+  });
+});
+
+test("会话列表返回前开始编辑使用配置，只更新会话，不重置选择", async () => {
+  const app = appFor();
+  app.state.page = "bindings";
+  await settingsController(app, async (path: string) => path === "/api/status" ? {} : fixture());
+  const calls: string[] = [];
+  let release!: () => void, entered!: () => void;
+  const loading = new Promise<void>(resolve => { entered = resolve; });
+  app.syncSession = () => new Promise<void>(resolve => { release = resolve; entered(); });
+  app.render = () => calls.push("render");
+  app.refreshSessionList = () => calls.push("session");
+  const sync = app.syncView();
+  await loading;
+  app.bindingsDirty = true;
+  release();
+  await sync;
+  assert.deepEqual(calls, ["session"]);
+  app.bindingsDirty = false;
+  app.syncSession = async () => {};
+  await app.syncView();
+  assert.deepEqual(calls, ["session", "render"]);
 });
 
 test("a refreshed snapshot replaces a clean editor with the latest model and revision", () => {

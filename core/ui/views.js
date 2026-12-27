@@ -162,7 +162,16 @@ function bindingSessionOptions(app) {
   return sessions.map(item => `<option value="${e(item.id)}" ${item.id === app.state.session ? "selected" : ""}>${e(item.name || item.id)}${item.id === app.state.session ? "（正在使用）" : ""}</option>`).join("");
 }
 
-// 解码结束后可能已在编辑模型或人格，只刷新会话信息，保留用户另选但尚未应用的选项。
+function updateSessionChoice(app, select, apply, errorBox) {
+  apply.disabled = app.state.chatBusy || !select.value || (select.value === app.state.session && !app.sessionFollowPaused);
+  if (app.sessionFollowPaused) {
+    errorBox.textContent = select.value
+      ? "有未发图片，当前窗口仍停在原会话。点击「切换会话」切回原会话后即可继续发送。"
+      : "原会话已不在列表中。请先处理未发图片，再选择其他会话。";
+  }
+}
+
+// 解码或会话同步结束后可能已在编辑模型或人格，只刷新会话信息。
 export function refreshBindingSession(app) {
   const select = document.querySelector("#active-session");
   if (!select) return;
@@ -171,9 +180,10 @@ export function refreshBindingSession(app) {
   current.querySelector("strong").textContent = sessionName(app.state);
   current.querySelector("small").textContent = app.state.session;
   select.innerHTML = bindingSessionOptions(app);
-  if (picked && !picked.defaultSelected) select.value = picked.value;
-  document.querySelector("#apply-session").disabled = app.state.chatBusy || !select.value || select.value === app.state.session;
-  document.querySelector("#session-switch-error").textContent = "";
+  select.value = picked && !picked.defaultSelected ? picked.value : app.state.session;
+  const errorBox = document.querySelector("#session-switch-error");
+  errorBox.textContent = "";
+  updateSessionChoice(app, select, document.querySelector("#apply-session"), errorBox);
 }
 
 export function renderBindings(app) {
@@ -220,6 +230,8 @@ export function renderBindings(app) {
 }
 export function bindBindings(app) {
   app.bindingsDirty = false;
+  // 版本跟随表单。后台同步拿到的新版本不能替旧选项通过冲突检查。
+  let formRevision = app.state.config.revision;
   const channelToggle = document.querySelector("#channel-reasoning");
   if (channelToggle) channelToggle.onchange = async () => {
     const errorBox = document.querySelector("#channel-reasoning-error");
@@ -230,6 +242,7 @@ export function bindBindings(app) {
     try {
       const config = await api("/api/config/channel-reasoning", { enabled, revision });
       if (app.state.config.revision === revision) app.state.config = config;
+      if (formRevision === revision) formRevision = config.revision;
       channelToggle.checked = config.channelReasoningVisible === true;
       app.toast("渠道思考显示设置已保存");
     } catch (error) {
@@ -245,10 +258,7 @@ export function bindBindings(app) {
     if (app.sessionFollowPaused) {
       // 原会话若已删除，不要默认选中列表中的另一个会话。
       sessionSelect.value = app.state.session;
-      document.querySelector("#session-switch-error").textContent = sessionSelect.value
-        ? "有未发图片，当前窗口仍停在原会话。点击「切换会话」切回原会话后即可继续发送。"
-        : "原会话已不在列表中。请先处理未发图片，再选择其他会话。";
-      applySession.disabled = app.state.chatBusy || !sessionSelect.value;
+      updateSessionChoice(app, sessionSelect, applySession, document.querySelector("#session-switch-error"));
     }
     sessionSelect.onchange = () => {
       app.bindingsDirty = true;
@@ -275,6 +285,7 @@ export function bindBindings(app) {
   form.oninput = () => { app.bindingsDirty = true; };
   const select = form.querySelector("#active-persona");
   select.onchange = () => {
+    app.bindingsDirty = true;
     form.querySelector("#active-persona-routing").textContent =
       personaRoutingText(app.state.config, select.value);
   };
@@ -284,6 +295,10 @@ export function bindBindings(app) {
     if (button.disabled) return;
     const errorBox = form.querySelector("#bindings-error");
     errorBox.textContent = "";
+    if (app.state.config.revision !== formRevision) {
+      errorBox.textContent = "配置已更新，请刷新后重新选择。";
+      return;
+    }
     const data = new FormData(form);
     const currentPersona =
       app.state.config.activePersona || app.state.status?.persona;
@@ -294,6 +309,8 @@ export function bindBindings(app) {
       return;
     }
     button.disabled = true;
+    form.inert = true;
+    app.bindingsDirty = true;
     const next = app.configDraft();
     if (selectedPersona) next.activePersona = selectedPersona;
     for (const key of ["chat", "embedding", "rerank", "image", "stt", "tts"])
@@ -301,10 +318,14 @@ export function bindBindings(app) {
     try {
       await app.saveConfig(next);
     } catch (error) {
-      errorBox.textContent = error.message;
+      if (form.isConnected === false) app.toast(error.message, true);
+      else errorBox.textContent = error.message;
+      return;
     } finally {
+      form.inert = false;
       button.disabled = false;
     }
+    if (form.isConnected) app.render();
   };
 }
 

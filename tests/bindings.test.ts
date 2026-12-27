@@ -305,6 +305,22 @@ test("one bindings submit saves model and persona together while keeping the cur
   assert.equal(saved.personaModels.helper, "chat-one");
 });
 
+test("使用配置的旧表单不能借用后台同步的新版本覆盖另一窗口的选择", async () => {
+  const app = uiFixture();
+  let saves = 0;
+  app.saveConfig = async () => { saves++; };
+  await withBindingForm(app, async (form, values, nodes) => {
+    app.state.config = { ...app.state.config, revision: "revision-two", bindings: { chat: "chat-two" } };
+    values.set("activePersona", "helper");
+    form.oninput();
+    await form.onsubmit({ preventDefault() {} });
+    assert.equal(saves, 0);
+    assert.match(nodes["#bindings-error"].textContent, /配置已更新.*刷新/);
+    assert.equal(nodes["[type=submit]"].disabled, false);
+    assert.equal(app.state.config.bindings.chat, "chat-two");
+  });
+});
+
 test("current session changes only after explicit apply; rejected switches keep the previous session", async () => {
   const app = uiFixture();
   app.state.session = "one";

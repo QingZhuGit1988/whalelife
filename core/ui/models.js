@@ -671,7 +671,7 @@ async function addModels(app, d, choices) {
     await app.saveConfig(next);
     app.state.modelDraft = null;
     app.state.modelSelection = selected?.id;
-    app.render();
+    if (app.state.page === "models") app.render();
   } finally {
     app.state.modelSaving = false;
     refreshCompatibilityButton(app);
@@ -830,6 +830,8 @@ export function bindModels(app) {
   const form = root.querySelector("#connection-form");
   if (!form) return;
   const d = app.state.modelDraft;
+  // 保存期间切出再回来，重建的表单也不能补写随后会被清空的内容。
+  if (d.saving) form.inert = true;
   const cachePanel = form.querySelector(".model-cache");
   if (cachePanel) cachePanel.onclick = (event) => {
     const button = event.target.closest("[data-cache-action]");
@@ -935,21 +937,29 @@ export function bindModels(app) {
     capture(form, d);
     const button = form.querySelector("#connection-save");
     button.disabled = true;
+    d.saving = form.inert = true;
     app.state.modelSaving = true;
     const compatibilityButton = form.querySelector("[data-ai-compatibility]");
     if (compatibilityButton) compatibilityButton.disabled = true;
     try {
       const next = configWithDraft(app.configDraft(), d);
       await app.saveConfig(next);
+    } catch (error) {
+      const current = app.state.modelDraft === d && app.content.querySelector("#connection-form");
+      if (current) {
+        current.inert = false;
+        current.querySelector("#connection-error").textContent = error.message;
+        current.querySelector("#connection-save").disabled = false;
+      } else app.toast(error.message, true);
+      return;
+    } finally {
+      d.saving = app.state.modelSaving = false;
+      refreshCompatibilityButton(app);
+    }
+    if (app.state.modelDraft === d) {
       app.state.modelDraft = null;
       app.state.modelSelection = d.id;
-      app.render();
-    } catch (error) {
-      form.querySelector("#connection-error").textContent = error.message;
-      button.disabled = false;
-    } finally {
-      app.state.modelSaving = false;
-      refreshCompatibilityButton(app);
+      if (app.state.page === "models") app.render();
     }
   };
   form
@@ -1351,7 +1361,7 @@ function deleteConnection(app, d) {
         );
       await app.saveConfig(next);
       app.state.modelDraft = null;
-      app.render();
+      if (app.state.page === "models") app.render();
     },
     "删除配置",
     true,

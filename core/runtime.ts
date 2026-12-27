@@ -440,7 +440,8 @@ export class Runtime {
       const pin = (reason: string) => record.hibernator?.pin(reason);
       const get = (name: string, strict = true) => {
         alive();
-        if (!["web", "tools", "logger"].includes(name)) pin("使用其他服务或依赖");
+        // ctx.get 不会让插件常驻：服务的提供者本身被「提供服务」固定，消费者睡着后醒来会重新 apply、重新 get；
+        // 依赖真的没了由 missingDependencies 那条路挡住，不靠永不休眠兜底。
         const value = lookup(name);
         if (value === undefined && strict) {
           record.missingDependencies.add(name);

@@ -227,7 +227,7 @@ test("reading a sleeping page wakes its plugin, browsing the list does not; stop
   assert.deepEqual(await trace("view"), ["start", "start", "view"]);
 });
 
-test("event consumers and service providers remain resident even with opt-in", async t => {
+test("event consumers and service providers remain resident; a service consumer may sleep", async t => {
   const { runtime, tools, snapshot, idle, trace } = await fixture(t, [
     { id: "listener", setup: `ctx.on("tool/called", event => note(event.name));` + tool("events_ping") },
     { id: "provider", setup: `ctx.provide("voice.tone", { value() { return "ok"; } });` + tool("provider_ping") },
@@ -235,12 +235,16 @@ test("event consumers and service providers remain resident even with opt-in", a
       setup: `const service = ctx.get("voice.tone");` + tool("consume", "return service.value();") },
   ]);
   await idle();
-  for (const id of ["listener", "provider", "consumer"]) {
+  for (const id of ["listener", "provider"]) {
     assert.equal(snapshot(id).eligible, false, id);
     assert.equal(snapshot(id).state, "running", id);
     assert.equal(runtime.records.get(id).status, "active");
   }
+  // 读取插件提供的服务不再固定常驻：消费者睡着，调用时唤醒后仍拿得到服务
+  assert.equal(snapshot("consumer").eligible, true);
+  assert.equal(snapshot("consumer").state, "sleeping");
   assert.deepEqual(await tools.call("consume", {}, full), { ok: true, result: "ok" });
+  assert.equal(snapshot("consumer").state, "running");
   await runtime.events.drain();
   assert.deepEqual(await trace("listener"), ["start", "consume"]);
 });
@@ -560,4 +564,50 @@ test("单插件闲置时间三档：跟随全局 / 出厂默认 / 自定义，�
   await runtime.setHibernation({ ...settings, idleMinutesByPlugin: {} });
   await f.idle();
   assert.equal(snapshot("factory").state, "sleeping");
+});
+
+
+test("ctx.get 不再让插件常驻：内置服务与插件服务都能睡，服务提供者仍 pin", async t => {
+  const { snapshot, idle, tools } = await fixture(t, [
+    { id: "reader", setup: `
+      const models = ctx.get("models");
+      const personas = ctx.get("personas");
+      const sessions = ctx.get("sessions");
+      const llm = ctx.get("llm");
+      note("got " + [typeof models.list, typeof personas.list, typeof sessions, typeof llm.chat].join(","));
+      ` + tool("reader_ping", `return "ok";`) },
+    { id: "provider", setup: `ctx.provide("voice.tone", { value() { return "ok"; } });` + tool("provider_ping") },
+    { id: "consumer", manifest: { depends: ["voice.tone"] }, setup: `ctx.get("voice.tone");` + tool("consumer_ping") },
+  ]);
+  await idle();
+  assert.equal(snapshot("reader").eligible, true);
+  assert.equal(snapshot("reader").state, "sleeping");
+  assert.equal(snapshot("provider").eligible, false);
+  assert.equal(snapshot("consumer").eligible, true);
+  assert.equal(snapshot("consumer").state, "sleeping");
+  assert.ok((await tools.call("reader_ping", {}, full)).ok);
+  assert.equal(snapshot("reader").state, "running");
+  assert.equal(snapshot("reader").eligible, true);
+  // 提供者常驻，消费者醒来重新 apply 时仍拿得到那个服务
+  assert.ok((await tools.call("consumer_ping", {}, full)).ok);
+  assert.equal(snapshot("consumer").state, "running");
+});
+
+test("子进程算 busy 不算 resident：子进程还在就不睡，退出后照常休眠", async t => {
+  const { snapshot, idle, trace } = await fixture(t, [
+    { id: "spawner", setup: `
+      const { spawn } = await import("node:child_process");
+      const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 2500)"], { stdio: "ignore" });
+      note("child " + child.pid);
+      ` + tool("spawner_ping") },
+  ]);
+  await idle();
+  // 子进程还活着：这次空闲检查判 busy，插件不睡，也没有被 pin 成常驻
+  assert.equal(snapshot("spawner").state, "running");
+  assert.equal(snapshot("spawner").eligible, true);
+  assert.equal((await trace("spawner")).filter(line => line === "start").length, 1);
+  await delay(3000);
+  await idle();
+  assert.equal(snapshot("spawner").state, "sleeping");
+  assert.equal(snapshot("spawner").eligible, true);
 });

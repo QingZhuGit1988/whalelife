@@ -170,10 +170,12 @@ peer.bind("entry", {
     // The relay heartbeat and the HTTP watchdog use unref'ed timeouts.
     // This is an extra guard, not proof that arbitrary private work is idle.
     const resources = process.getActiveResourcesInfo();
-    if (resources.some(name => ["FSEventWrap", "StatWatcher", "ProcessWrap", "Worker"].includes(name)) ||
+    if (resources.some(name => ["FSEventWrap", "StatWatcher", "Worker"].includes(name)) ||
         resources.filter(name => name === "TCPServerWrap").length > 1) return "resident";
+    // A child process means work is in flight, not that the plugin must stay resident forever:
+    // judging it busy keeps it awake while the child lives and lets it sleep once the child exits.
     return resources.some(name =>
-      ["Timeout", "Immediate", "TCPSocketWrap", "UDPSocketWrap"].includes(name))
+      ["Timeout", "Immediate", "TCPSocketWrap", "UDPSocketWrap", "ProcessWrap"].includes(name))
       ? "busy" : "ready";
   },
   async stop() {

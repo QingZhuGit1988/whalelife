@@ -795,6 +795,8 @@ export class Channels {
     }));
     const promise = opening.finally(() => {
       if (!launched) {
+        // A duplicate's closed handle can itself be captured by the plugin callback.
+        route.progress?.releaseUnused();
         delete route.images;
         groups.delete(groupKey);
         if (!groups.size) this.inputTurns.delete(reg);

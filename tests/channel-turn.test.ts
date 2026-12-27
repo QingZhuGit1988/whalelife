@@ -459,6 +459,30 @@ test("channel progress resets a streamed candidate and never replays it for dupl
   assert.doesNotMatch(await diskText(f.memory.root), /旧候选/);
 });
 
+test("reopening a stored receipt releases the unused progress callback while the duplicate handle is live", async t => {
+  const f = await fixture(t), input = message("stored");
+  const original = await (await open(f.handle, input)).result();
+  assert.equal(original.status, "sent");
+
+  // A plugin can close over the returned handle. Check the host's side of the
+  // reference cycle directly, without waiting on finalizers or forcing GC.
+  const captured = t.mock.method(f.sessions, "captureRoute");
+  const previews: string[] = [];
+  let duplicate: ChannelTurn | undefined;
+  duplicate = await f.handle.openTurn!(input, {
+    onProgress() { previews.push(duplicate?.sessionId ?? "pending"); },
+  });
+  assert.equal(duplicate.duplicate, true);
+  const progress = captured.mock.calls[0].result?.progress;
+  assert.ok(progress);
+  assert.equal(progress["handler"], undefined, "a closed turn must not retain the plugin callback");
+  assert.equal((await duplicate.result()).deliveryId, original.deliveryId);
+  assert.equal((await duplicate.append(input)).status, "duplicate");
+  assert.deepEqual(previews, []);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.deliveries.length, 1);
+});
+
 test("channel progress exposes tool steps without raw IDs, parameters, results, errors or unregistered names", async t => {
   const f = await progressFixture(t), { events, onProgress } = progressLog(), gate = f.gate();
   const observed: string[] = [];

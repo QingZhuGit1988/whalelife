@@ -725,6 +725,12 @@ export async function startWeb(config: any, services: any, runtime: any) {
           );
         }
       }
+      if (req.method === "GET" && memoryUrl.pathname === "/api/memory/knowledge/record") {
+        const params = memoryUrl.searchParams;
+        return send(200, await services.memoryEngine.inspectRecord(
+          params.get("id"), params.get("source_session"), params.get("record_id"), params.get("record_revision"),
+        ));
+      }
       if (memoryUrl.pathname === "/api/memory/knowledge") {
         if (req.method === "GET")
           return send(
@@ -749,6 +755,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
               input.record_id,
               input.action,
               input.space_id,
+              { source_session: input.source_session, record_revision: input.record_revision },
             ),
           );
         }

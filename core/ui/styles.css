@@ -2861,6 +2861,14 @@ dialog::backdrop {
   overflow-wrap: anywhere;
   margin: 10px 0;
 }
+.memory-record-preview {
+  max-height: min(40vh, 340px);
+  overflow: auto;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
 .memory-background { overflow-wrap: anywhere; }
 .memory-background .row { flex-wrap: wrap; }
 .memory-background-full { margin: 10px 0; }

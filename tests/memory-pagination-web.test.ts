@@ -24,6 +24,90 @@ async function knowledgeHost(t: TestContext) {
   return app;
 }
 
+test("knowledge actions bind the displayed source and text even when plugin event IDs collide", async t => {
+  const app = await knowledgeHost(t), engine = app.memoryEngine;
+  const notes = engine.plugin("daily-note", () => {});
+  const event = { event_id: "summary-20261227", outcome: "succeeded" };
+  const bird = await notes.recordExperience("one", { ...event, text: "河湾观察到一只白鹭。" });
+  const music = await notes.recordExperience("two", { ...event, text: "明天去学吉他。" });
+  assert.equal(bird.id, music.id);
+  const river = await engine.createSpace("自然观察"), book = await engine.createSpace("读书交流");
+  await engine.settings("one", (await engine.state("one")).settings, [river.id]);
+  await engine.settings("two", (await engine.state("two")).settings, [river.id, book.id]);
+  await engine.settings("three", (await engine.state("three")).settings, [book.id]);
+  await engine.change("one", bird.id, "share", river.id);
+
+  const base = "http://127.0.0.1:" + (app.web.server.address() as any).port;
+  const login = await fetch(base + "/api/login", { method: "POST", body: "{}" });
+  const headers = { Cookie: login.headers.get("set-cookie")!.split(";")[0], "Content-Type": "application/json" };
+  const path = base + "/api/memory/knowledge";
+  const list = async (id: string) => (await (await fetch(path + "?id=" + id, { headers })).json()).items;
+  const post = async (action: string, target: object) => (await fetch(path, { method: "POST", headers,
+    body: JSON.stringify({ id: "two", record_id: bird.id, space_id: book.id, action, ...target }) })).status;
+  const both = await list("two");
+  const foreign = both.find((row: any) => row.session === "one");
+  const own = both.find((row: any) => row.session === "two");
+  assert.equal(foreign.shared_space, river.name);
+  assert.notEqual(foreign.record_revision, own.record_revision);
+  const original = await engine.state("two");
+  for (const action of ["pin", "unpin", "archive", "restore", "share", "undo"]) {
+    assert.equal(await post(action, { source_session: "one", record_revision: foreign.record_revision }), 400);
+    assert.equal(await post(action, {}), 400);
+  }
+  assert.equal(await post("share", { source_session: "two", record_revision: foreign.record_revision }), 400);
+  assert.equal(await post("share", { source_session: "two" }), 400);
+  assert.deepEqual(await engine.state("two"), original);
+  // The old tab can outlive both its host version and its membership in the source space.
+  await engine.settings("two", original.settings, [book.id]);
+  assert.equal(await post("share", {}), 400);
+  assert.equal(await post("archive", {}), 400);
+  assert.deepEqual((await engine.state("two")).records, original.records);
+  assert.deepEqual(await list("three"), []);
+  await engine.settings("two", original.settings, []);
+  assert.equal(await post("pin", {}), 400);
+  await engine.settings("two", original.settings, [book.id]);
+  const selected = { source_session: "two", record_revision: own.record_revision };
+  assert.equal(await post("pin", selected), 200);
+  assert.equal((await engine.state("two")).records[0].pinned, true);
+  assert.equal((await engine.state("one")).records[0].pinned, false);
+  assert.equal(await post("share", selected), 200);
+  assert.equal(await post("share", selected), 200);
+  assert.deepEqual((await list("three")).map((row: any) => row.text), [music.text]);
+});
+
+test("long knowledge previews locate tail hits and only return complete visible records at the requested revision", async t => {
+  const app = await knowledgeHost(t), engine = app.memoryEngine;
+  const shared = await engine.createSpace("观鸟");
+  for (const id of ["one", "two"]) await engine.settings(id, (await engine.state(id)).settings, [shared.id]);
+  const text = "🐋".repeat(1500) + " 隔开的文字。".repeat(35) + " 紫藤花园的小岛蓝灯 BirdNotes";
+  await app.memory.appendEvent({ session: "one", type: "message", role: "user", id: "long",
+    text, ts: "2026-12-27T03:00:00Z" });
+  const original = await app.memory.readSession("one");
+  const base = "http://127.0.0.1:" + (app.web.server.address() as any).port;
+  const login = await fetch(base + "/api/login", { method: "POST", body: "{}" });
+  const headers = { Cookie: login.headers.get("set-cookie")!.split(";")[0] };
+  const path = base + "/api/memory/knowledge";
+  const find = async (query: string) => (await (await fetch(path + "?id=one&query=" + encodeURIComponent(query),
+    { headers })).json()).items[0];
+  const item = await find("紫藤花园");
+  assert.equal(item.text, "🐋".repeat(1500));
+  assert.equal(item.truncated, true);
+  assert.match(item.match_excerpt, /紫藤花园/);
+  assert.match((await find("birdnotes")).match_excerpt, /BirdNotes/);
+  const target = { record_id: "long", source_session: "one", record_revision: item.record_revision };
+  const url = (id: string, revision = item.record_revision) =>
+    path + "/record?" + new URLSearchParams({ ...target, id, record_revision: revision });
+  assert.equal((await fetch(url("one"))).status, 401);
+  assert.equal((await fetch(url("one", "outdated"), { headers })).status, 400);
+  assert.equal((await fetch(url("two"), { headers })).status, 400);
+  assert.deepEqual(await (await fetch(url("one"), { headers })).json(), { text });
+  await engine.change("one", item.id, "share", shared.id, target);
+  assert.deepEqual(await (await fetch(url("two"), { headers })).json(), { text });
+  await engine.settings("two", (await engine.state("two")).settings, []);
+  assert.equal((await fetch(url("two"), { headers })).status, 400);
+  assert.deepEqual(await app.memory.readSession("one"), original);
+});
+
 test("knowledge HTTP returns only requested pages, filters on the server and rejects invalid bounds", async t => {
   const app = await knowledgeHost(t);
   app.llm.chat = async () => { throw Error("Pagination must never call a model"); };

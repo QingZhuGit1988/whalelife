@@ -277,7 +277,7 @@ function renderKnowledge(s, data) {
   };
   return `<h2>所选档案的记忆</h2><p class="muted">检索本会话及已加入的共享空间。自动检索会补充相关片段；归档后不再自动召回，原文仍保留。</p><form id="knowledge-search-form" class="row memory-knowledge-search"><input name="query" type="search" aria-label="搜索记忆" placeholder="输入关键词、名称或旧事" value="${e(s.knowledgeQuery || "")}"><label><input type="checkbox" name="archived" ${s.knowledgeArchived ? "checked" : ""}>包含已归档、已替代与待复核</label><button class="btn" type="submit">搜索</button></form><div class="memory-table">${
     (data.items || [])
-      .map((item) => {
+      .map((item, index) => {
         if (item.kind === "plugin_context") return renderBackground(item, s.knowledgeQuery);
         const archived = item.status === "archived";
         const actionButton = (action, title) => `<button class="btn small" data-knowledge-action="${action}" data-record-id="${e(item.id)}">${title}</button>`;
@@ -297,7 +297,15 @@ function renderKnowledge(s, data) {
         const fresh = Number.isFinite(item.freshness)
           ? `${(Math.max(0, Math.min(1, item.freshness)) * 100).toFixed(0)}%`
           : "—";
-        return `<article class="memory-knowledge-item"><div class="row"><strong>${e(kinds[item.kind] || item.kind || "记忆")}</strong><span class="badge">${e(statuses[item.status] || item.status || "有效")}</span>${item.pinned ? '<span class="badge green">已置顶</span>' : ""}<div class="spacer"></div><small>${e(time(item.ts))}</small></div>${renderExperienceText(item)}<small class="muted">来源：${e(sourceLabel(item.source))} · 鲜活度 ${fresh}${Number.isFinite(item.score) ? ` · 相关得分 ${item.score.toFixed(2)}` : ""}</small>${item.reason ? `<p class="memory-recall-reason">召回依据：${e(typeof item.reason === "string" ? item.reason : JSON.stringify(item.reason))}</p>` : ""}${item.evidence?.length ? `<details><summary>来源引用（${item.evidence.length}）</summary><pre class="memory-preview">${e(item.evidence.map((value) => (typeof value === "string" ? value : JSON.stringify(value))).join("\n"))}</pre></details>` : ""}${revisionNote}<div class="row memory-record-actions"><button class="btn small" data-knowledge-action="${item.pinned ? "unpin" : "pin"}" data-record-id="${e(item.id)}">${item.pinned ? "取消置顶" : "置顶"}</button>${maintenanceActions}${joinedSpaces(data).length ? `<button class="btn small" data-knowledge-share="${e(item.id)}">分享到空间</button>` : ""}</div></article>`;
+        const shared = item.shared_space || (item.session && item.session !== s.memoryLoadedSession);
+        const controls = shared
+          ? `<small class="muted">来自共享空间${item.shared_space ? "「" + e(item.shared_space) + "」" : ""} · 只读，请在原会话中操作</small>`
+          : actionButton(item.pinned ? "unpin" : "pin", item.pinned ? "取消置顶" : "置顶") + maintenanceActions +
+            (joinedSpaces(data).length ? `<button class="btn small" data-knowledge-share="${e(item.id)}">分享到空间</button>` : "");
+        const body = item.match_excerpt ? `<p class="memory-knowledge-text">${e(item.match_excerpt)}</p>` : renderExperienceText(item);
+        const preview = item.truncated
+          ? `<div class="row"><small class="muted">${item.match_excerpt ? "仅显示命中片段" : "仅显示开头部分"}</small><button type="button" class="btn small" data-knowledge-full>查看全文</button></div>` : "";
+        return `<article class="memory-knowledge-item" data-knowledge-index="${index}"><div class="row"><strong>${e(kinds[item.kind] || item.kind || "记忆")}</strong><span class="badge">${e(statuses[item.status] || item.status || "有效")}</span>${item.pinned ? '<span class="badge green">已置顶</span>' : ""}<div class="spacer"></div><small>${e(time(item.ts))}</small></div>${body}${preview}<small class="muted">来源：${e(sourceLabel(item.source))} · 鲜活度 ${fresh}${Number.isFinite(item.score) ? ` · 相关得分 ${item.score.toFixed(2)}` : ""}</small>${item.reason ? `<p class="memory-recall-reason">召回依据：${e(typeof item.reason === "string" ? item.reason : JSON.stringify(item.reason))}</p>` : ""}${item.evidence?.length ? `<details><summary>来源引用（${item.evidence.length}）</summary><pre class="memory-preview">${e(item.evidence.map((value) => (typeof value === "string" ? value : JSON.stringify(value))).join("\n"))}</pre></details>` : ""}${revisionNote}<div class="row memory-record-actions">${controls}</div></article>`;
       })
       .join("") ||
     '<p class="empty">暂无匹配记忆。可以调整关键词；没有相关内容时不会强行带入。</p>'
@@ -454,16 +462,25 @@ export function bindMemory(app) {
       return loadMemory(app, { knowledgeOnly: true });
     };
   });
+  const details = s.memoryDetails;
+  const currentRecord = (button) => {
+    assertSession();
+    const index = button.closest("[data-knowledge-index]")?.dataset.knowledgeIndex;
+    const item = details?.items?.[index];
+    if (button.isConnected === false || details !== s.memoryDetails || s.page !== "memory" ||
+        s.memoryTab !== "knowledge" || !item || !item.session || !item.record_revision)
+      throw Error("记忆列表已变化，请刷新后重试");
+    return item;
+  };
+  const target = (item) => ({
+    id: loadedSession, record_id: item.id, source_session: item.session, record_revision: item.record_revision,
+  });
   root.querySelectorAll("[data-knowledge-action]").forEach((button) => {
     button.onclick = async () => {
       button.disabled = true;
       try {
-        assertSession();
-        await api("/api/memory/knowledge", {
-          id: loadedSession,
-          record_id: button.dataset.recordId,
-          action: button.dataset.knowledgeAction,
-        });
+        const item = currentRecord(button);
+        await api("/api/memory/knowledge", { ...target(item), action: button.dataset.knowledgeAction });
         if (loadedSession === viewedSession(s) && s.memoryTab === "knowledge")
           await loadMemory(app, { knowledgeOnly: true });
         app.toast("记忆已更新");
@@ -473,31 +490,48 @@ export function bindMemory(app) {
       }
     };
   });
-  root.querySelectorAll("[data-knowledge-share]").forEach((button) => {
-    button.onclick = () =>
+  let previewRequest = 0;
+  const showRecord = async (button, share) => {
+    const request = ++previewRequest;
+    button.disabled = true;
+    try {
+      const item = currentRecord(button);
+      const { text } = item.truncated
+        ? await api("/api/memory/knowledge/record?" + new URLSearchParams(target(item)))
+        : item;
+      if (request !== previewRequest || button.isConnected === false || details !== s.memoryDetails ||
+          globalThis.document?.getElementById?.("dialog")?.open) return;
+      if (currentRecord(button) !== item || typeof text !== "string")
+        throw Error("无法读取记忆全文，请刷新后重试");
+      const preview = `<div class="memory-knowledge-text memory-record-preview" tabindex="0">${e(text)}</div>`;
+      if (!share) return app.dialog("记忆全文", preview);
       app.dialog(
         "分享到共享空间",
-        `<label>目标空间<select name="space_id">${joinedSpaces(s.memoryDetails)
-          .map(
-            (space) =>
-              `<option value="${e(space.id)}">${e(space.name || space.id)}</option>`,
-          )
-          .join(
-            "",
-          )}</select></label><p class="muted">加入该空间的其他会话将可以检索这条记忆。</p>`,
+        `<label>目标空间<select name="space_id">${joinedSpaces(details)
+          .map(space => `<option value="${e(space.id)}">${e(space.name || space.id)}</option>`)
+          .join("")}</select></label><p>其他成员会话将可以检索以下整条记忆，包括搜索预览中未显示的内容。</p>${preview}`,
         async (data) => {
           assertSession();
           await api("/api/memory/knowledge", {
-            id: loadedSession,
-            record_id: button.dataset.knowledgeShare,
-            action: "share",
-            space_id: data.get("space_id"),
+            ...target(item), action: "share", space_id: data.get("space_id"),
           });
           await loadMemory(app);
           app.toast("记忆已分享到空间");
         },
         "分享记忆",
       );
+    } catch (error) {
+      if (request === previewRequest && button.isConnected !== false && details === s.memoryDetails)
+        app.toast(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  };
+  root.querySelectorAll("[data-knowledge-full]").forEach(button => {
+    button.onclick = () => showRecord(button, false);
+  });
+  root.querySelectorAll("[data-knowledge-share]").forEach(button => {
+    button.onclick = () => showRecord(button, true);
   });
   const settingsForm = root.querySelector("#memory-settings-form");
   if (settingsForm) {

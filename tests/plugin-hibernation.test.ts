@@ -709,3 +709,57 @@ test("秒级阈值从 config.json 读回：plugin_runtime.idleSeconds 平级、�
   await runtime.collectIdle(Date.now() + 2500);
   assert.equal(snapshot("warm").state, "sleeping");
 });
+
+test("只读查询放行：models.list / personas.list / sessions.list 不常驻，其余服务方法一调就 pin", async t => {
+  const { snapshot, idle, tools } = await fixture(t, [
+    { id: "reader", setup: `
+      const models = ctx.get("models");
+      const personas = ctx.get("personas");
+      const sessions = ctx.get("sessions");
+      models.list(); personas.list(); await sessions.list();
+      note("listed");
+      ` + tool("reader_ping", `return "ok";`) },
+    { id: "connector", setup: `
+      const models = ctx.get("models");
+      try { models.connection("nope"); } catch {}
+      ` + tool("connector_ping", `return "ok";`) },
+    { id: "contextor", setup: `
+      const sessions = ctx.get("sessions");
+      try { sessions.context("nope", "a"); } catch {}
+      ` + tool("contextor_ping", `return "ok";`) },
+    { id: "provider", setup: `ctx.provide("voice.tone", { value() { return "ok"; } });` + tool("provider_ping") },
+    { id: "consumer", manifest: { depends: ["voice.tone"] }, setup: `ctx.get("voice.tone");` + tool("consumer_ping") },
+  ]);
+  await idle();
+  // 放行表里的只读查询：不 pin，睡着后唤醒照常可用
+  assert.equal(snapshot("reader").eligible, true);
+  assert.equal(snapshot("reader").state, "sleeping");
+  assert.ok((await tools.call("reader_ping", {}, full)).ok);
+  assert.equal(snapshot("reader").state, "running");
+  assert.equal(snapshot("reader").eligible, true);
+  // 同一个服务里不在表上的方法（models.connection / sessions.context）：一调就 pin
+  assert.equal(snapshot("connector").eligible, false);
+  assert.equal(snapshot("contextor").eligible, false);
+  // 提供者仍被「提供服务」pin；第三方服务的消费者按原样 pin
+  assert.equal(snapshot("provider").eligible, false);
+  assert.equal(snapshot("consumer").eligible, false);
+});
+
+test("子进程算 busy 不算 resident：子进程还在就不睡，退出后照常休眠", async t => {
+  const { snapshot, idle, trace } = await fixture(t, [
+    { id: "spawner", setup: `
+      const { spawn } = await import("node:child_process");
+      const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 2500)"], { stdio: "ignore" });
+      note("child " + child.pid);
+      ` + tool("spawner_ping") },
+  ]);
+  await idle();
+  // 子进程还活着：这次空闲检查判 busy，插件不睡，也没有被 pin 成常驻
+  assert.equal(snapshot("spawner").state, "running");
+  assert.equal(snapshot("spawner").eligible, true);
+  assert.equal((await trace("spawner")).filter(line => line === "start").length, 1);
+  await delay(3000);
+  await idle();
+  assert.equal(snapshot("spawner").state, "sleeping");
+  assert.equal(snapshot("spawner").eligible, true);
+});

@@ -7,6 +7,45 @@ const release = { version:"1.2.0", hostRange:"0.1.0", platform:"any", arch:"any"
   sizeBytes:100, assetUrl:repo + "/releases/download/v1.2.0/sample-1.2.0.wlpkg.gz", dependencies:{} };
 const item = {id:"sample", name:"示例", description:"测试", repository:repo, installation:repo, dependencies:[]};
 
+test("换仓审核绑定完整插件 ID 和旧包，只允许从当前仓库下载", () => {
+  const prior = {fromRepository:"https://github.com/former/sample", toRepository:repo,
+    version:"1.1.0", sha256:"b".repeat(64)};
+  const entry = {...item, id:"group/sample", dependencies:["group"], repositoryMigrations:[prior],
+    verifiedReleases:[{...release, dependencies:{group:"1.0.0"}}]};
+  const legacy = {...item, verifiedReleases:[release]};
+  const [reviewed, sibling] = reviewedCommunityEntries({official:[], community:[entry, legacy]});
+  assert.equal(reviewed.id, "group/sample");
+  assert.deepEqual(reviewed.repositoryMigrations, [prior]);
+  assert.notEqual(reviewed.repositoryMigrations![0], prior);
+  assert.ok(!Object.hasOwn(sibling, "repositoryMigrations"));
+  assert.deepEqual(reviewed.verifiedReleases!.map(r => r.assetUrl), [release.assetUrl]);
+  const foreign = {...entry.verifiedReleases[0], assetUrl:release.assetUrl.replace(repo, prior.fromRepository)};
+  assert.throws(() => reviewedCommunityEntries({official:[], community:[{...entry, verifiedReleases:[foreign]}]}), /附件须固定/);
+  assert.throws(() => reviewedCommunityEntries({official:[], community:[{...item, repositoryMigrations:[prior]}]}), /repositoryMigrations/);
+  assert.throws(() => reviewedCommunityEntries({official:[], community:[
+    {...item, verifiedReleases:[{...release, repositoryMigrations:[prior]}]},
+  ]}), /repositoryMigrations/);
+});
+
+test("换仓记录拒绝通配、同源、目标漂移及重复授权，坏条目不影响其他插件", () => {
+  const prior = {fromRepository:"https://github.com/former/sample", toRepository:repo,
+    version:"1.1.0", sha256:"b".repeat(64)};
+  const good = {...item, verifiedReleases:[release]};
+  const duplicate = {...prior, fromRepository:"https://github.com/Former/Sample/"};
+  for (const invalid of [null, prior, [null], [prior, duplicate], [{...prior, version:"*"}],
+    [{...prior, version:">=1.1.0"}], [{...prior, sha256:"*"}], [{...prior, sha256:undefined}],
+    [{...prior, fromRepository:"https://github.com/*/sample"}], [{...prior, toRepository:"https://github.com/another/sample"}],
+    [{...prior, fromRepository:"https://github.com/Example/Sample/"}], [{...prior, assetUrl:release.assetUrl}]]) {
+    const bad = {...good, id:"bad", repositoryMigrations:invalid};
+    const catalog = {official:[], community:[bad, good]};
+    assert.throws(() => reviewedCommunityEntries(catalog), /repositoryMigrations/);
+    const skipped: string[] = [];
+    const reviewed = reviewedCommunityEntries(catalog, err => skipped.push(err.pluginId));
+    assert.deepEqual(skipped, ["bad"]);
+    assert.deepEqual(reviewed.map(r => r.id), [item.id]);
+  }
+});
+
 test("运行路径按社区发行包审核，不能掩盖可合并配置或自动扩展到其他版本", () => {
   const runtimePaths = ["desktop/.user-data", "desktop/logs", "desktop/window.json", "shots"];
   const parse = (...verifiedReleases: unknown[]) =>

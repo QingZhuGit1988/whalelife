@@ -431,7 +431,7 @@ test("chat chooser identifies each provider or connection purpose and limits new
   const { dialog } = openModelChooser(t);
   const body = dialog().body;
   const ids = Array.from(String(body).matchAll(/<button type="button" class="service-template" data-template="([^"]+)"/g), m => m[1]);
-  assert.deepEqual(ids, ["deepseek", "bailian-chat", "zhipu", "openai", "gemini", "claude", "local", "custom", "plugin"]);
+  assert.deepEqual(ids, ["deepseek", "bailian-chat", "zhipu", "openai", "gemini", "claude", "opencode-go", "local", "custom", "plugin"]);
   assert.match(body, /data-template="deepseek" autofocus/);
   const subtitles = Array.from(String(body).matchAll(/<small>([^<]+)<\/small>/g), m => m[1]);
   assert.equal(new Set(subtitles).size, ids.length);

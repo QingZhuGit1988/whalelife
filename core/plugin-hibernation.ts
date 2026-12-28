@@ -297,6 +297,8 @@ export class PluginHibernation {
   private transition?: Promise<void>;
   private rebound = 0;
   private calls = 0;
+  private handling = 0;
+  private wakeCount = 0;
   private uses = 0;
   private activity = 0;
   private lastUsed = Date.now();
@@ -310,6 +312,18 @@ export class PluginHibernation {
   }
   startupAction() {
     if (this.stage !== "running") this.pin("初始化包含写入或外部动作");
+  }
+  /**
+   * 声明的外部调用（llm.chat）的入口判定。
+   * 在工具/页面/接口/事件的处理里调用（handling > 0）：放行，由 beginUse/endUse 记账。
+   * 请求之外（初始化、它起的异步任务、定时器）：
+   *   首次启动（还没睡过）→ pin「初始化包含写入或外部动作」，整只插件保持常驻（不再醒来重调）；
+   *   唤醒之后 → 在请求发出前拦下（每次醒来重跑初始化都会多花一笔钱）。
+   */
+  declareUse() {
+    if (this.handling > 0) return;
+    if (this.wakeCount === 0) { this.pin("初始化包含写入或外部动作"); return; }
+    throw Error("唤醒时插件在请求之外调用了模型（初始化？），已拦下、未发出请求");
   }
   /** 一次「声明放行的外部调用」（如 llm.chat）开始/结束：调用在飞时不睡，结束后重新计时。 */
   beginUse() { ++this.uses; ++this.activity; }
@@ -371,7 +385,8 @@ export class PluginHibernation {
         if (!this.host.valid()) throw pluginStopped();
         const handler = this.entries[index].handler;
         if (!handler) throw Error("插件入口已失效");
-        return await handler(...args);
+        ++this.handling;
+        try { return await handler(...args); } finally { --this.handling; }
       } finally {
         this.lastUsed = Date.now();
         --this.calls;
@@ -459,9 +474,11 @@ export class PluginHibernation {
   private async wake() {
     try {
       this.rebound = 0;
+      ++this.wakeCount;
       await this.host.start();
       if (!this.host.valid()) throw pluginStopped();
-      if (this.pinned || this.rebound !== this.entries.length) throw Error("唤醒时插件入口不一致，请重新加载插件");
+      if (this.pinned || this.rebound !== this.entries.length)
+        throw Error("唤醒时插件入口不一致，请重新加载插件" + (this.pinned ? "（" + this.pinned + "）" : ""));
       this.started();
     } catch (error) {
       if (this.host.valid()) this.host.fault(error instanceof Error ? error : Error(String(error)));

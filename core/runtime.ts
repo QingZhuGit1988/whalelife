@@ -571,8 +571,8 @@ export class Runtime {
           if (name === "llm") facade = { chat: (options: any) => {
             alive();
             const hud = record.hibernator;
-            // 初始化（apply 期间）调模型算外部动作：保持常驻；唤醒时才出现则在请求发出前拦下。
-            hud?.startupAction();
+            // 请求处理里的调用放行；请求之外的（初始化 / 异步回调）：首次启动保持常驻，唤醒后在请求发出前拦下。
+            hud?.declareUse();
             hud?.beginUse();
             const run = () => value.chat({ ...options, signal: AbortSignal.any([controller.signal, ...(options.signal ? [options.signal] : [])]) });
             try {

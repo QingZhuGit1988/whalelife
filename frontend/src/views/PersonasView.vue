@@ -2102,7 +2102,7 @@ onMounted(async () => {
           <Icon name="plus" class="rotate-45" />
         </Button>
       </div>
-      <div class="flex-1 overflow-y-auto px-5 py-4 text-sm leading-relaxed [overflow-wrap:anywhere]">
+      <div class="scroll-compact flex-1 overflow-y-auto px-5 py-4 text-sm leading-relaxed [overflow-wrap:anywhere]">
         <Alert v-if="transferError" tone="danger" role="alert" class="mb-3">{{ transferError }}</Alert>
         <p v-if="transferLoading" class="text-xs text-muted-foreground">正在读取可用插件…</p>
         <template v-else-if="transferStep === 'choose'">

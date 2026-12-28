@@ -16,12 +16,22 @@ import { PackageProgress } from "./package-progress.ts";
 import { PluginEvents } from "./plugin-events.ts";
 import { PluginProcess, pluginRuntimeOptions, type PluginRuntimeOptions } from "./plugin-process.ts";
 import { DeferredSyncReply } from "./plugin-rpc.ts";
-import { PluginHibernation, PluginWakeQueue, normalizeHibernation, hibernationFromRuntime, effectiveIdleMinutes, pluginHibernationDeclaration, type HibernationSettings } from "./plugin-hibernation.ts";
+import { PluginHibernation, PluginWakeQueue, normalizeHibernation, hibernationFromRuntime, effectiveIdleMs, idleThresholdFields, pluginHibernationDeclaration, type HibernationSettings } from "./plugin-hibernation.ts";
 import { assertPluginCompatibility, PLUGIN_API_VERSION } from "./plugin-compatibility.ts";
 import { OptionalServices } from "./optional-services.ts";
 import { PersonaTransferRegistry } from "./persona-transfer.ts";
 import { normalizeModelPreset } from "./model-config.ts";
 import type { MarketplaceAPI, ModelPreset, ModelPresetsAPI } from "./plugin-api.ts";
+
+/**
+ * 休眠插件可以调用的只读查询：按「服务 → 方法」列明。
+ * 不在表里的方法一被调用就把插件 pin 成常驻（「使用其他服务或依赖」）。
+ */
+const HIBERNATION_QUERY_METHODS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  models: ["list"],
+  personas: ["list"],
+  sessions: ["list"],
+});
 
 type MarketplaceHost = { plugin(id: string, signal: AbortSignal): MarketplaceAPI };
 type ConfigWrites = {
@@ -94,10 +104,28 @@ export class Runtime {
     };
     this.scheduleIdle();
   }
+  /**
+   * 闲置轮询间隔：取「实际生效的最小阈值」的一半，夹在 1s–15s；没有生效的秒级阈值时保持旧的 15s。
+   * 只算真能睡（有 hibernator、没被 pin、没设常驻）且正在跑的插件：清单声明 1 秒但用户选了全局 5 分钟，
+   * 就按 5 分钟算——停用、重载、改选之后重新排（load / stop / setHibernation 都调 scheduleIdle）。
+   */
+  private idlePollMs() {
+    if (!this.hibernation.enabled) return 15_000;
+    let minimum = Infinity;
+    for (const record of this.records.values()) {
+      if (!record.hibernator || record.status !== "active" || record.hibernator.reason) continue;
+      if (this.hibernation.alwaysOn.includes(record.id)) continue;
+      const ms = effectiveIdleMs(this.hibernation, record.id as string,
+        { idleMinutes: record.hibernationIdleMinutes, idleSeconds: record.hibernationIdleSeconds });
+      if (ms < minimum) minimum = ms;
+    }
+    if (!Number.isFinite(minimum) || minimum >= 60_000) return 15_000;
+    return Math.min(15_000, Math.max(1_000, Math.round(minimum / 2)));
+  }
   private scheduleIdle() {
     clearInterval(this.idleTimer);
     if (!this.closing && this.hibernation.enabled)
-      this.idleTimer = setInterval(() => void this.collectIdle(), 15_000).unref();
+      this.idleTimer = setInterval(() => void this.collectIdle(), this.idlePollMs()).unref();
   }
   hibernationSnapshot() {
     return [...this.records.values()].filter(r => !r.manifest.builtin).map(record => {
@@ -106,12 +134,17 @@ export class Runtime {
       const reason = !active ? "插件未运行" : !sleep ? "插件未声明支持休眠" : sleep.reason;
       const id = record.id as string;
       const pluginIdleMinutes = Number.isSafeInteger(record.hibernationIdleMinutes) ? record.hibernationIdleMinutes as number : null;
+      const pluginIdleSeconds = Number.isSafeInteger(record.hibernationIdleSeconds) ? record.hibernationIdleSeconds as number : null;
+      // 阈值与快照来自同一份最终生效时间：出厂声明被撤掉后，这里跟着回落到全局。
+      const threshold = idleThresholdFields(effectiveIdleMs(this.hibernation, id,
+        { idleMinutes: pluginIdleMinutes ?? undefined, idleSeconds: pluginIdleSeconds ?? undefined }));
       return { id, state: active ? (sleep?.state ?? "running") : "inactive",
         eligible: !reason, reason, rssBytes: active ? (record.execution?.rssBytes ?? null) as number | null : null,
         parent: (record.parent?.id as string | undefined) ?? null,
-        idleMinutes: effectiveIdleMinutes(this.hibernation, id, pluginIdleMinutes ?? undefined),
+        idleMinutes: threshold.idleMinutes,
+        idleSeconds: threshold.idleSeconds,
         idleMode: this.hibernation.idleMinutesByPlugin[id]?.mode ?? "global",
-        pluginIdleMinutes };
+        pluginIdleMinutes, pluginIdleSeconds };
     });
   }
   async setHibernation(settings: HibernationSettings) {
@@ -129,9 +162,10 @@ export class Runtime {
     await Promise.all([...this.records.values()].map(async record => {
       if (!record.hibernator || record.status !== "active" || settings.alwaysOn.includes(record.id)) return;
       try {
-        const idleMinutes = effectiveIdleMinutes(settings, record.id as string, record.hibernationIdleMinutes);
+        const idleMs = effectiveIdleMs(settings, record.id as string,
+          { idleMinutes: record.hibernationIdleMinutes, idleSeconds: record.hibernationIdleSeconds });
         await record.hibernator.collect(now, () => settings === this.hibernation && !this.packageCommit &&
-          !this.closing && record.status === "active", idleMinutes * 60_000);
+          !this.closing && record.status === "active", idleMs);
       } catch (error) {
         if (!record.controller.signal.aborted) this.logger.warn("插件休眠检查失败", { id: record.id, error });
       }
@@ -440,7 +474,10 @@ export class Runtime {
       const pin = (reason: string) => record.hibernator?.pin(reason);
       const get = (name: string, strict = true) => {
         alive();
-        if (!["web", "tools", "logger"].includes(name)) pin("使用其他服务或依赖");
+        // 只有明确列出的只读查询（服务 → 方法）不让插件常驻；其余服务依赖一律 pin 成常驻。
+        // 同一个服务既能查列表、也能注册长期回调（上下文提供器、人格转换器、渠道账号、游戏大厅），
+        // 睡着后回调跟着进程一起没了，所以按服务和具体方法列明，不整组放开、不按方法名推断。
+        if (!["web", "tools", "logger"].includes(name) && !HIBERNATION_QUERY_METHODS[name]) pin("使用其他服务或依赖");
         const value = lookup(name);
         if (value === undefined && strict) {
           record.missingDependencies.add(name);
@@ -520,6 +557,20 @@ export class Runtime {
               },
             }) };
           if (name === "sessions") facade = value.plugin(id, controller.signal, callTimeoutMs);
+          const queries = HIBERNATION_QUERY_METHODS[name];
+          if (queries) {
+            const guarded: any = {};
+            for (const key of Object.keys(facade)) {
+              const member = facade[key];
+              guarded[key] = typeof member === "function"
+                ? (...args: any[]) => {
+                    if (!queries.includes(key)) { alive(); pin("使用其他服务或依赖"); }
+                    return member.apply(facade, args);
+                  }
+                : member;
+            }
+            facade = guarded;
+          }
           Object.freeze(facade); facades.set(name, facade); return facade;
         }
         return value;
@@ -802,6 +853,7 @@ export class Runtime {
         const hibernationDeclaration = pluginHibernationDeclaration(manifest.hibernation);
         if (isolated && hibernationDeclaration) {
           if (hibernationDeclaration.idleMinutes !== undefined) record.hibernationIdleMinutes = hibernationDeclaration.idleMinutes;
+          if (hibernationDeclaration.idleSeconds !== undefined) record.hibernationIdleSeconds = hibernationDeclaration.idleSeconds;
 
           // 父插件开始停用或重载后（父级 controller 已取消），等待唤醒的子插件请求不再分发；
           // 慢兄弟在清理时也不能例外。
@@ -868,6 +920,8 @@ export class Runtime {
         this.optionalServices.refresh();
         await Promise.all(record.pending);
         if (dir) await this.children(record);
+        // 插件装上/重载后可按实际生效的阈值再排一次轮询（声明撤掉、改选都要回到 15 秒）
+        this.scheduleIdle();
         this.logger.info("插件加载", { id });
       } catch (error) {
         fail(error);
@@ -906,6 +960,7 @@ export class Runtime {
     if (loading) await loading;
     if (interrupted || record.status !== "failed") { record.status = "stopped"; record.error = undefined; }
     if (reason && this.pluginState.enabled(id)) { record.status = "blocked"; record.error = reason; }
+    this.scheduleIdle();
     this.logger.info("插件卸载", { id });
     for (const other of this.records.values())
       if (

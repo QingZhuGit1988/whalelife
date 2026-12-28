@@ -339,7 +339,7 @@ onUnmounted(() => {
       <div class="relative">
         <div
           :id="LOG_BOX_ID"
-          class="h-[calc(100dvh-25rem)] max-h-[60vh] min-h-40 overflow-auto overscroll-contain rounded-lg border border-white/10 bg-[#171923] p-4 font-mono text-[12px] leading-5 text-[#dce2ef] [color-scheme:dark] [scrollbar-color:#505974_transparent] [scrollbar-width:thin] md:h-[calc(100dvh-20rem)]"
+          class="scroll-compact h-[calc(100dvh-25rem)] max-h-[60vh] min-h-40 overflow-auto overscroll-contain rounded-lg border border-white/10 bg-[#171923] p-4 font-mono text-[12px] leading-5 text-[#dce2ef] [color-scheme:dark] md:h-[calc(100dvh-20rem)]"
           role="log"
           tabindex="0"
           aria-label="运行日志"

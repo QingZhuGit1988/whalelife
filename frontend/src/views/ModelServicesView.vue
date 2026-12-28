@@ -2243,7 +2243,7 @@ onMounted(load)
                             v-if="!modelList.details.length"
                             class="mt-1 text-xs text-muted-foreground"
                           >服务未返回任何模型，可手动填写模型标识。</p>
-                          <ul v-else class="mt-1 max-h-56 divide-y divide-border overflow-y-auto">
+                          <ul v-else class="scroll-compact mt-1 max-h-56 divide-y divide-border overflow-y-auto">
                             <li v-for="item in modelList.details" :key="item.id">
                               <button
                                 type="button"

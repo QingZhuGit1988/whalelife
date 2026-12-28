@@ -52,7 +52,7 @@ test("没有头像的人设显示仓库里的默认头像图片，有头像的�
 
   app.state.config.personas[0].avatar = "/api/persona/avatar?id=whale&v=abc";
   const withAvatar = renderPersonas(app);
-  assert.match(withAvatar, /class="avatar"><img src="\/api\/persona\/avatar\?id=whale&amp;v=abc"/);
+  assert.match(withAvatar, /class="avatar"><img src="\/api\/persona\/avatar\?id=whale&amp;v=abc"[^>]*data-avatar-fallback="1"/);
   assert.doesNotMatch(withAvatar, /class="avatar default"/);
 });
 
@@ -92,7 +92,7 @@ test("编辑区头像可点击更换：有文件选择框、默认头像提示�
   app.state.personaDrafts.whale.avatarPngBase64 = PNG_1X1;
   app.state.personaDrafts.whale.avatarPreview = "data:image/png;base64," + PNG_1X1;
   const picked = renderPersonas(app);
-  assert.match(picked, /class="persona-avatar"><img src="data:image\/png;base64,/);
+  assert.match(picked, /class="persona-avatar"><img src="data:image\/png;base64,[^"]+" alt="人设头像" data-avatar-fallback="1"/);
   assert.doesNotMatch(picked, /data-remove-avatar hidden/);
 
   // 已标记移除（未保存）：回到默认头像、隐藏移除按钮
@@ -388,10 +388,82 @@ test("头像选择并发与失败：最后一次操作生效、处理中禁止�
     assert.equal(draft.avatarPngBase64, before.avatarPngBase64);
     assert.ok(toasts.some((msg) => /无法读取这张图片/.test(msg)));
     assert.ok(renders >= 2);
+
+    // 5) 已保存状态选坏图：文件输入触发的 input 事件不能提前标脏；失败后保持已保存状态
+    draft.dirty = false;
+    delete draft.avatarPngBase64;
+    delete draft.avatarPreview;
+    draft.name = "鲸鲸";
+    draft.model = "";
+    draft.prompt = "你是鲸鲸。";
+    elements.name.value = "鲸鲸";
+    elements.model.value = "";
+    elements.prompt.value = "你是鲸鲸。";
+    const fileTarget = { matches: (selector: string) => selector === 'input[type="file"]' };
+    form.oninput({ target: fileTarget });
+    assert.equal(draft.dirty, false);
+    const p5 = change({ currentTarget: { files: [{ type: "image/png", size: 1024 }], value: "x" } });
+    await resolveRead(readers[4], "data:image/png;base64,BAD");
+    await p5;
+    assert.equal(draft.dirty, false);
+    assert.equal(draft.avatarPngBase64, undefined);
+    assert.equal(draft.prompt, "你是鲸鲸。");
+
+    // 6) 已有文字草稿时选坏图：保留文字与未保存状态
+    draft.dirty = true;
+    draft.prompt = "已有文字草稿";
+    elements.prompt.value = "已有文字草稿";
+    form.oninput({ target: { matches: () => false } });
+    const p6 = change({ currentTarget: { files: [{ type: "image/png", size: 1024 }], value: "x" } });
+    await resolveRead(readers[5], "data:image/png;base64,BAD");
+    await p6;
+    assert.equal(draft.dirty, true);
+    assert.equal(draft.prompt, "已有文字草稿");
+    assert.equal(elements.prompt.value, "已有文字草稿");
+    assert.equal(draft.avatarPngBase64, undefined);
+
+    // 7) 离开人格页后读图成功：只更新原草稿，不重绘当前页面（不重置使用配置里尚未保存的选择）
+    app.state.page = "bindings";
+    const rendersAway = renders;
+    const p7 = change({ currentTarget: { files: [{ type: "image/png", size: 1024 }], value: "x" } });
+    assert.equal(renders, rendersAway);
+    await resolveRead(readers[6], "data:image/png;base64,QkxVRQ==");
+    await p7;
+    assert.equal(renders, rendersAway);
+    assert.equal(draft.avatarPngBase64, "QkxVRQ==");
+    assert.match(draft.avatarPreview, /QkxVRQ==$/);
+    assert.equal(draft.dirty, true);
+    app.state.page = "personas";
   } finally {
     globalThis.fetch = originalFetch;
     g.document = saved.document;
     g.Image = saved.Image;
     g.FileReader = saved.FileReader;
   }
+});
+
+test("切版保护：仅头像的新建草稿与头像处理中同样纳入未保存修改", async () => {
+  const source = await readFile(new URL("../core/ui/app.js", import.meta.url), "utf8");
+  const controller = source.slice(source.indexOf("class ConsoleApp {"), source.indexOf("const app = new ConsoleApp();"));
+  const { escapeHTML } = await import(new URL("../core/ui/api.js", import.meta.url).href);
+  const app: any = Object.create(runInNewContext(controller + "\nConsoleApp.prototype", {
+    e: escapeHTML, api: async () => ({ items: [] }), localStorage: {}, location: { origin: "http://localhost" }, WebSocket: class {}, $: () => null,
+  }));
+  app.state = {
+    session: "s", messages: [], pendingImages: [], unsavedTextSessions: new Set(), chatDrafts: new Map(),
+    personaDrafts: { new: { name: "", model: "", prompt: "", dirty: true, avatarPngBase64: PNG_1X1 } },
+  };
+  assert.equal(app.switchLoss().join("、"), "未保存的人格修改");
+
+  // 空白新建不提示
+  app.state.personaDrafts.new = { name: "", model: "", prompt: "", dirty: false };
+  assert.equal(app.switchLoss().length, 0);
+
+  // 头像仍在读取时也要提示，避免整页切换丢失待完成选图
+  app.state.personaDrafts.new = { name: "", model: "", prompt: "", dirty: false, avatarProcessing: true };
+  assert.equal(app.switchLoss().join("、"), "未保存的人格修改");
+
+  // 已保存人格无改动时不提示
+  app.state.personaDrafts = { whale: { name: "鲸鲸", model: "", prompt: "正文", dirty: false } };
+  assert.equal(app.switchLoss().length, 0);
 });

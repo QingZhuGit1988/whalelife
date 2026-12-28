@@ -74,6 +74,38 @@ export function estimateTokens(text: string) {
 const cut = (text: string, n: number) => Array.from(text).slice(0, n).join("");
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
+// Event IDs are stable within a session, not globally unique. Bind a preview to
+// its source and complete text without changing stored IDs or shared references.
+const recordRevision = (item: any) =>
+  hash(JSON.stringify([item.session, item.id, item.kind, item.ts, item.text]));
+function inspectionPreview(item: any, query: string) {
+  if (item.kind === "plugin_context") return item;
+  const text = cut(item.text, 1500);
+  const preview = { ...item, text, record_revision: recordRevision(item) };
+  if (text === item.text) return preview;
+  const needle = query.trim();
+  let hit = needle && !text.includes(needle) ? item.text.indexOf(needle) : -1;
+  if (needle && hit < 0 && !item.text.includes(needle)) {
+    // Multi-word queries, aliases and case folding can match without a literal substring.
+    // Use the original segment offsets so normalization never shifts the displayed text.
+    const terms = new Set(words(needle));
+    for (const part of segmenter.segment(item.text)) {
+      if (!part.isWordLike) continue;
+      const value = part.segment.toLowerCase().normalize("NFKC");
+      if (terms.has(aliases[value] || value)) {
+        if (part.index + part.segment.length > text.length) hit = part.index;
+        break;
+      }
+    }
+  }
+  if (hit >= 0) {
+    const before = Array.from(item.text.slice(0, hit)).slice(-48).join("");
+    const after = cut(item.text.slice(hit), 132);
+    preview.match_excerpt = (before.length < hit ? "…" : "") + before + after +
+      (hit + after.length < item.text.length ? "…" : "");
+  }
+  return { ...preview, truncated: true };
+}
 const temporaryPlaceholder = (row: any) => row.type === "message" && row.role === "assistant" &&
   row.transient === true && row.text === TRANSIENT_REPLY;
 const excludedInputs = (state: { records: any[] }) => new Set<string>(
@@ -760,9 +792,9 @@ export class MemoryEngine {
       event_id: input.event_id + ":" + input.outcome,
     }, options);
   }
-  private async candidates(id: string, inspection?: MemoryInspection, opts?: SearchOptions) {
+  private async candidates(id: string, inspection?: MemoryInspection, opts?: SearchOptions, state?: ReturnType<typeof initial>) {
     const historyRevision = opts?.revision;
-    const s = await this.state(id),
+    const s = state ?? await this.state(id),
       rows = effectiveRows(id, await this.memory.readSession(id, Infinity, opts?.episodes), s);
     // Keep legacy experience records on disk, but do not recall the shortened
     // delivery summary again when the same communication has complete history.
@@ -1019,7 +1051,7 @@ export class MemoryEngine {
             .map(item => ({ ...item, freshness: this.freshness(item, s.settings.half_life_days) }));
     }
     return {
-      items: items.map(x => pagination && x.kind === "plugin_context" ? x : { ...x, text: cut(x.text, 1500) }),
+      items: items.map(x => pagination ? inspectionPreview(x, query) : { ...x, text: cut(x.text, 1500) }),
       ...pagination,
       trace: s.trace,
       usage: s.usage,
@@ -1028,16 +1060,45 @@ export class MemoryEngine {
       memberships: s.memberships,
     };
   }
-  async change(id: string, recordId: string, action: string, spaceId?: string) {
+  async inspectRecord(id: string, source: string, recordId: string, revision: string) {
+    // Never look up the supplied source directly. Leaving a space revokes access.
+    const matches = (await this.visible(id)).filter(item => item.session === source && item.id === recordId);
+    if (matches.length !== 1 || recordRevision(matches[0]) !== revision)
+      throw Error("记忆已变化或不可见，请刷新后重试");
+    return { text: matches[0].text };
+  }
+  async change(id: string, recordId: string, action: string, spaceId?: string,
+    target?: { source_session?: string; record_revision?: string }) {
     if (!["pin", "unpin", "archive", "restore", "share", "undo"].includes(action))
       throw Error("记忆操作无效");
-    const record = (await this.candidates(id)).find((x) => x.id === recordId);
-    if (!record) throw Error("记录不属于当前会话");
+    const { source_session: source, record_revision: revision } = target ?? {};
+    // The console always supplies a preview object, even for an old tab.
+    // Restoring a backup can remove all evidence of a previous same-ID share.
+    // Only direct host operations without a UI selection omit the object.
+    if (target !== undefined && (!source || !revision))
+      throw Error("无法确认所选记忆，请刷新整个控制台页面，重新选择后再操作。");
+    if (source !== undefined && source !== id) throw Error("共享记录只读，请在原会话中操作");
+    const checkTarget = async (s: ReturnType<typeof initial>, spaces?: any[]) => {
+      const records = (await this.candidates(id, undefined, undefined, s)).filter(x => x.id === recordId);
+      if (!records.length) throw Error("记录不属于当前会话");
+      if (records.length !== 1) throw Error("记忆编号重复，无法确定操作对象");
+      if (source !== undefined || revision !== undefined) {
+        if (source !== id || revision !== recordRevision(records[0]))
+          throw Error("记忆已变化，请刷新后重试");
+      } else {
+        // Direct host calls without a preview still reject ambiguous references,
+        // including those in a space the session has since left.
+        const allSpaces = spaces ?? (await this.spaceData()).spaces;
+        if (allSpaces.some((space: any) =>
+          space.refs.some((ref: any) => ref.session !== id && ref.record === recordId)))
+          throw Error("共享记忆与本地记录编号相同，请刷新控制台后在原会话操作");
+      }
+    };
     if (action === "share")
       return this.memory.serial(async () => {
-        await this.valid(id);
         const s = await this.state(id),
           data = await this.spaceData();
+        await checkTarget(s, data.spaces);
         const space = data.spaces.find(
           (x: any) => x.id === spaceId && s.memberships.includes(x.id),
         );
@@ -1054,7 +1115,11 @@ export class MemoryEngine {
         );
         return { ok: true };
       });
-    await this.update(id, (s) => {
+    // A legacy session may have history but no index entry. Reject an unknown
+    // target before update() would create metadata, and recheck in the write queue.
+    if (!(await this.memory.sessionMeta(id))) await checkTarget(await this.state(id));
+    await this.update(id, async (s) => {
+      await checkTarget(s);
       let item = s.records.find((x) => x.id === recordId);
       if (!item) {
         item = {

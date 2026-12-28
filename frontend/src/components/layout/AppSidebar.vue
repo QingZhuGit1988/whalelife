@@ -108,7 +108,7 @@ function pageHref(path: string) {
       </span>
     </a>
 
-    <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-3 [scrollbar-color:var(--input)_transparent] [scrollbar-width:thin]">
+    <div class="scroll-compact min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-3">
       <template v-for="group in navigation" :key="group.label">
         <p class="px-3 pb-1.5 pt-3 text-[11px] font-semibold leading-4 tracking-wider text-muted-foreground">
           {{ group.label }}

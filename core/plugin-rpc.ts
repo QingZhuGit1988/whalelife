@@ -4,6 +4,7 @@
  */
 import { receiveMessageOnPort, type MessagePort } from "node:worker_threads";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { currentToolCall, inToolCall } from "./tool-caller.ts";
 
 type Packet = Record<string, any>;
 type Encoding = "external" | "reply" | "mirror" | "refresh" | "passive";
@@ -186,6 +187,10 @@ export class PluginRPC {
   }
   private send(message: Packet) {
     if (this.ended) throw this.ended;
+    if (message.type === "request") {
+      const caller = currentToolCall();
+      if (caller) message.toolCall = caller;
+    }
     this.transport.send(message);
   }
   encode(value: any, seen = new Set<object>(), origin: Encoding = "external", path?: Settlement, getter = false): any {
@@ -478,6 +483,12 @@ export class PluginRPC {
       return;
     }
     if (message.type !== "request") return;
+    // A nested sync wait can dispatch an unrelated request. Always enter the
+    // packet's own context, including when it has no calling tool.
+    const caller = typeof message.toolCall === "string" ? message.toolCall : undefined;
+    inToolCall(caller, () => this.handleRequest(message));
+  }
+  private handleRequest(message: Packet) {
     try {
       const object = this.objects.get(message.target);
       if (!object) throw Error("插件接口引用已失效");
@@ -516,7 +527,7 @@ export class PluginRPC {
       else throw Error("未知插件接口操作");
       if (result instanceof DeferredSyncReply) {
         this.forward(message, result.reply);
-        return;
+        return result.reply;
       }
       if (result instanceof Promise && inputs !== undefined) {
         this.callInputs.set(message.id, inputs);
@@ -525,6 +536,8 @@ export class PluginRPC {
       }
       this.flush();
       this.send({ type: "reply", id: message.id, sync: message.sync, ok: true, value: this.encode(result, undefined, "reply") });
+      // Keep the local caller reference only for the lifetime of this handler.
+      if (result instanceof Promise) return result;
     } catch (error) {
       this.send({ type: "reply", id: message.id, sync: message.sync, ok: false, value: this.encode(Error(messageOf(error))) });
     }

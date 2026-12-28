@@ -16,10 +16,13 @@ import { togglePassword } from "./console-access.js";
 import { extensionPage, extensionNavigation, extensionActiveKey, extensionSignature, updateExtensionContent } from "./extensions.js";
 import {
   renderOverview,
+  renderOverviewSummary,
   bindOverview,
   renderBindings,
   bindBindings,
+  syncBindingEditors,
   refreshBindingSession,
+  updateSessionChoice,
   renderPlugins,
   bindPlugins,
   renderChat,
@@ -37,6 +40,7 @@ if (typeof document !== "undefined") {
     const img = event?.target;
     if (img && img.tagName === "IMG" && img.hasAttribute?.("data-avatar-fallback") && img.dataset?.avatarFallbackApplied !== "1") {
       img.dataset.avatarFallbackApplied = "1";
+      img.closest?.(".avatar, .persona-avatar, .mini-avatar")?.classList?.add("default");
       img.src = DEFAULT_PERSONA_AVATAR;
     }
   }, true);
@@ -472,10 +476,14 @@ class ConsoleApp {
     }
   }
   async load() {
+    const previous = this.state.config;
     const config = await api("/api/model-config");
     const status = await api("/api/status");
-    this.state.status = status;
-    this.state.config = config;
+    // 读取期间可能已经收到了保存回执，不能把旧版本放回表单。
+    if (this.state.config === previous) {
+      this.state.status = status;
+      this.state.config = config;
+    }
     await this.syncSession();
   }
   async login() {
@@ -509,7 +517,9 @@ class ConsoleApp {
     this.connect("logs");
   }
   async refreshStatus() {
-    this.state.status = await api("/api/status");
+    const config = this.state.config;
+    const status = await api("/api/status");
+    if (this.state.config === config) this.state.status = status;
   }
   async useSession(id) {
     if (this.state.chatBusy || this.sessionChanging) throw Error("请等待当前操作结束后切换会话");
@@ -517,7 +527,9 @@ class ConsoleApp {
     this.updateChatControls();
     try {
       await this.syncSession({ id });
-      this.render();
+      if (this.state.page === "bindings" && this.bindingFieldsDirty)
+        refreshBindingSession(this, { applied: true });
+      else this.render();
     } finally {
       this.sessionChanging = false;
       this.updateChatControls();
@@ -1189,6 +1201,11 @@ class ConsoleApp {
     this.syncing = true;
     try {
       await this.load();
+      // 会话列表返回时，用户可能已在首屏选好人格或模型。
+      if (this.state.page === page && page === "bindings" && this.bindingsDirty) {
+        if (!this.sessionChanging) refreshBindingSession(this);
+        return;
+      }
       if (this.state.page === page && !this.state.chatBusy &&
           !(page === "overview" && this.content.querySelector("[data-console-access] :focus"))) this.render();
     } catch (error) {
@@ -1282,13 +1299,39 @@ class ConsoleApp {
       ),
     };
   }
-  async saveConfig(next) {
+  async saveConfig(next, { bindingsOnly = false } = {}) {
+    const before = this.state.config;
     const result = await api("/api/model-config", next);
-    this.state.config = result;
+    if (this.state.config === before) {
+      this.state.config = result;
+      // 使用配置也走此入口。即使状态暂时不可用，聊天也要用已确认的人格。
+      if (next.activePersona && this.state.status) {
+        const active = result.personas.find(p => p.id === result.activePersona);
+        if (active) Object.assign(this.state.status, { persona: active.id, personaName: active.name });
+      }
+    }
     this.state.probes = {};
-    await this.refreshStatus();
-    this.render();
-    this.toast("配置已保存，将用于下一次请求");
+    // 写入已确认。后续读取失败不能让编辑器拿旧版本再次提交。
+    try {
+      const current = this.state.config;
+      if (current.revision !== result.revision) {
+        const latest = await api("/api/model-config");
+        if (this.state.config === current) this.state.config = latest;
+      }
+      // 只沿用本窗口刚确认的绑定修改。状态栏刷新较慢时，编辑器也能立即保存。
+      if (bindingsOnly && before.revision === next.revision)
+        syncBindingEditors(this, before, result.revision);
+      await this.refreshStatus();
+      this.toast("配置已保存，将用于下一次请求");
+    } catch {
+      this.toast("配置已保存，刷新状态失败，请稍后刷新核对，无需重复保存。", true);
+    }
+    const { page } = this.state;
+    if (page === "overview") {
+      // 保留概览下方正在编辑的网络、访问设置。
+      const summary = this.content.querySelector("[data-overview-summary]");
+      if (summary) summary.innerHTML = renderOverviewSummary(this);
+    } else if (page === "chat" || (page === "bindings" && !this.bindingsDirty)) this.render();
   }
   toast(message, error = false) {
     clearTimeout(this.toastTimer);
@@ -1572,6 +1615,8 @@ class ConsoleApp {
       `<i class="status-dot" style="${online ? "" : "background:#c5ac72"}"></i> ${online ? "核心已连接" : "正在连接"}`;
   }
   updateChatControls() {
+    const session = $("active-session");
+    if (session) updateSessionChoice(this, session, $("apply-session"));
     const activePersona = $("active-persona");
     if (activePersona)
       activePersona.disabled =
@@ -1625,8 +1670,9 @@ class ConsoleApp {
     const drafts = this.state.personaDrafts || {};
     // 只有实际输入了内容的新建草稿才提示，空白新建不误报。
     const hasDirtyDraft = Object.entries(drafts).some(([key, draft]) => {
-      if (!draft?.dirty) return false;
-      if (key === "new" && !String(draft.name || "").trim() && !draft.model && !String(draft.prompt || "").trim()) return false;
+      const avatarPending = draft?.avatarPngBase64 !== undefined || draft?.avatarProcessing === true;
+      if (!draft?.dirty && !avatarPending) return false;
+      if (key === "new" && !String(draft.name || "").trim() && !draft.model && !String(draft.prompt || "").trim() && !avatarPending) return false;
       return true;
     });
     if (hasDirtyDraft) items.push("未保存的人格修改");
@@ -1687,6 +1733,17 @@ class ConsoleApp {
   }
   savePendingAttachments(newest) {
     const entries = this.state.pendingAttachmentsBySession;
+    // 一条待确认都没有了：直接删键，别再写 "{}"——会话存储被别的数据占满时，
+    // 连两个字节也写不进去，会把 saveFailed 重新立起来，发送成功后警告一直挂着。勘 2026-12-27
+    if (!Object.values(entries).some((list) => (list || []).length)) {
+      try {
+        sessionStorage.removeItem(pendingAttachmentsKey);
+        this.pendingAttachmentsSaveFailed = false;
+      } catch {
+        this.pendingAttachmentsSaveFailed = true;
+      }
+      return;
+    }
     const imageRounds = Object.values(entries).flat().reverse()
       .filter(entry => entry.images.length)
       .sort((a, b) => b.at - a.at || Number(b === newest) - Number(a === newest));
@@ -1793,9 +1850,28 @@ class ConsoleApp {
   }
   renderPendingAttachments() {
     const session = this.state.session;
-    const list = this.state.pendingAttachmentsBySession[session] || [];
+    // 刚发出去、这一轮还在跑的那条不算「待确认」：发送时就记下它是为了刷新后还能找回，
+    // 不滤掉的话消息一发出去，输入框下面就冒出「上次那一轮的图还没确认」。勘 2026-12-27
+    const inflight = this.pendingSend?.session === session ? this.pendingSend.clientId : null;
+    // 键按滤之前的下标算：pendingRoundKey 对没有 clientId 的老条目用 idx+下标，
+    // 先 filter 再编号会让下标错位，按钮带着错键回来，restorePendingRound 找不到人、点了没反应。勘 2026-12-27
+    const all = (this.state.pendingAttachmentsBySession[session] || [])
+      .map((entry, index) => ({ entry, key: this.pendingRoundKey(entry, index) }));
+    const list = all.filter(({ entry }) => !inflight || entry.clientId !== inflight);
+    // 恢复/丢弃按钮跟着那一轮一起藏，但存储警告不能跟着藏：会话存储写不下时图只在当前页面里，
+    // 刷新就没了，得让用户刷新前看见。核销成功、那条从列表里清掉并重写存储后，警告自然消失。勘 2026-12-27
+    const inflightWarning = all
+      .filter(({ entry }) => inflight && entry.clientId === inflight && entry.imagesDegraded === true)
+      .map(({ entry }) => entry.images.length
+        ? '<p class="pending-note" role="alert">这一轮的图只在当前页面有效，刷新后无法恢复</p>'
+        : '<p class="pending-note" role="alert">这一轮的图未能保存，刷新后无法恢复</p>')
+      .join("");
+    const anyPending = Object.values(this.state.pendingAttachmentsBySession || {})
+      .some((list) => (list || []).length);
+    const warning = (this.pendingAttachmentsSaveFailed && anyPending
+      ? '<p class="pending-note" role="alert">待确认附件未能保存，刷新前请处理。</p>' : "") + inflightWarning;
     let banner = $("pending-attachments");
-    if (!list.length) {
+    if (!list.length && !warning) {
       banner?.remove?.();
       return;
     }
@@ -1806,10 +1882,7 @@ class ConsoleApp {
       banner.id = "pending-attachments";
       input.before(banner);
     }
-    const warning = this.pendingAttachmentsSaveFailed
-      ? '<p class="pending-note" role="alert">待确认附件未能保存，刷新前请处理。</p>' : "";
-    banner.innerHTML = warning + list.map((pending, index) => {
-      const key = this.pendingRoundKey(pending, index);
+    banner.innerHTML = warning + list.map(({ entry: pending, key }, index) => {
       const when = list.length > 1
         ? (index === list.length - 1 ? "最近那一轮" : "更早的一轮")
         : "上次那一轮";
@@ -2029,7 +2102,9 @@ class ConsoleApp {
     this.updateChatControls();
     try {
       await this.syncSession({ create: true });
-      this.render();
+      if (this.state.page === "bindings" && this.bindingFieldsDirty)
+        refreshBindingSession(this, { applied: true });
+      else this.render();
     } catch (error) {
       this.toast(error.message, true);
     } finally {

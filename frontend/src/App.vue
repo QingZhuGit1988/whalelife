@@ -5,12 +5,16 @@
 -->
 <script setup vapor lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
+import { ConfigProvider } from 'reka-ui'
 import LoginScreen from './components/layout/LoginScreen.vue'
 import AppShell from './components/layout/AppShell.vue'
 import ConsoleSwitchConfirm from './components/layout/ConsoleSwitchConfirm.vue'
 import { api, onUnauthorized } from './lib/api'
 import { ensureSessionInitialized } from './lib/session-init'
 import { applyTheme, watchSystemTheme } from './lib/theme'
+
+// 根元素已预留滚动条位置时，Reka 仍锁定页面，但无需再给 body 补右侧内边距。
+const compensateScrollbar = !CSS.supports('scrollbar-gutter: stable')
 
 const gate = ref<"checking" | "login" | "ready">("checking")
 const status = ref<any>(null)
@@ -64,7 +68,9 @@ onUnmounted(() => {
     >
       正在连接本机核心…
     </div>
-    <AppShell v-else :status="status" :degraded="degraded" @refresh="loadStatus" />
+    <ConfigProvider v-else :scroll-body="compensateScrollbar">
+      <AppShell :status="status" :degraded="degraded" @refresh="loadStatus" />
+    </ConfigProvider>
     <ConsoleSwitchConfirm />
   </div>
 </template>

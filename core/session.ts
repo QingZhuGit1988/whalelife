@@ -14,6 +14,7 @@ import { glmToolProvider } from "./glm-compat.ts";
 import { reasoningLanguageMessages } from "./reasoning-language.ts";
 import { EmptyModelResponseError, incompleteToolMessage, ToolStreamGuard } from "./model-response-error.ts";
 import { requestsProtocolExample, ToolProtocolStream } from "./tool-protocol-stream.ts";
+import { HistoryReply, historyLiteralInputs, requestsHistoryExample } from "./history-reply.ts";
 import { promptText, toolContentMessage, TOOL_CONTENT_LIMITS } from "./tool-content.ts";
 import { channelImageParts, containsAttachedImageBytes, isUnsupportedChannelImage, safeChannelDescription, withPrivateChannelImages } from "./channel-images.ts";
 import type { ChannelImage, ChatMessage, InferencePerformance, TransientContext, SessionBackgroundInput, SessionBackgroundReceipt } from "./plugin-api.ts";
@@ -31,6 +32,7 @@ import { attribution, historyTail, originNote, originOf, speakerOf, speakerText,
 import { normalizeSenderProfile } from "./sender-profile.ts";
 import { SessionQueue, type QueuePolicy } from "./session-queue.ts";
 import { TRANSIENT_REPLY, type ToolTurn } from "./tool-retention.ts";
+import { ToolCallers } from "./tool-caller.ts";
 import type { TurnInput, TurnMessage } from "./turn-input.ts";
 import { resolveModelContext } from "./model-context.ts";
 import { diaryContext, waitingForDiaryHistory, type DiaryContext } from "./memory-diary.ts";
@@ -124,7 +126,7 @@ export class Sessions {
   channelOperations = new Map<string, number>();
   private controller = new AbortController();
   private flights = new Set<Promise<unknown>>();
-  private identities = new Map<string, Record<string, any>>();
+  private toolCallers = new ToolCallers();
   root: string;
   config: any;
   services: any;
@@ -439,15 +441,17 @@ export class Sessions {
     const captured = this.captureRoute(id, route);
     return this.dispatch(id, captured.signal, () => this.runChat(id, text, onChunk, captured.signal!, onContext, expectedPersona, captured, transient, { transient: !!task }, input, isolated, task, images), queue);
   }
-  /** Capture arrival metadata before any asynchronous routing or queue wait. */
-  async outgoingIdentity(id: string, route: ChannelRoute) {
-    const active = this.identities.get(id);
-    if (active) return { ...active };
-    try { return { ...await personaIdentity(this.root, this.config, route.persona), timezone: route.timezone }; }
-    catch {
-      this.services.logger.warn("发送消息的人格版本不可读取，仅保留会话归属");
-      return { timezone: route.timezone };
-    }
+  /** Capture the caller at send(), before the channel resolves the destination or waits in a queue. */
+  captureOutgoingIdentity(route: ChannelRoute) {
+    const caller = this.toolCallers.current();
+    return async (id: string) => {
+      if (caller?.sessionId === id) return caller.sender;
+      try { return { ...await personaIdentity(this.root, this.config, route.persona), timezone: route.timezone }; }
+      catch {
+        this.services.logger.warn("发送消息的人格版本不可读取，仅保留会话归属");
+        return { timezone: route.timezone };
+      }
+    };
   }
   captureRoute(id: string, route?: ChannelRoute): ChannelRoute {
     const initial = route ?? { ...this.config.channels.web, channel: "web", account: "local", peer: id };
@@ -466,7 +470,15 @@ export class Sessions {
   dispatchIncoming<T>(id: string, route: ChannelRoute, run: (generate: (text: string) => Promise<string>, turn: ToolTurn) => Promise<T>, input?: TurnInput): Promise<T> {
     const captured = this.captureRoute(id, route);
     const turn: ToolTurn = { transient: false };
-    return this.dispatch(id, captured.signal, () => run(text => this.runChat(id, text, () => {}, captured.signal!, undefined, captured.persona, captured, false, turn, input), turn), { wait: true });
+    const generate = (text: string, signal = captured.signal!) =>
+      this.runChat(id, text, () => {}, signal, undefined, captured.persona, captured, false, turn, input);
+    const progress = captured.progress;
+    // Duplicate receipts never call generate, so they cannot attach to a live preview.
+    const start = progress ? (text: string) => {
+      input?.setResetHandler(() => progress.push({ type: "reset" }));
+      return progress.observe(captured.signal!, signal => generate(text, signal));
+    } : generate;
+    return this.dispatch(id, captured.signal, () => run(start, turn), { wait: true });
   }
   private async runChat(
     id: string,
@@ -549,7 +561,7 @@ export class Sessions {
       signal.throwIfAborted();
       const p = await persona(this.root, this.config, channel.persona);
       const contextScope = isolated ? "isolated" as const : task ? "task" as const : undefined;
-      this.identities.set(id, { persona_id: p.id, persona_name: p.name, persona_revision: p.revision, timezone: zone });
+      const toolSender = { persona_id: p.id, persona_name: p.name, persona_revision: p.revision, timezone: zone };
       const policy = contextPolicy(this.config.memory, meta?.context);
       await execution?.write("context", { persona: p.id, provider: p.provider.id, model: p.provider.model,
         model_id: p.provider.model_id || p.provider.model,
@@ -750,8 +762,8 @@ export class Sessions {
       if (imageBytes > IMAGE_LIMITS.totalBytes)
         throw Error("本轮图片合计 " + (imageBytes / 1048576).toFixed(1) + "MiB，超过 16MiB 上限，请分几次发或先压缩");
       const imageDetail: "auto" | "low" = imageBytes > IMAGE_LIMITS.softBytes ? "low" : "auto";
-      const assemble = (rows = recent, compressed = shortSummary) => {
-        const frame = contextFrame(materials(compressed), rows, historyReference, timing(), layout);
+      const assemble = (rows = recent, compressed = shortSummary, historyLabels?: Set<string>) => {
+        const frame = contextFrame({ ...materials(compressed), historyLabels }, rows, historyReference, timing(), layout);
         frame.messages.push(transient
           ? { role: "user", content: temporaryInput }
           : { role: "user", content: currentText });
@@ -849,7 +861,9 @@ export class Sessions {
       }
       if ((!legacy || task) && requestTokens(assembled()) > requestBudget)
         throw Error((memoryNotice ? memoryNotice + " " : "") + "当前上下文已达到模型容量，原文已保留。请在使用配置中选择新会话、调整模型容量或启用日记压缩；不会自动删减历史或切换会话。");
-      const frame = assemble();
+      // Collect only labels actually sent in this conversation, never budget probes or technical tasks.
+      const labels = new Set<string>();
+      const frame = assemble(recent, shortSummary, transient ? undefined : labels);
       const requireReasoning = thinkingToolHistory(p.provider, toolList) || historyReference === true;
       const messages: any[] = frame.messages;
       // The history/diary decision is final. A provider cannot displace history,
@@ -890,6 +904,7 @@ export class Sessions {
       let final = "";
       let originalProtocolReply: string | undefined;
       let literalExample = requestsProtocolExample(text);
+      const userInputs = [text];
       const offeredNames = new Set<string>(toolList.map((item: any) => item.function.name));
       let measured: any = null;
       let metrics: InferencePerformance | undefined;
@@ -918,6 +933,7 @@ export class Sessions {
         for (const message of await input.take()) {
           signal.throwIfAborted();
           literalExample ||= requestsProtocolExample(message.text);
+          userInputs.push(message.text);
           const row = inputRow(message);
           // 接收时就落过盘的，这里不再写一遍；排队中的轮次还没挂 persister，由这里补
           if (!input.persisted(message.messageId)) await memory.appendEvent(row);
@@ -932,6 +948,7 @@ export class Sessions {
       };
       // Completion is the model's decision; cancellation, permissions and context capacity still apply.
       let receivedResponse = false;
+      let privatePreview = false;
       for (let round = 0; ; round++) {
         turn.round = round + 1;
         while (input?.hasPending()) await consumeInput();
@@ -973,8 +990,19 @@ export class Sessions {
           }
         }
         diagnostics?.event("context.change", { operation: "refresh", source: "clock", after: requestTime, round: turn.round });
-        const stream = activeTools.length && !literalExample ? new ToolProtocolStream(onChunk) : undefined;
         const showReasoning = !transient && !turn.transient && !isolated && !channelPictures.length;
+        // A temporary reference may later leave the request to make room,
+        // but previous model outputs can still depend on it.
+        const progress = route?.progress;
+        if (progress && (reference || !showReasoning)) privatePreview = true;
+        const displayChunk = progress && !privatePreview
+          ? (text: string) => progress.push({ type: "chunk", round: round + 1, text }) : onChunk;
+        const historyReply = labels.size && !userInputs.some(requestsHistoryExample)
+          ? new HistoryReply(labels, historyLiteralInputs(userInputs, diaryApplied ? diary.remaining : short.remaining,
+            recent.length, source), displayChunk) : undefined;
+        const display = historyReply?.push ?? displayChunk;
+        const stream = activeTools.length && !literalExample ? new ToolProtocolStream(display) : undefined;
+        const emit = stream?.push ?? display;
         // Mark image requests before sending. A provider may reject the first
         // attempt and continue with a temporary caption instead of a reply.
         if (round === initialRound && sampleKey && !transient)
@@ -985,9 +1013,10 @@ export class Sessions {
           reply = await llm.chat({
             provider: activeTools.length ? glmToolProvider(p.provider) : p.provider, messages, tools: activeTools,
             includePerformance: true,
-            onChunk: channelPictures.length ? undefined : stream?.push ?? onChunk, signal: requestSignal,
+            session_id: id,
+            onChunk: channelPictures.length ? undefined : emit, signal: requestSignal,
             ...(layout === "claude" && frame.volatileStart !== undefined ? { cacheVolatileStart: frame.volatileStart } : {}),
-            ...(showReasoning && route?.onReasoning && {
+            ...(showReasoning && !privatePreview && route?.onReasoning && {
               onReasoning: (text: string, replace?: boolean) => route.onReasoning!(text, round + 1, replace),
             }),
             ...(channelPictures.length && { privateChannelImages: true }),
@@ -1015,7 +1044,10 @@ export class Sessions {
             await execution?.write("channel_image_fallback", { round: turn.round, messages: channelPictures.length });
             continue;
           }
-          if (!requestSignal.aborted) stream?.interrupted();
+          if (!requestSignal.aborted) {
+            stream?.interrupted();
+            historyReply?.finish();
+          }
           if (channelPictures.length && echoesPictures(error instanceof Error ? error.message : String(error)))
             throw Error("模型返回了原始图片数据，已停止本轮");
           throw error;
@@ -1030,11 +1062,14 @@ export class Sessions {
               batch.add(call.id);
             }
           }
-          if (reply.text) (stream?.push ?? onChunk)(reply.text);
+          if (reply.text) emit(reply.text);
         }
         // Structured calls are authoritative, even when the provider also
         // supplied literal markup in content. Never construct calls from text.
-        if (reply.toolCalls.length) stream?.flushUnclassified();
+        if (reply.toolCalls.length) {
+          stream?.flushUnclassified();
+          historyReply?.finish();
+        }
         metrics = performanceSnapshot(reply.performance);
         const completion = toolStream.inspect(reply);
         await execution?.write("model_result", { round: turn.round, elapsed_ms: Date.now() - modelStarted,
@@ -1062,21 +1097,24 @@ export class Sessions {
           // Seal synchronously after the last await. Unsent candidates never enter history.
           if (input && !input.tryFinish()) {
             stream?.flushUnclassified();
+            historyReply?.finish();
             // 这段回复不会进存档，界面上也得撤掉，否则刷新前后不一致
             input.notifyReset();
             continue;
           }
           final = reply.text;
-          if (typeof final !== "string" || !final.trim())
-            throw new EmptyModelResponseError(reply.finish_reason,
-              typeof reply.reasoning_content === "string" && !!reply.reasoning_content.trim());
-          if (stream) {
+          if (stream && typeof final === "string") {
             final = stream.finish(reply.text, offeredNames);
             if (final !== reply.text) {
               if (!transient && !turn.transient) originalProtocolReply = reply.text;
               logger.warn("模型在正文中返回了工具调用标记", { session: id, round: turn.round });
             }
           }
+          historyReply?.finish();
+          if (historyReply && typeof final === "string") final = historyReply.project(final);
+          if (typeof final !== "string" || !final.trim())
+            throw new EmptyModelResponseError(reply.finish_reason,
+              typeof reply.reasoning_content === "string" && !!reply.reasoning_content.trim());
           if (showReasoning && route?.includeFinalReasoning && typeof reply.reasoning_content === "string" && reply.reasoning_content.trim())
             turn.finalReasoning = reply.reasoning_content;
           break;
@@ -1106,11 +1144,17 @@ export class Sessions {
           const toolSignal = mediaSignals.length ? AbortSignal.any([signal, ...mediaSignals]) : signal;
           toolSignal.throwIfAborted();
           const toolOrigin = (registrations ?? tools.entries)?.get(call.name)?.origin;
+          // Only host-offered metadata; never forward model call IDs, args, results or errors.
+          const known = progress && offeredNames.has(call.name);
+          const step = progress && { type: "tool" as const, round: round + 1, stepId: `${round + 1}-${index + 1}`,
+            name: known ? call.name : "[未注册工具]", ...(known && toolOrigin?.action && { label: toolOrigin.action }) };
           let result;
           superseded ||= input?.hasPending() ?? false;
           const factWrite = FACT_WRITE_TOOLS.has(call.name);
           // Also guard calls already in this batch or returned despite the narrower tool list.
-          if (superseded || (factWriteRejected && factWrite)) {
+          const skipped = superseded || (factWriteRejected && factWrite);
+          if (step && !skipped) progress.push({ ...step, status: "started" });
+          if (skipped) {
             result = superseded
               ? { ok: false, executed: false, reason: "user_input_appended",
                   result: "未执行：用户补充了消息，请结合补充内容重新判断是否仍需调用此工具。" }
@@ -1130,13 +1174,13 @@ export class Sessions {
             if (route?.describeImages) executedToolIds.add(call.id);
             const toolSession = factWrite || call.name === "recall_memory"
               ? { ...session, [memoryTurn]: memorySnapshot } : session;
-            const runTool = () => tools.call(
+            const runTool = () => this.toolCallers.run(id, toolSender, () => tools.call(
               call.name,
               toolArgs[index],
               mediaSignals.length ? { ...toolSession, signal: toolSignal } : toolSession,
               call.id,
               turn,
-            );
+            ));
             result = await (channelPictures.length ? withPrivateChannelImages(runTool, channelPictures.flatMap(row => row.images)) : runTool());
           } catch (error: any) {
             if (channelPictures.length && echoesPictures(String(error?.message ?? error)))
@@ -1148,6 +1192,7 @@ export class Sessions {
               tool: turn.transient && !toolOrigin ? "[未注册工具]" : call.name, error: result.result,
               ...(turn.transient ? {} : { arguments: call.arguments }) });
           }
+          if (step) progress.push({ ...step, status: skipped ? "skipped" : result.ok ? "completed" : "failed" });
           if (!superseded && !result.ok && factWrite && !factWriteRejected) {
             // Keep the original scoped tools, including any plugin's completion action.
             factWriteRejected = true;
@@ -1241,7 +1286,7 @@ export class Sessions {
       // Host-owned file diagnostics contain no message text, attachment or absolute path.
       // Keep them even when the exception itself must be hidden for a private turn.
       const storage = storageFailureDetails(error);
-      const reportedError = channelPictures.length || route?.images?.length
+      const reportedError = route?.progress && signal.aborted ? Error("本轮已取消") : channelPictures.length || route?.images?.length
         ? channelFailureReason(error, logger.secrets) : error;
       diagnostics?.event("execution.error", { error: reportedError, ...(storage ? { storage } : {}) });
       await execution?.write("error", { round: turn.round,
@@ -1250,7 +1295,6 @@ export class Sessions {
       throw error;
     } finally {
       if (toolScopeId) tools.closeIsolatedContext(toolScopeId);
-      this.identities.delete(id);
       input?.closeInput();
       diagnostics?.event("execution.end", { status: signal.aborted ? "cancelled" : executionStatus });
       await execution?.end(signal.aborted ? "cancelled" : executionStatus);

@@ -13,6 +13,8 @@ import {
   sessionName,
 } from "./api.js";
 import { icon, whale } from "./icons.js";
+import { syncModelBinding } from "./models.js";
+import { syncPersonaBinding } from "./personas.js";
 import { bindManagementIcons } from "./plugin-store.js";
 import { renderContextMeter } from "./context.js";
 import { bindHostUpdate, hostUpdateContent } from "./host-updates.js";
@@ -34,15 +36,13 @@ const activeChat = (app) => {
     (m) => m.id === (persona?.model || app.state.config.bindings.chat),
   );
 };
-export function renderOverview(app) {
+export function renderOverviewSummary(app) {
   const { status: s, config: c } = app.state;
   const chat = activeChat(app);
   const embed = c.models.find((m) => m.id === c.bindings.embedding);
   const extensions = extensionPlugins(s);
   const active = extensions.filter((p) => p.status === "active").length;
-  return `<div class="page-heading"><div><div class="eyebrow">YOUR LOCAL WORKSPACE</div><h1>欢迎回来</h1><p>鲸鲸已就绪。模型、记忆与插件，都在这里。</p></div><div class="heading-actions"><span class="badge green"><i class="status-dot"></i>核心运行中</span></div></div>
- <section class="host-update panel" aria-label="WhaleLife 本体更新" data-host-update>${hostUpdateContent(app)}</section>
- <div class="stats-grid">${[
+  return `<div class="stats-grid">${[
    [
      "可用模型",
      availableModels(c).length + "",
@@ -103,7 +103,13 @@ export function renderOverview(app) {
    )
    .join(
      "",
-   )}<div class="hint" style="margin-top:22px">${icon("info")}<span>连接测试结果可在模型服务页面查看。使用配置只会切换之后发起的请求。</span></div></div></section></div>
+   )}<div class="hint" style="margin-top:22px">${icon("info")}<span>连接测试结果可在模型服务页面查看。使用配置只会切换之后发起的请求。</span></div></div></section></div>`;
+}
+export function renderOverview(app) {
+  const c = app.state.config;
+  return `<div class="page-heading"><div><div class="eyebrow">YOUR LOCAL WORKSPACE</div><h1>欢迎回来</h1><p>鲸鲸已就绪。模型、记忆与插件，都在这里。</p></div><div class="heading-actions"><span class="badge green"><i class="status-dot"></i>核心运行中</span></div></div>
+ <section class="host-update panel" aria-label="WhaleLife 本体更新" data-host-update>${hostUpdateContent(app)}</section>
+ <div data-overview-summary>${renderOverviewSummary(app)}</div>
  <section class="panel startup-preference" aria-labelledby="console-preferences-title"><div class="panel-header"><h2 id="console-preferences-title">控制台设置</h2></div>
  <div class="panel-body"><fieldset data-startup-controls aria-labelledby="console-preferences-title"${app.pendingOpenBrowser !== undefined || app.consoleAccess?.saving ? " disabled" : ""}>
  <div class="pref-row"><div class="pref-info"><label class="pref-title" for="open-browser-on-start">启动时自动打开控制台</label>
@@ -163,8 +169,18 @@ function bindingSessionOptions(app) {
   return sessions.map(item => `<option value="${e(item.id)}" ${item.id === app.state.session ? "selected" : ""}>${e(item.name || item.id)}${item.id === app.state.session ? "（正在使用）" : ""}</option>`).join("");
 }
 
-// 解码结束后可能已在编辑模型或人格，只刷新会话信息，保留用户另选但尚未应用的选项。
-export function refreshBindingSession(app) {
+export function updateSessionChoice(app, select, apply, errorBox) {
+  select.disabled = app.state.chatBusy || !!app.sessionChanging;
+  apply.disabled = select.disabled || !select.value || (select.value === app.state.session && !app.sessionFollowPaused);
+  if (errorBox && app.sessionFollowPaused) {
+    errorBox.textContent = select.value
+      ? "有未发图片，当前窗口仍停在原会话。点击「切换会话」切回原会话后即可继续发送。"
+      : "原会话已不在列表中。请先处理未发图片，再选择其他会话。";
+  }
+}
+
+// 解码或会话同步结束后可能已在编辑模型或人格，只刷新会话信息。
+export function refreshBindingSession(app, { applied = false } = {}) {
   const select = document.querySelector("#active-session");
   if (!select) return;
   const picked = select.selectedOptions[0];
@@ -172,9 +188,10 @@ export function refreshBindingSession(app) {
   current.querySelector("strong").textContent = sessionName(app.state);
   current.querySelector("small").textContent = app.state.session;
   select.innerHTML = bindingSessionOptions(app);
-  if (picked && !picked.defaultSelected) select.value = picked.value;
-  document.querySelector("#apply-session").disabled = app.state.chatBusy || !select.value || select.value === app.state.session;
-  document.querySelector("#session-switch-error").textContent = "";
+  select.value = !applied && picked && !picked.defaultSelected ? picked.value : app.state.session;
+  const errorBox = document.querySelector("#session-switch-error");
+  errorBox.textContent = "";
+  updateSessionChoice(app, select, document.querySelector("#apply-session"), errorBox);
 }
 
 export function renderBindings(app) {
@@ -219,41 +236,92 @@ export function renderBindings(app) {
     </div>
   </div><p id="bindings-error" class="form-error" role="alert"></p></form>${channelSetting}`;
 }
+// 只有本窗口的绑定或渠道显示开关可以沿用原草稿。其他保存可能修改了编辑对象本身。
+export function syncBindingEditors(app, before, savedRevision) {
+  const { config, modelDraft, modelSaving, page } = app.state;
+  const confirmed = config.revision === savedRevision;
+  if (confirmed && before.revision !== savedRevision) syncPersonaBinding(app, before);
+  if (modelSaving || !modelDraft || modelDraft.revision === config.revision) return;
+  if (confirmed && modelDraft.revision === before.revision) syncModelBinding(app, before);
+  else if (page === "models" && !app.content.querySelector("[data-model-revision-warning]")) app.render();
+}
+
+// 版本跟随表单。后台同步拿到的新版本不能替旧选项通过冲突检查。
+const bindingRevisions = new WeakMap();
+// 核对失败只标记当时的快照。刷新拿到新配置后自然恢复。
+const unverifiedChannelSettings = new WeakMap();
+const channelRefreshNotice = "渠道思考显示设置已保存，最新状态待确认，请刷新核对。";
+
+function syncChannelToggle(app, toggle) {
+  const config = app.state.config;
+  const unverified = unverifiedChannelSettings.get(config);
+  toggle.indeterminate = unverified !== undefined;
+  toggle.disabled = !!app.channelReasoningPending || toggle.indeterminate;
+  toggle.checked = app.channelReasoningPending?.enabled ?? unverified ?? (config.channelReasoningVisible === true);
+  if (toggle.indeterminate) document.querySelector("#channel-reasoning-error").textContent = channelRefreshNotice;
+}
+
+async function saveChannelReasoning(app, toggle) {
+  if (app.channelReasoningPending || toggle.disabled) return;
+  const before = app.state.config;
+  const revision = before.revision;
+  const enabled = toggle.checked;
+  app.channelReasoningPending = { enabled };
+  document.querySelector("#channel-reasoning-error").textContent = "";
+  toggle.disabled = true;
+  let saved, checking;
+  try {
+    saved = await api("/api/config/channel-reasoning", { enabled, revision });
+    const current = app.state.config;
+    if (current === before && current.revision === revision) app.state.config = saved;
+    else if (current.revision !== saved.revision) {
+      // 切页读取可能早于写入，也可能是其他窗口已经改回原值。只补读，不重发。
+      checking = current;
+      const latest = await api("/api/model-config");
+      if (app.state.config === current) app.state.config = latest;
+    }
+    const form = document.querySelector("#bindings-form");
+    if (form && app.state.config.revision === saved.revision && bindingRevisions.get(form) === revision)
+      bindingRevisions.set(form, saved.revision);
+    if (before.revision === revision) syncBindingEditors(app, before, saved.revision);
+    if ((app.state.config.channelReasoningVisible === true) === enabled) app.toast("渠道思考显示设置已保存");
+    else app.toast("渠道思考显示设置已有其他更改，请核对当前开关。", true);
+  } catch (error) {
+    if (checking && app.state.config === checking) unverifiedChannelSettings.set(checking, enabled);
+    const message = saved ? channelRefreshNotice
+      : "渠道思考显示设置保存失败。" + error.message;
+    const errorBox = document.querySelector("#channel-reasoning-error");
+    if (errorBox) errorBox.textContent = message;
+    app.toast(message, true);
+  } finally {
+    delete app.channelReasoningPending;
+    const currentToggle = document.querySelector("#channel-reasoning");
+    if (currentToggle) syncChannelToggle(app, currentToggle);
+  }
+}
+
 export function bindBindings(app) {
   app.bindingsDirty = false;
+  app.bindingFieldsDirty = false;
+  const form = document.querySelector("#bindings-form");
+  bindingRevisions.set(form, app.state.config.revision);
   const channelToggle = document.querySelector("#channel-reasoning");
-  if (channelToggle) channelToggle.onchange = async () => {
-    const errorBox = document.querySelector("#channel-reasoning-error");
-    const enabled = channelToggle.checked;
-    const revision = app.state.config.revision;
-    errorBox.textContent = "";
-    channelToggle.disabled = true;
-    try {
-      const config = await api("/api/config/channel-reasoning", { enabled, revision });
-      if (app.state.config.revision === revision) app.state.config = config;
-      channelToggle.checked = config.channelReasoningVisible === true;
-      app.toast("渠道思考显示设置已保存");
-    } catch (error) {
-      channelToggle.checked = app.state.config.channelReasoningVisible === true;
-      errorBox.textContent = error.message;
-    } finally {
-      channelToggle.disabled = false;
-    }
-  };
+  if (channelToggle) {
+    if (app.channelReasoningPending || unverifiedChannelSettings.has(app.state.config))
+      syncChannelToggle(app, channelToggle);
+    channelToggle.onchange = () => saveChannelReasoning(app, channelToggle);
+  }
   const sessionSelect = document.querySelector("#active-session");
   const applySession = document.querySelector("#apply-session");
   if (sessionSelect && applySession) {
     if (app.sessionFollowPaused) {
       // 原会话若已删除，不要默认选中列表中的另一个会话。
       sessionSelect.value = app.state.session;
-      document.querySelector("#session-switch-error").textContent = sessionSelect.value
-        ? "有未发图片，当前窗口仍停在原会话。点击「切换会话」切回原会话后即可继续发送。"
-        : "原会话已不在列表中。请先处理未发图片，再选择其他会话。";
-      applySession.disabled = app.state.chatBusy || !sessionSelect.value;
     }
+    updateSessionChoice(app, sessionSelect, applySession, document.querySelector("#session-switch-error"));
     sessionSelect.onchange = () => {
       app.bindingsDirty = true;
-      applySession.disabled = app.state.chatBusy || !sessionSelect.value || (sessionSelect.value === app.state.session && !app.sessionFollowPaused);
+      updateSessionChoice(app, sessionSelect, applySession);
     };
     applySession.onclick = async () => {
       if (applySession.disabled) return;
@@ -263,9 +331,10 @@ export function bindBindings(app) {
       try { await app.useSession(sessionSelect.value); app.toast("当前会话已切换"); }
       catch (error) { errorBox.textContent = error.message; sessionSelect.onchange(); }
     };
-    document.querySelector("#new-session").onclick = () => app.newSession();
+    const create = document.querySelector("#new-session");
+    create.disabled = sessionSelect.disabled;
+    create.onclick = () => app.newSession();
   }
-  const form = document.querySelector("#bindings-form");
   const switchLink = form.querySelector("#switch-new-console");
   if (switchLink) switchLink.onclick = (event) => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -273,9 +342,12 @@ export function bindBindings(app) {
     if (app.hasUnsentComposer()) app.confirmSwitchConsole();
     else app.openNewConsole();
   };
-  form.oninput = () => { app.bindingsDirty = true; };
+  // 会话选择和模型、人格分开提交。切换会话时只刷新上方列表，保留下方草稿及其版本。
+  const markEdited = () => { app.bindingsDirty = app.bindingFieldsDirty = true; };
+  form.oninput = markEdited;
   const select = form.querySelector("#active-persona");
   select.onchange = () => {
+    markEdited();
     form.querySelector("#active-persona-routing").textContent =
       personaRoutingText(app.state.config, select.value);
   };
@@ -285,6 +357,10 @@ export function bindBindings(app) {
     if (button.disabled) return;
     const errorBox = form.querySelector("#bindings-error");
     errorBox.textContent = "";
+    if (app.state.config.revision !== bindingRevisions.get(form)) {
+      errorBox.textContent = "配置已更新，请刷新后重新选择。";
+      return;
+    }
     const data = new FormData(form);
     const currentPersona =
       app.state.config.activePersona || app.state.status?.persona;
@@ -295,16 +371,34 @@ export function bindBindings(app) {
       return;
     }
     button.disabled = true;
+    form.inert = true;
+    markEdited();
     const next = app.configDraft();
     if (selectedPersona) next.activePersona = selectedPersona;
     for (const key of ["chat", "embedding", "rerank", "image", "stt", "tts"])
       next.bindings[key] = data.get("binding_" + key) || null;
     try {
-      await app.saveConfig(next);
+      await app.saveConfig(next, { bindingsOnly: true });
     } catch (error) {
-      errorBox.textContent = error.message;
+      if (form.isConnected === false) app.toast(error.message, true);
+      else errorBox.textContent = error.message;
+      return;
     } finally {
+      form.inert = false;
       button.disabled = false;
+    }
+    if (!form.isConnected) return;
+    // 保存期间仍可选择会话，按回执到达时的选择恢复，不触发切换。
+    const target = sessionSelect?.value;
+    app.render();
+    if (!target || target === app.state.session) return;
+    const current = document.querySelector("#active-session");
+    if (!current || current === sessionSelect) return;
+    if (app.state.sessions?.some(item => item.id === target)) {
+      current.value = target;
+      current.onchange();
+    } else {
+      document.querySelector("#session-switch-error").textContent = "目标会话已不在列表中，请重新选择。";
     }
   };
 }

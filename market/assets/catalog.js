@@ -2360,16 +2360,34 @@ window.WHALELIFE_CATALOG = {
     {
       "id": "agents",
       "name": "无头代理",
-      "version": "0.5.3",
+      "version": "0.6.10",
       "author": "SSSSmallSlimeSmile",
       "description": "在独立任务里调用本机代理，支持 Codex、DSH、Marvis、Antigravity、WorkBuddy 和 OpenCode。使用前需配置相应客户端或服务。",
       "repository": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents",
-      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/blob/8c26643c60c78b3accf9acd66478eba9f78b0020/README.md",
+      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/blob/2e7dce54af96a18123e31e67e3d8589ef347ffe5/README.md",
       "feedback": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/issues",
       "dependencies": [],
       "collected": "2026-12-17",
       "stars": 0,
       "verifiedReleases": [
+        {
+          "version": "0.6.10",
+          "hostRange": ">=0.1.40 <0.2.0",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-agents/releases/download/v0.6.10/agents-0.6.10.wlpkg.gz",
+          "sizeBytes": 201666,
+          "sha256": "0bae73017346441dd5bad34f0d5f17bfde9c4e9a50c442265c878dfda8a5176b",
+          "dependencies": {},
+          "bundledPluginIds": [
+            "agents/antigravity",
+            "agents/codex",
+            "agents/dsh",
+            "agents/marvis",
+            "agents/opencode",
+            "agents/workbuddy"
+          ]
+        },
         {
           "version": "0.5.3",
           "hostRange": "0.1.40",

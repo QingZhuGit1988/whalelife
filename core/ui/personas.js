@@ -238,8 +238,12 @@ export function bindPersonas(app) {
         app.render();
       } else {
         // 放弃修改/重新读取时让仍在读取的旧选图结果失效，避免迟到结果写回被放弃的草稿。
-        d.avatarToken = (d.avatarToken || 0) + 1;
-        d.avatarProcessing = false;
+        // 首次读取失败时草稿尚未建立，此时没有旧选图需要作废，照常发起重读请求。
+        const current = app.state.personaDrafts[id];
+        if (current) {
+          current.avatarToken = (current.avatarToken || 0) + 1;
+          current.avatarProcessing = false;
+        }
         void loadPersona(app, id);
       }
     };

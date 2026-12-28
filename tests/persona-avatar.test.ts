@@ -494,3 +494,52 @@ test("保存其他人格刷新人列表时保留现有头像，移除后回到�
   assert.match(avatar.innerHTML, /\/ui\/default-avatar\.png/);
   assert.equal(avatar.classList.classes.has("default"), true);
 });
+
+test("首次读取人格失败后点击重新读取会再次请求并恢复编辑区，不访问未建立的草稿", async () => {
+  const { bindPersonas } = await loadPersonas();
+  const app: any = appFixture();
+  app.state.page = "personas";
+  app.state.personaLoadError = "503 暂时不可用";
+  delete app.state.personaDrafts.whale;
+  app.state.personaSelection = "whale";
+  let reloadHandler: any;
+  const newBtn: any = {};
+  app.content = {
+    querySelector: (sel: string) => {
+      if (sel === "[data-reload-persona]") return { addEventListener: (type: string, fn: any) => { if (type === "click") reloadHandler = fn; } };
+      if (sel === "[data-new-persona]") return newBtn;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  app.load = async () => {};
+  app.render = () => {};
+  app.toast = () => {};
+  let fetches: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url: any) => {
+    fetches.push(String(url));
+    return new Response(JSON.stringify({ id: "whale", prompt: "重新读取的正文", revision: "rev-2" }));
+  };
+  try {
+    bindPersonas(app);
+    assert.equal(typeof reloadHandler, "function");
+    assert.equal(fetches.length, 0);
+    reloadHandler();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(fetches, ["/api/persona?id=whale"]);
+    assert.equal(app.state.personaLoadError, "");
+    assert.equal(app.state.personaDrafts.whale.prompt, "重新读取的正文");
+    assert.equal(app.state.personaDrafts.whale.revision, "rev-2");
+    // 已有草稿时重读仍会作废在途选图令牌
+    const current = app.state.personaDrafts.whale;
+    current.avatarProcessing = true;
+    current.avatarToken = 7;
+    reloadHandler();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(fetches, ["/api/persona?id=whale", "/api/persona?id=whale"]);
+    assert.notEqual(app.state.personaDrafts.whale, current);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

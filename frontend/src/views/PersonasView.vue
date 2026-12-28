@@ -21,6 +21,8 @@ import Input from '@/components/ui/Input.vue'
 import Select from '@/components/ui/Select.vue'
 import { modelSelectOptions, namedOptions } from '@/lib/select-options'
 import Textarea from '@/components/ui/Textarea.vue'
+import PersonaAvatar from '@/components/PersonaAvatar.vue'
+import { AVATAR_HEIGHT, AVATAR_WIDTH, DEFAULT_PERSONA_AVATAR, avatarDataUrl, imageFileToAvatarPng } from '@/lib/persona-avatar'
 import { api, post } from '@/lib/api'
 import { navigate } from '@/lib/router'
 import { resumeDraft } from '@/lib/persona-edit-cache'
@@ -48,6 +50,7 @@ import {
   sameCreateSubmission,
   startPersonaMutation,
   sharedPersonaApplyInFlight,
+  sharedPersonaCreateAvatar,
   sharedPersonaCreateDraft,
   sharedPersonaCreateOutcome,
   sharedPersonaDelete,
@@ -106,6 +109,13 @@ const originalPrompt = ref('')
 // 当前表单属于哪个人格：只有它与选中的 id 一致且读取成功时才允许保存。
 const loadedPersonaId = ref('')
 
+// 头像草稿：undefined 未改，null 移除，base64 替换；令牌保证并发选图以最后一次为准。
+const avatarPngBase64 = ref<string | null | undefined>(undefined)
+const avatarProcessing = ref(false)
+const avatarError = ref('')
+const editorAvatarFailed = ref(false)
+let avatarTokenSeq = 0
+
 const loading = ref(true)
 const loadingPrompt = ref(false)
 const saving = ref(false)
@@ -122,6 +132,22 @@ const notice = ref('')
 // 模块级草稿只在整页加载后恢复一次。离开人格页后，异步回执仍要同步清理本标签页的备份。
 const CREATE_DRAFT_STORAGE_KEY = 'whalelife.personaCreateDraft'
 const createDraft = reactive(sharedPersonaCreateDraft)
+const createAvatar = reactive(sharedPersonaCreateAvatar)
+const createAvatarSrc = computed(() =>
+  createAvatar.avatarPngBase64 === null
+    ? DEFAULT_PERSONA_AVATAR
+    : typeof createAvatar.avatarPngBase64 === 'string'
+      ? avatarDataUrl(createAvatar.avatarPngBase64)
+      : DEFAULT_PERSONA_AVATAR,
+)
+const createHasAvatar = computed(() => typeof createAvatar.avatarPngBase64 === 'string')
+const createAvatarIsDefault = computed(() => createAvatarSrc.value === DEFAULT_PERSONA_AVATAR)
+function resetCreateAvatar() {
+  createAvatar.avatarToken += 1
+  createAvatar.avatarPngBase64 = undefined
+  createAvatar.avatarProcessing = false
+  createAvatar.error = ''
+}
 function restoreCreateDraft() {
   if (createDraft.restored) return
   createDraft.restored = true
@@ -214,6 +240,16 @@ const providers = computed<any[]>(() => (Array.isArray(config.value?.providers) 
 const models = computed<any[]>(() => (Array.isArray(config.value?.models) ? config.value.models : []))
 const activePersona = computed(() => config.value?.activePersona ?? '')
 const selected = computed(() => personas.value.find((persona) => persona.id === selectedId.value) ?? null)
+const avatarSrc = computed(() => {
+  if (avatarPngBase64.value === null) return DEFAULT_PERSONA_AVATAR
+  if (typeof avatarPngBase64.value === 'string') return avatarDataUrl(avatarPngBase64.value)
+  return selected.value?.avatar || DEFAULT_PERSONA_AVATAR
+})
+const avatarIsDefault = computed(() => avatarSrc.value === DEFAULT_PERSONA_AVATAR)
+const editorAvatarSrc = computed(() => editorAvatarFailed.value ? DEFAULT_PERSONA_AVATAR : avatarSrc.value)
+const editorAvatarIsDefault = computed(() => editorAvatarFailed.value || avatarIsDefault.value)
+const hasAvatar = computed(() => avatarPngBase64.value === null ? false : Boolean(avatarPngBase64.value || selected.value?.avatar))
+watch(avatarSrc, () => { editorAvatarFailed.value = false })
 
 const providerMap = computed(() => {
   const map = new Map<string, any>()
@@ -251,7 +287,9 @@ const dirty = computed(
   () =>
     editName.value.trim() !== originalName.value.trim() ||
     editModel.value !== originalModel.value ||
-    prompt.value !== originalPrompt.value,
+    prompt.value !== originalPrompt.value ||
+    avatarPngBase64.value !== undefined ||
+    avatarProcessing.value,
 )
 
 // 目标人格的正文还没读到（切换中/读取失败）时不允许保存，避免把当前表单写到别的人格。
@@ -283,7 +321,9 @@ function formIsDirty() {
   return (
     editName.value.trim() !== originalName.value.trim() ||
     editModel.value !== originalModel.value ||
-    prompt.value !== originalPrompt.value
+    prompt.value !== originalPrompt.value ||
+    avatarPngBase64.value !== undefined ||
+    avatarProcessing.value
   )
 }
 
@@ -308,6 +348,9 @@ function syncLoadedDraft() {
       promptRevision: draftPromptRevisionFor(existing, promptRevision.value),
       configRevision: draftConfigRevisionFor(existing, configRevision.value),
       dirty: true,
+      ...(avatarPngBase64.value !== undefined ? { avatarPngBase64: avatarPngBase64.value } : {}),
+      ...(avatarProcessing.value ? { avatarProcessing: true } : {}),
+      ...(existing?.avatarToken !== undefined ? { avatarToken: existing.avatarToken } : {}),
     })
     markPersonaEditing(id, true)
   } else if (personaDrafts.delete(id)) {
@@ -334,6 +377,10 @@ function restoreDraft(id: string): boolean {
   originalPrompt.value = draft.originalPrompt
   promptRevision.value = draft.promptRevision
   configRevision.value = draft.configRevision
+  avatarPngBase64.value = draft.avatarPngBase64
+  avatarProcessing.value = draft.avatarProcessing === true
+  avatarError.value = ''
+  editorAvatarFailed.value = false
   loadedPersonaId.value = id
   loadingPrompt.value = false
   return true
@@ -354,6 +401,10 @@ function clearPromptForm() {
   originalModel.value = ''
   originalPrompt.value = ''
   promptRevision.value = ''
+  avatarPngBase64.value = undefined
+  avatarProcessing.value = false
+  avatarError.value = ''
+  editorAvatarFailed.value = false
   loadedPersonaId.value = ''
 }
 
@@ -480,7 +531,7 @@ watch(selectedId, (id, previousId) => {
   void loadPrompt(id)
 })
 
-watch([editName, editModel, prompt, loadedPersonaId], () => {
+watch([editName, editModel, prompt, loadedPersonaId, avatarPngBase64, avatarProcessing], () => {
   syncLoadedDraft()
 })
 
@@ -820,10 +871,111 @@ watch(
 // 后来又被其他窗口改回原值。只记录曾经读到的字段，不更新表单、配置版本或启用标记。
 const pendingMetadata = new Set<(data: any) => void>()
 
+// ---- 头像：浏览器内裁剪转 PNG；并发选图/移除以最后一次操作为准，失败保留选图前状态 ----
+function onEditorAvatarError() {
+  editorAvatarFailed.value = true
+}
+
+async function onAvatarPicked(event: Event) {
+  const input = event.target as HTMLInputElement | null
+  const file = input?.files?.[0]
+  if (input) input.value = ''
+  if (!file || !loadedPersonaId.value || loadedPersonaId.value !== selectedId.value) return
+  const target = loadedPersonaId.value
+  editorAvatarFailed.value = false
+  avatarError.value = ''
+  const token = ++avatarTokenSeq
+  avatarProcessing.value = true
+  syncLoadedDraft()
+  const draft = personaDrafts.get(target)
+  if (draft) draft.avatarToken = token
+  try {
+    const converted = await imageFileToAvatarPng(file)
+    const current = personaDrafts.get(target)
+    if (!current || current.avatarToken !== token) return
+    current.avatarPngBase64 = converted.base64
+    current.avatarProcessing = false
+    current.dirty = true
+    if (loadedPersonaId.value === target && selectedId.value === target) {
+      avatarPngBase64.value = converted.base64
+      avatarProcessing.value = false
+      syncLoadedDraft()
+    } else {
+      refreshDraftIds()
+    }
+  } catch (caught: any) {
+    const current = personaDrafts.get(target)
+    if (!current || current.avatarToken !== token) return
+    current.avatarProcessing = false
+    if (loadedPersonaId.value === target && selectedId.value === target) {
+      avatarProcessing.value = false
+      avatarError.value = String(caught?.message ?? '读取图片失败')
+      syncLoadedDraft()
+    } else if (
+      current.name.trim() === current.originalName.trim() && current.model === current.originalModel &&
+      current.prompt === current.originalPrompt && current.avatarPngBase64 === undefined
+    ) {
+      discardDraft(target)
+    } else {
+      current.dirty = true
+      refreshDraftIds()
+    }
+  }
+}
+
+function removeAvatar() {
+  if (!loadedPersonaId.value || loadedPersonaId.value !== selectedId.value) return
+  const target = loadedPersonaId.value
+  const token = ++avatarTokenSeq
+  avatarProcessing.value = false
+  avatarError.value = ''
+  editorAvatarFailed.value = false
+  avatarPngBase64.value = null
+  syncLoadedDraft()
+  const draft = personaDrafts.get(target)
+  if (draft) draft.avatarToken = token
+}
+
+function onCreateAvatarError() {
+  createAvatar.error = '无法读取这张图片，请换成 JPG / PNG / WebP / GIF 等常见格式'
+}
+
+async function onCreateAvatarPicked(event: Event) {
+  const input = event.target as HTMLInputElement | null
+  const file = input?.files?.[0]
+  if (input) input.value = ''
+  if (!file) return
+  const token = ++createAvatar.avatarToken
+  createAvatar.avatarProcessing = true
+  createAvatar.error = ''
+  try {
+    const converted = await imageFileToAvatarPng(file)
+    if (createAvatar.avatarToken !== token) return
+    createAvatar.avatarPngBase64 = converted.base64
+    createAvatar.avatarProcessing = false
+  } catch (caught: any) {
+    if (createAvatar.avatarToken !== token) return
+    createAvatar.avatarProcessing = false
+    createAvatar.error = String(caught?.message ?? '读取图片失败')
+  }
+}
+
+function removeCreateAvatar() {
+  createAvatar.avatarToken += 1
+  createAvatar.avatarProcessing = false
+  createAvatar.error = ''
+  createAvatar.avatarPngBase64 = null
+}
+
 // 保存与恢复保存共用同一条路径。先固定目标、三个字段和版本，再做任何异步读取。
 async function saveSelected(activate: boolean) {
   if (!selected.value || !config.value || saving.value || !promptReady.value || targetDeleting.value) return
+  if (avatarProcessing.value) {
+    error.value = '头像正在处理中，请稍候再保存。'
+    return
+  }
   const id = selectedId.value
+  const avatarToSend = avatarPngBase64.value
   const outcome = saveOutcomeFor(id)
   if (outcome.inflightSubmit || outcome.reviewFields || personaVerifyBlocked(outcome)) return
   const clicked: PersonaSaveSubmission = {
@@ -895,6 +1047,7 @@ async function saveSelected(activate: boolean) {
     pendingMetadata.add(rememberMetadata)
     return post<any>('/api/persona/config', {
       id, ...fields, revision, configRevision: cfgRevision, activate,
+      ...(avatarToSend !== undefined ? { avatarPngBase64: avatarToSend } : {}),
     })
   }
 
@@ -908,6 +1061,28 @@ async function saveSelected(activate: boolean) {
     outcome.seq = seq
     outcome.config = result.config
     outcome.persona = saved
+    // 头像已随本次提交落盘：仅当本地仍是同一份头像时清除草稿，避免覆盖保存期间的新选择。
+    if (avatarToSend !== undefined && avatarPngBase64.value === avatarToSend) {
+      avatarPngBase64.value = undefined
+      avatarProcessing.value = false
+      avatarError.value = ''
+      const draft = personaDrafts.get(id)
+      if (draft) {
+        if (draft.avatarPngBase64 === avatarToSend) {
+          delete draft.avatarPngBase64
+          delete draft.avatarProcessing
+          delete draft.avatarToken
+        }
+        if (draft.name.trim() === draft.originalName.trim() && draft.model === draft.originalModel &&
+            draft.prompt === draft.originalPrompt && draft.avatarPngBase64 === undefined) {
+          discardDraft(id)
+        } else {
+          draft.dirty = true
+          refreshDraftIds()
+        }
+      }
+      if (applyAlive && loadedPersonaId.value === id && selectedId.value === id) syncLoadedDraft()
+    }
     // 比对等待期间的补写要用点击时的表单，不能用合并过服务端字段的请求。
     outcome.submitted = clicked
     outcome.retryBase = null
@@ -1205,6 +1380,7 @@ function resolveCreateDraft(pending: PersonaCreatePending, matches = true) {
     createDraft.name = ''
     createDraft.model = ''
     createDraft.prompt = ''
+    resetCreateAvatar()
   }
   createDraft.review = null
   createDraft.pending = null
@@ -1293,6 +1469,11 @@ function setCreateError(text: string) {
 
 async function createPersona(separate = false) {
   if (!config.value || !createDraft.name.trim() || saving.value || createDraft.submitting || createDraft.verifying) return
+  if (createAvatar.avatarProcessing) {
+    setCreateError('头像正在处理中，请稍候再创建。')
+    return
+  }
+  const avatarToSend = createAvatar.avatarPngBase64
   const previous = createDraft.pending
   const review = createDraft.review
   const selectionVersion = createDraft.selectionVersion
@@ -1331,6 +1512,7 @@ async function createPersona(separate = false) {
       ...submitted,
       configRevision: pending.revision,
       activate: false,
+      ...(avatarToSend !== undefined ? { avatarPngBase64: avatarToSend } : {}),
     })
     const id = String(result?.persona?.id ?? '')
     if (!id) throw new Error('创建回执缺少人格 ID')
@@ -1895,6 +2077,44 @@ onMounted(async () => {
       <CardDescription>填写名称、可选专属对话模型与人格提示词正文。</CardDescription>
     </CardHeader>
     <CardContent class="grid gap-4">
+      <div class="flex flex-wrap items-center gap-4">
+        <label class="block shrink-0 cursor-pointer" title="点击选择头像">
+          <img
+            :src="createAvatarSrc"
+            alt="新人格头像"
+            class="size-[76px] rounded-full border border-border object-cover shadow-sm"
+            :class="createAvatarIsDefault ? 'bg-[#957f8f] object-contain' : ''"
+            @error="onCreateAvatarError"
+          />
+          <input
+            type="file"
+            accept="image/*"
+            class="sr-only"
+            aria-label="选择新人格头像"
+            :disabled="saving || createDraft.submitting"
+            @change="onCreateAvatarPicked"
+          />
+        </label>
+        <div class="grid min-w-0 flex-1 gap-1">
+          <span class="text-[13px] font-medium">头像（可选）</span>
+          <p class="text-xs leading-relaxed text-muted-foreground">
+            支持 JPG / PNG / WebP / GIF，自动裁剪为 {{ AVATAR_WIDTH }}×{{ AVATAR_HEIGHT }} PNG；未设置时使用默认头像。
+          </p>
+          <p v-if="createAvatar.avatarProcessing" role="status" class="text-xs text-muted-foreground">头像处理中，请稍候…</p>
+          <p v-if="createAvatar.error" role="alert" class="text-xs text-destructive">{{ createAvatar.error }}</p>
+          <Button
+            v-if="createHasAvatar"
+            type="button"
+            variant="ghost"
+            size="sm"
+            class="w-fit px-0 text-destructive"
+            :disabled="saving || createDraft.submitting"
+            @click="removeCreateAvatar"
+          >
+            移除头像
+          </Button>
+        </div>
+      </div>
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
         <div class="grid gap-1.5">
           <label for="new-persona-name" class="text-[13px] font-medium">名称</label>
@@ -1912,7 +2132,7 @@ onMounted(async () => {
     </CardContent>
     <CardFooter class="justify-end">
       <Button variant="ghost" size="sm" :disabled="saving || createDraft.submitting" @click="createDraft.open = false">取消</Button>
-      <Button v-if="!createDraft.review" size="sm" :disabled="saving || createDraft.submitting || createDraft.verifying || !createDraft.name.trim()" @click="createPersona()">
+      <Button v-if="!createDraft.review" size="sm" :disabled="saving || createDraft.submitting || createDraft.verifying || createAvatar.avatarProcessing || !createDraft.name.trim()" @click="createPersona()">
         <Icon name="check" />{{ createDraft.submitting ? '创建中…' : '创建' }}
       </Button>
     </CardFooter>
@@ -1940,7 +2160,16 @@ onMounted(async () => {
                 ]"
                 @click="selectPersona(persona.id, true)"
               >
-                <span class="min-w-0 truncate" :title="persona.name || persona.id">{{ persona.name || persona.id }}</span>
+                <span class="flex min-w-0 items-center gap-2">
+                  <PersonaAvatar
+                    :personas="personas"
+                    :persona-id="persona.id"
+                    :persona-name="persona.name || persona.id"
+                    :status-persona="activePersona"
+                    size="md"
+                  />
+                  <span class="min-w-0 truncate" :title="persona.name || persona.id">{{ persona.name || persona.id }}</span>
+                </span>
                 <span class="flex shrink-0 items-center gap-1">
                   <Badge v-if="hasDraft(persona.id)" variant="warning">有草稿</Badge>
                   <Badge v-if="persona.id === activePersona" variant="success">当前</Badge>
@@ -2009,6 +2238,44 @@ onMounted(async () => {
             <Alert v-if="formOutdated" tone="warning" class="mb-1">
               列表中的人格名称或模型已更新，与当前表单不一致；保存时会提示冲突，请点击「重新读取」载入最新配置。
             </Alert>
+            <div class="flex flex-wrap items-center gap-4">
+              <label class="block shrink-0 cursor-pointer" title="点击更换头像">
+                <img
+                  :src="editorAvatarSrc"
+                  alt="人设头像"
+                  class="size-[76px] rounded-full border border-border object-cover shadow-sm"
+                  :class="editorAvatarIsDefault ? 'bg-[#957f8f] object-contain' : ''"
+                  @error="onEditorAvatarError"
+                />
+                <input
+                  type="file"
+                  accept="image/*"
+                  class="sr-only"
+                  aria-label="更换人格头像"
+                  :disabled="saving || targetDeleting"
+                  @change="onAvatarPicked"
+                />
+              </label>
+              <div class="grid min-w-0 flex-1 gap-1">
+                <span class="text-[13px] font-medium">头像</span>
+                <p class="text-xs leading-relaxed text-muted-foreground">
+                  支持 JPG / PNG / WebP / GIF，自动裁剪为 {{ AVATAR_WIDTH }}×{{ AVATAR_HEIGHT }} PNG；未设置时显示默认头像。
+                </p>
+                <p v-if="avatarProcessing" role="status" class="text-xs text-muted-foreground">头像处理中，请稍候…</p>
+                <p v-if="avatarError" role="alert" class="text-xs text-destructive">{{ avatarError }}</p>
+                <Button
+                  v-if="hasAvatar"
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  class="w-fit px-0 text-destructive"
+                  :disabled="saving || targetDeleting"
+                  @click="removeAvatar"
+                >
+                  移除头像
+                </Button>
+              </div>
+            </div>
             <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div class="grid gap-1.5">
                 <label for="edit-persona-name" class="text-[13px] font-medium">人格名称</label>
@@ -2036,7 +2303,7 @@ onMounted(async () => {
         <CardFooter v-if="selected" class="flex-wrap justify-between gap-2">
           <div class="flex flex-wrap items-center gap-2">
             <span class="text-[11px] text-muted-foreground">
-              {{ dirty ? '有未保存的修改' : selected.id === activePersona ? '已保存 · 当前聊天正在使用' : '已保存 · 尚未指定为聊天人格' }}
+              {{ avatarProcessing ? '头像处理中…' : dirty ? '有未保存的修改' : selected.id === activePersona ? '已保存 · 当前聊天正在使用' : '已保存 · 尚未指定为聊天人格' }}
             </span>
             <Button
               v-if="selected.id === activePersona"
@@ -2058,12 +2325,12 @@ onMounted(async () => {
             </Button>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" :disabled="saving || targetDeleting || !dirty || !promptReady || needsFieldReview || saveVerifyPending || saveSubmitInFlightLocked" @click="saveSelected(false)">
+            <Button variant="outline" size="sm" :disabled="saving || targetDeleting || avatarProcessing || !dirty || !promptReady || needsFieldReview || saveVerifyPending || saveSubmitInFlightLocked" @click="saveSelected(false)">
               <Icon name="check" />{{ saving ? '保存中…' : '保存' }}
             </Button>
             <Button
               size="sm"
-              :disabled="saving || targetDeleting || !promptReady || needsFieldReview || saveVerifyPending || saveSubmitInFlightLocked || (!dirty && selected.id === activePersona)"
+              :disabled="saving || targetDeleting || avatarProcessing || !promptReady || needsFieldReview || saveVerifyPending || saveSubmitInFlightLocked || (!dirty && selected.id === activePersona)"
               @click="saveSelected(true)"
             >
               <Icon name="spark" />{{ selected.id === activePersona ? '保存并保持启用' : '保存并启用' }}

@@ -885,3 +885,30 @@ test("休眠时插件在 abort 里调 off() 不会撤掉唤醒入口：睡着后
   await runtime.action("off", "stop");
   assert.equal(listeners(), 0);
 });
+
+test("反复唤醒不累积宿主清理回调：订阅每轮只换 handler，停用后归零", async t => {
+  const { runtime, snapshot, idle, trace } = await fixture(t, [
+    { id: "cycle", manifest: { hibernationEvents: ["channel/message", "channel/reply"] }, setup:
+      `ctx.on("channel/message", event => note("msg:" + event.n));
+      ctx.on("channel/reply", event => note("reply:" + event.n));` },
+  ]);
+  const scope = () => (runtime.records.get("cycle") as any).cordis.scope;
+  const disposables = () => scope().disposables.length;
+  const listeners = () => ["channel/message", "channel/reply"].map(name => (runtime.events as any).listeners.get(name)?.size ?? 0);
+  const base = disposables();
+  for (let i = 1; i <= 6; i++) {
+    await idle();
+    assert.equal(snapshot("cycle").state, "sleeping");
+    runtime.events.emit("channel/message", { n: i });
+    runtime.events.emit("channel/reply", { n: i });
+    await runtime.events.drain();
+    assert.equal(snapshot("cycle").state, "running");
+    assert.equal(disposables(), base);
+    assert.deepEqual(listeners(), [1, 1]);
+  }
+  const events = (await trace("cycle")).filter(line => line.startsWith("msg:") || line.startsWith("reply:"));
+  assert.deepEqual(events, [1, 2, 3, 4, 5, 6].flatMap(n => ["msg:" + n, "reply:" + n]));
+  await runtime.action("cycle", "stop");
+  assert.equal(disposables(), 0);
+  assert.deepEqual(listeners(), [0, 0]);
+});

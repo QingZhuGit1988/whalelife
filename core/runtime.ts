@@ -748,7 +748,10 @@ export class Runtime {
           // 睡着时宿主侧的订阅还在，事件来了先唤醒插件（重新 apply 接上 handler）再转发。
           if (record.hibernator && hibernationEvents.includes(event)) {
             const hibernator = record.hibernator;
-            return native.effect(() => hibernator.event(event, guarded, (proxy: any) => this.events.on(event, proxy)));
+            // native.effect 放进 install 里（跟页面 / 工具同一个写法）：只有首次安装入口时登记一次清理，
+            // 醒来重绑只换 handler，不再每次多留一份清理回调（PR #187 复审：12 轮唤醒后 4→16）。
+            const install = (proxy: any) => native.effect(() => this.events.on(event, proxy));
+            return hibernator.event(event, guarded, install);
           }
           pin("需要持续接收事件");
           const dispose = this.events.on(event, guarded);

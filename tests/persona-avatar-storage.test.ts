@@ -142,6 +142,8 @@ test("头像必须是 PNG 且不超过 2 MiB；提示词不能为空", async () 
   const big = Buffer.alloc(2 * 1024 * 1024 + 1);
   Buffer.from(PNG_1X1, "base64").copy(big, 0);
   await assert.rejects(() => f.manager.savePersona({ ...base, avatarPngBase64: big.toString("base64") }), /不超过 2 MiB/);
+  await assert.rejects(() => f.manager.savePersona({ ...base, avatarPngBase64: "!!!!" }), /base64/);
+  await assert.rejects(() => f.manager.savePersona({ ...base, avatarPngBase64: PNG_1X1 + "!!!!" }), /base64/);
   const blank = await f.personaFiles.get("a");
   await assert.rejects(() => f.manager.savePersona({
     id: "a", name: "A", model: null, prompt: "  ", revision: blank.revision,
@@ -257,4 +259,49 @@ test("普通插件拿到的 personas.list 只包含 id/name/model，不暴露头
   const listed = services.personas.list();
   assert.deepEqual(listed, [{ id: "a", name: "A", model: null }]);
   assert.deepEqual(Object.keys(listed[0]).sort(), ["id", "model", "name"]);
+});
+
+test("删除人格时清理托管头像文件；仍被其他人格引用的共享头像保留", async () => {
+  for (const shared of [false, true]) {
+    const root = await temporaryDirectory("whale-persona-avatar-delete-");
+    await mkdir(join(root, "config"), { recursive: true });
+    await mkdir(join(root, "memory", "personas"), { recursive: true });
+    await writeFile(join(root, "memory", "personas", "a.md"), "你是 A。");
+    await writeFile(join(root, "memory", "personas", "b.md"), "你是 B。");
+    const config: any = {
+      providers: [], models: [], model_bindings: { chat: null },
+      personas: {
+        a: { name: "A", model: null, file: "memory/personas/a.md", permission: "ask" },
+        b: { name: "B", model: null, file: "memory/personas/b.md", permission: "ask" },
+      },
+      channels: { web: { persona: "b" } }, memory: { root: "memory" },
+    };
+    const configFile = join(root, "config", "config.json");
+    await writeFile(configFile, JSON.stringify(config, null, 2));
+    const logger: any = { secrets: [], info() {}, warn() {}, error() {} };
+    const manager = new ModelConfig(root, config, logger);
+    const pf = new PersonaFiles(root, config, logger);
+    const detail = await pf.get("a");
+    const saved = await manager.savePersona({
+      id: "a", name: "A", model: null, prompt: "你是 A。", revision: detail.revision,
+      configRevision: manager.snapshot().revision, activate: false, avatarPngBase64: PNG_1X1,
+    });
+    const disk = JSON.parse(await readFile(configFile, "utf8"));
+    const avatarPath = join(root, disk.personas.a.avatar);
+    await access(avatarPath);
+    if (shared) {
+      disk.personas.b.avatar = disk.personas.a.avatar;
+      disk.personas.b.avatarRevision = disk.personas.a.avatarRevision;
+      await writeFile(configFile, JSON.stringify(disk, null, 2) + "\n");
+      manager.snapshot();
+    }
+    const current = await pf.get("a");
+    const deleted = await manager.deletePersona({
+      id: "a", revision: current.revision, configRevision: manager.snapshot().revision, confirmed: true,
+    }, () => {});
+    assert.equal(deleted.personas.some((p: any) => p.id === "a"), false);
+    if (shared) await access(avatarPath);
+    else await assert.rejects(access(avatarPath));
+    assert.equal(saved.persona.id, "a");
+  }
 });

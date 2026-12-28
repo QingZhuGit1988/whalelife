@@ -44,19 +44,20 @@ export function syncPersonaBinding(app, before) {
   if (s.page === "personas") refreshPersonaStatus(app);
 }
 
-function refreshPersonaStatus(app, saved) {
+export function refreshPersonaStatus(app, saved) {
   const s = app.state, { config, personaDrafts, personaSelection: id } = s;
   // 当前聊天人格可以变化，正在编辑的人格和输入框保持原样。
   const root = app.content, active = config.activePersona;
+  const savedMeta = saved ? config.personas.find(p => p.id === saved.id) : null;
   const heading = root.querySelector(".page-heading strong");
   if (heading) heading.textContent = config.personas.find(p => p.id === active)?.name || "未指定";
   for (const row of root.querySelectorAll("[data-persona]")) {
     if (row.dataset.persona === saved?.id) {
       const avatar = row.querySelector(".avatar");
       if (avatar?.classList && typeof avatar.innerHTML === "string") {
-        if (saved.avatar) {
+        if (savedMeta?.avatar) {
           avatar.classList.remove("default");
-          avatar.innerHTML = `<img src="${e(saved.avatar)}" alt="" data-avatar-fallback="1">`;
+          avatar.innerHTML = `<img src="${e(savedMeta.avatar)}" alt="" data-avatar-fallback="1">`;
         } else {
           avatar.classList.add("default");
           avatar.innerHTML = `<img src="${DEFAULT_AVATAR}" alt="">`;
@@ -235,7 +236,12 @@ export function bindPersonas(app) {
         delete app.state.personaDrafts.new;
         app.state.personaSelection = app.state.config.activePersona;
         app.render();
-      } else void loadPersona(app, id);
+      } else {
+        // 放弃修改/重新读取时让仍在读取的旧选图结果失效，避免迟到结果写回被放弃的草稿。
+        d.avatarToken = (d.avatarToken || 0) + 1;
+        d.avatarProcessing = false;
+        void loadPersona(app, id);
+      }
     };
     if (d?.dirty)
       app.dialog(

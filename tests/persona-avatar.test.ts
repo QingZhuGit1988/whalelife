@@ -467,3 +467,30 @@ test("切版保护：仅头像的新建草稿与头像处理中同样纳入未�
   app.state.personaDrafts = { whale: { name: "鲸鲸", model: "", prompt: "正文", dirty: false } };
   assert.equal(app.switchLoss().length, 0);
 });
+
+test("保存其他人格刷新人列表时保留现有头像，移除后回到默认头像", async () => {
+  const { refreshPersonaStatus } = await loadPersonas();
+  const avatar: any = { innerHTML: "", classList: { classes: new Set<string>(), remove(name: string) { this.classes.delete(name); }, add(name: string) { this.classes.add(name); } } };
+  const strong = { textContent: "" }, small = { textContent: "" };
+  const app: any = {
+    state: {
+      config: { revision: "r", activePersona: "whale", personas: [{ id: "whale", name: "鲸鲸", avatar: "/api/persona/avatar?id=whale&v=2" }] },
+      personaDrafts: { whale: { dirty: true } }, personaSelection: "whale",
+    },
+    content: {
+      querySelector: (selector: string) => selector === ".page-heading strong" ? { textContent: "" } : null,
+      querySelectorAll: (selector: string) => selector === "[data-persona]"
+        ? [{ dataset: { persona: "whale" }, querySelector: (key: string) => key === ".avatar" ? avatar : key === "strong" ? strong : small }]
+        : [],
+    },
+  };
+  refreshPersonaStatus(app, { id: "whale", name: "鲸鲸" });
+  assert.match(avatar.innerHTML, /\/api\/persona\/avatar\?id=whale&amp;v=2/);
+  assert.match(avatar.innerHTML, /data-avatar-fallback="1"/);
+  assert.equal(strong.textContent, "鲸鲸");
+
+  app.state.config.personas[0] = { id: "whale", name: "鲸鲸" };
+  refreshPersonaStatus(app, { id: "whale", name: "鲸鲸" });
+  assert.match(avatar.innerHTML, /\/ui\/default-avatar\.png/);
+  assert.equal(avatar.classList.classes.has("default"), true);
+});

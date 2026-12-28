@@ -19,6 +19,8 @@ export interface PersonaDraftState {
   /** 未保存的头像改动：undefined 未改，null 移除，base64 字符串替换。 */
   avatarPngBase64?: string | null
   avatarProcessing?: boolean
+  /** 形成头像草稿时的已保存头像地址，用于发现另一窗口的头像修改。 */
+  avatarOriginal?: string
   /** 并发选图令牌：仅最后一次操作生效。 */
   avatarToken?: number
   /** 刷新时已有成功回执，等首次读到对应配置后按字段核对。 */

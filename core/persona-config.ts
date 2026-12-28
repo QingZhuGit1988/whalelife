@@ -73,7 +73,10 @@ export class PersonaFiles {
     const entry = this.config.personas[id];
     if (!entry?.avatar) return null;
     try {
-      const bytes = await readFile(resolve(this.root, entry.avatar));
+      const target = resolve(this.root, entry.avatar);
+      const info = await lstat(target);
+      if (!info.isFile() || info.nlink !== 1) throw Error("头像路径必须是独立普通文件");
+      const bytes = await readFile(target);
       return { bytes, revision: String(entry.avatarRevision ?? createHash("sha256").update(bytes).digest("hex")) };
     } catch {
       return { bytes: await defaultAvatarBytes(), revision: String(entry.avatarRevision ?? "default") };

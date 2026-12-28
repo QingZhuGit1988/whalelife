@@ -106,6 +106,7 @@ const configRevision = ref('')
 const originalName = ref('')
 const originalModel = ref('')
 const originalPrompt = ref('')
+const originalAvatar = ref('')
 // 当前表单属于哪个人格：只有它与选中的 id 一致且读取成功时才允许保存。
 const loadedPersonaId = ref('')
 
@@ -348,7 +349,7 @@ function syncLoadedDraft() {
       promptRevision: draftPromptRevisionFor(existing, promptRevision.value),
       configRevision: draftConfigRevisionFor(existing, configRevision.value),
       dirty: true,
-      ...(avatarPngBase64.value !== undefined ? { avatarPngBase64: avatarPngBase64.value } : {}),
+      ...(avatarPngBase64.value !== undefined ? { avatarPngBase64: avatarPngBase64.value, avatarOriginal: originalAvatar.value } : {}),
       ...(avatarProcessing.value ? { avatarProcessing: true } : {}),
       ...(existing?.avatarToken !== undefined ? { avatarToken: existing.avatarToken } : {}),
     })
@@ -375,6 +376,7 @@ function restoreDraft(id: string): boolean {
   originalName.value = draft.originalName
   originalModel.value = draft.originalModel
   originalPrompt.value = draft.originalPrompt
+  originalAvatar.value = draft.avatarOriginal ?? String(personas.value.find((item) => item.id === id)?.avatar ?? '')
   promptRevision.value = draft.promptRevision
   configRevision.value = draft.configRevision
   avatarPngBase64.value = draft.avatarPngBase64
@@ -400,6 +402,7 @@ function clearPromptForm() {
   originalName.value = ''
   originalModel.value = ''
   originalPrompt.value = ''
+  originalAvatar.value = ''
   promptRevision.value = ''
   avatarPngBase64.value = undefined
   avatarProcessing.value = false
@@ -497,6 +500,7 @@ async function loadPrompt(id: string) {
     originalName.value = nextName
     originalModel.value = nextModel
     originalPrompt.value = nextPrompt
+    originalAvatar.value = String(snapshotMeta?.avatar ?? '')
     promptRevision.value = String(data?.revision ?? '')
     configRevision.value = snapshotRevision
     loadedPersonaId.value = target
@@ -613,7 +617,8 @@ function reconcileSavedBaseline(outcome: PersonaSaveOutcomeState) {
   const draft = personaDrafts.get(id)
   if (draft) {
     const next = merge(draft)
-    if (next.name.trim() === latest.name && next.model === latest.model && next.prompt === saved.prompt) {
+    if (next.name.trim() === latest.name && next.model === latest.model && next.prompt === saved.prompt &&
+        draft.avatarPngBase64 === undefined && draft.avatarProcessing !== true) {
       discardDraft(id)
     } else {
       Object.assign(draft, next, baselineFor(next))
@@ -629,6 +634,7 @@ function reconcileSavedBaseline(outcome: PersonaSaveOutcomeState) {
   originalName.value = baseline.originalName
   originalModel.value = baseline.originalModel
   originalPrompt.value = baseline.originalPrompt
+  originalAvatar.value = String(meta?.avatar ?? '')
   promptRevision.value = baseline.promptRevision
   configRevision.value = baseline.configRevision
   syncLoadedDraft()
@@ -976,6 +982,7 @@ async function saveSelected(activate: boolean) {
   }
   const id = selectedId.value
   const avatarToSend = avatarPngBase64.value
+  const avatarBaseline = originalAvatar.value
   const outcome = saveOutcomeFor(id)
   if (outcome.inflightSubmit || outcome.reviewFields || personaVerifyBlocked(outcome)) return
   const clicked: PersonaSaveSubmission = {
@@ -1029,6 +1036,9 @@ async function saveSelected(activate: boolean) {
     if (latest?.revision) {
       const meta = latest.personas?.find((item: any) => item.id === id)
       if (!meta) throw conflict()
+      const latestAvatar = typeof meta.avatar === 'string' ? meta.avatar : ''
+      // 另一窗口改过该人格头像时，不能用较新的配置版本悄悄覆盖它；文字保存可沿用新头像。
+      if (avatarToSend !== undefined && latestAvatar !== avatarBaseline) throw conflict()
       const plan = planPersonaSave(clicked, original, previous, {
         name: String(meta.name ?? ''), model: meta.model || null,
       })
@@ -1058,6 +1068,8 @@ async function saveSelected(activate: boolean) {
         (activate && result.config.activePersona !== id)) {
       throw new Error('回执与提交内容不一致，请核对最新配置')
     }
+    const resultMeta = result.config?.personas?.find((item: any) => item.id === id)
+    if (resultMeta) originalAvatar.value = String(resultMeta.avatar ?? '')
     outcome.seq = seq
     outcome.config = result.config
     outcome.persona = saved

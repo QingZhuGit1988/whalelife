@@ -214,6 +214,7 @@ test("头像目录内没有 avatarRevision 的旧用户图片，换图或移除�
   await writeFile(configFile, JSON.stringify(disk, null, 2) + "\n");
   const logger: any = { secrets: [], info() {}, warn() {}, error() {} };
   const manager = new ModelConfig(f.root, disk, logger);
+  assert.match(String((manager.snapshot().personas.find((p: any) => p.id === "a") as any)?.avatar), /^\/api\/persona\/avatar\?id=a&v=legacy$/);
   const detail = await new PersonaFiles(f.root, disk).get("a");
   const saved = await manager.savePersona({
     id: "a", name: "A", model: null, prompt: "你是 A。", revision: detail.revision,

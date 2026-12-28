@@ -67,6 +67,8 @@ test("新版人格与对话页面接入头像：上传/移除、列表展示、�
   assert.match(personas, /avatarPngBase64: avatarToSend/);
   assert.match(personas, /latestAvatar !== avatarBaseline/);
   assert.match(personas, /avatarOriginal/);
+  assert.match(personas, /verifyAvatarSaved/);
+  assert.match(personas, /avatarUnverified/);
   assert.match(personas, /@change="onCreateAvatarPicked"/);
   assert.match(personas, /resetCreateAvatar/);
   const chat = await readFile(new URL("../frontend/src/views/ChatView.vue", import.meta.url), "utf8");

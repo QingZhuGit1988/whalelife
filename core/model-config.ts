@@ -684,8 +684,8 @@ export class ModelConfig {
         id,
         name: p.name || id,
         model: p.model ?? null,
-        ...(p.avatarRevision
-          ? { avatar: `/api/persona/avatar?id=${encodeURIComponent(id)}&v=${encodeURIComponent(p.avatarRevision)}` }
+        ...(typeof p.avatar === "string" && p.avatar
+          ? { avatar: `/api/persona/avatar?id=${encodeURIComponent(id)}&v=${encodeURIComponent(p.avatarRevision || "legacy")}` }
           : {}),
       })),
     };

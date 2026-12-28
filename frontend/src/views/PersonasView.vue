@@ -973,6 +973,31 @@ function removeCreateAvatar() {
   createAvatar.avatarPngBase64 = null
 }
 
+function base64Bytes(base64: string): Uint8Array {
+  const binary = atob(base64.replace(/\s+/g, ''))
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+  return bytes
+}
+
+/** 网络中断后核对服务端实际头像是否与本次提交一致，避免把未写入的头像草稿当成已保存清掉。 */
+async function verifyAvatarSaved(meta: any, avatarToSend: string | null): Promise<boolean> {
+  const latestAvatar = typeof meta?.avatar === 'string' ? meta.avatar : ''
+  if (avatarToSend === null) return !latestAvatar
+  if (!latestAvatar) return false
+  try {
+    const response = await fetch(latestAvatar, { credentials: 'same-origin', cache: 'no-store' })
+    if (!response.ok) return false
+    const actual = new Uint8Array(await response.arrayBuffer())
+    const expected = base64Bytes(avatarToSend)
+    if (actual.length !== expected.length) return false
+    for (let i = 0; i < actual.length; i += 1) if (actual[i] !== expected[i]) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
 // 保存与恢复保存共用同一条路径。先固定目标、三个字段和版本，再做任何异步读取。
 async function saveSelected(activate: boolean) {
   if (!selected.value || !config.value || saving.value || !promptReady.value || targetDeleting.value) return
@@ -1125,15 +1150,20 @@ async function saveSelected(activate: boolean) {
     }
     recordResult(result)
   } catch (caught: any) {
+    let avatarUnverified = false
     if (sent && (!caught?.status || caught.status >= 500)) {
-      // 请求可能已写入。仅在三项及启用状态都确认后推进基线，核对不重发请求。
+      // 请求可能已写入。仅在名称/模型/正文、头像及启用状态都确认后推进基线，核对不重发请求。
       try {
         const latest = await api<any>('/api/model-config')
         const meta = latest.personas?.find((item: any) => item.id === id)
         if (meta) {
-          const detail = await api<any>('/api/persona?id=' + encodeURIComponent(id))
-          recordResult({ config: latest, persona: { ...detail, name: meta.name, model: meta.model } }, true)
-          return
+          if (avatarToSend !== undefined && !(await verifyAvatarSaved(meta, avatarToSend))) {
+            avatarUnverified = true
+          } else {
+            const detail = await api<any>('/api/persona?id=' + encodeURIComponent(id))
+            recordResult({ config: latest, persona: { ...detail, name: meta.name, model: meta.model } }, true)
+            return
+          }
         }
       } catch {
         // 无法确认时仍保留原草稿、基线和重试能力。
@@ -1147,6 +1177,10 @@ async function saveSelected(activate: boolean) {
           return
         }
       }
+    }
+    if (avatarUnverified) {
+      outcome.failure = '连接中断，无法确认头像是否写入。已保留头像草稿，请稍后核对或重新读取。'
+      return
     }
     outcome.failure = caught?.status === 409
       ? '人格或配置已变化，当前输入尚未丢弃。请先保留需要的修改，再点「重新读取」核对最新内容。'

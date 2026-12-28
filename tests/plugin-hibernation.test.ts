@@ -863,3 +863,25 @@ test("hibernationEvents 监听清理：休眠中停用、重载、唤醒失败�
   assert.equal(errors.length, afterFail);
   assert.equal((await trace("ev")).filter(line => line === "msg:8").length, 0);
 });
+
+test("休眠时插件在 abort 里调 off() 不会撤掉唤醒入口：睡着后事件照样叫醒、逐条送达", async t => {
+  const { runtime, snapshot, idle, trace } = await fixture(t, [
+    { id: "off", manifest: { hibernationEvents: ["channel/message"] }, setup:
+      `const off = ctx.on("channel/message", event => note("msg:" + event.n));
+      ctx.signal.addEventListener("abort", () => off(), { once: true });` },
+  ]);
+  const listeners = () => (runtime.events as any).listeners.get("channel/message")?.size ?? 0;
+  const emit = async (n: number) => { runtime.events.emit("channel/message", { n }); await runtime.events.drain(); };
+  assert.equal(snapshot("off").eligible, true);
+  assert.equal(listeners(), 1);
+  await idle();
+  assert.equal(snapshot("off").state, "sleeping");
+  assert.equal(listeners(), 1);
+  for (const n of [1, 2, 3]) {
+    await emit(n);
+    assert.equal(snapshot("off").state, "running");
+  }
+  assert.deepEqual((await trace("off")).filter(line => line.startsWith("msg:")), ["msg:1", "msg:2", "msg:3"]);
+  await runtime.action("off", "stop");
+  assert.equal(listeners(), 0);
+});

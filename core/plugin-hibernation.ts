@@ -347,13 +347,10 @@ export class PluginHibernation {
     return () => {
       const entry = this.entries[index];
       if (!entry) return;
-      // 睡着时没有插件代码在跑：能来撤入口的只有停用、重载或失败清理（fork 被 dispose）。
-      // 那些时候必须真把宿主侧的入口撤掉——不然旧监听会挂到下一个实例前面，事件来了还会打到已停用的插件上。
-      if (this.stage === "sleeping-pending" || this.stage === "sleeping") {
-        entry.handler = undefined;
-        entry.dispose();
-        return;
-      }
+      // 正常休眠时进程要退，插件在 ctx.signal 的 abort 里常会调用 ctx.on 返回的解除函数（off()）。
+      // 那时候宿主侧的入口必须留着——它同时就是唤醒入口；丢掉以后消息来了也叫不醒。
+      // 真正的停用 / 重载 / 失败清理不走这里：由 dispose() 统一把宿主侧入口撤掉归零。
+      if (this.stage === "sleeping-pending" || this.stage === "sleeping") return;
       this.pin("运行中撤销了入口");
       entry.dispose();
       entry.handler = undefined;

@@ -37,6 +37,7 @@ export const MODEL_TYPES = [
 export type ModelType = (typeof MODEL_TYPES)[number];
 export const MODEL_ROLES = [
   "chat",
+  "vision",
   "embedding",
   "rerank",
   "image",
@@ -44,6 +45,16 @@ export const MODEL_ROLES = [
   "tts",
 ] as const;
 type ModelRole = (typeof MODEL_ROLES)[number];
+/** 用途到模型类型：识图借用对话模型——同一条对话配置可以同时用于对话与识图。 */
+export const MODEL_ROLE_TYPES: Record<ModelRole, ModelType> = {
+  chat: "chat",
+  vision: "chat",
+  embedding: "embedding",
+  rerank: "rerank",
+  image: "image",
+  stt: "stt",
+  tts: "tts",
+};
 export interface ProviderConfig {
   id: string;
   name: string;
@@ -432,6 +443,8 @@ function normalize(config: any, root: string) {
     ? []
     : structuredClone(config.models).map((m: ModelDefinition) => ({
         ...m,
+        // 识图不再是一个独立的模型类型：旧配置里写成 vision 的模型读回为对话模型。
+        ...((m.type as string) === "vision" ? { type: "chat" as ModelType } : {}),
         dimensions: m.dimensions ?? null,
         context_window: m.context_window ?? null,
       }));
@@ -1316,7 +1329,13 @@ export class ModelConfig {
     const bindings = Object.fromEntries(
       MODEL_ROLES.map((role) => [
         role,
-        validateBinding(input.bindings[role], role),
+        // 请求里没带的用途保留原值：旧页面不认识新用途时不会把它清掉；显式 null 才解除。
+        validateBinding(
+          Object.hasOwn(input.bindings, role)
+            ? input.bindings[role]
+            : (previous.bindings as Record<string, string | null>)[role] ?? null,
+          MODEL_ROLE_TYPES[role],
+        ),
       ]),
     );
     const personas = disk.personas ?? {};

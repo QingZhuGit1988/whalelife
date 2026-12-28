@@ -40,6 +40,7 @@ interface Slot {
 
 const slots: Slot[] = [
   { key: 'chat', label: '对话模型', hint: '默认用于日常对话与工具调用（需 openai-compatible 且已启用）。' },
+  { key: 'vision', label: '识图模型', hint: '供识图插件（看图、图片理解）使用；可复用已启用的对话模型。' },
   { key: 'embedding', label: '向量模型', hint: '用于记忆与知识检索的语义向量化。' },
   { key: 'rerank', label: '重排模型', hint: '对候选记忆进行二次相关度排序。' },
   { key: 'image', label: '图像模型', hint: '用于图像生成或视觉理解工具。' },
@@ -81,11 +82,12 @@ const providerMap = computed(() => {
 
 /** 对齐 core/model-config.ts validateBinding：只允许用途匹配、模型与提供商均启用、无配置错误，且 chat 须为 openai-compatible。 */
 function isEligibleModel(model: any, type: string) {
-  if (!model || model.type !== type || model.enabled !== true) return false
+  const modelType = type === 'vision' ? 'chat' : type
+  if (!model || model.type !== modelType || model.enabled !== true) return false
   if (model.configuration_error) return false
   const provider = providerMap.value.get(model.provider)
   if (!provider || provider.enabled !== true) return false
-  if (type === 'chat' && (provider.protocol ?? 'openai-compatible') !== 'openai-compatible') return false
+  if (modelType === 'chat' && (provider.protocol ?? 'openai-compatible') !== 'openai-compatible') return false
   return true
 }
 

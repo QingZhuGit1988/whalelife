@@ -183,3 +183,27 @@ test("plugin-only dialogue protocols are omitted from core routing and persona s
   assert.doesNotMatch(renderBindings(app), /<option value="native-chat"/);
   assert.doesNotMatch(renderPersonas(app), /<option value="native-chat"/);
 });
+
+test("visionBinding() 返回全局「识图」用途当前绑定的对话模型；未绑、停用或类型/协议不符时返回 null", async (t) => {
+  const f = await fixture(t);
+  assert.equal(f.models.visionBinding(), null, "没绑识图时返回 null");
+  await f.edit((disk) => { disk.model_bindings.vision = "chat-config"; });
+  const bound: any = f.models.visionBinding();
+  assert.equal(bound.id, "chat-config");
+  assert.equal(bound.type, "chat");
+  assert.equal(bound.callable, true);
+  assert.equal(bound.context_window, 128000);
+  assert.ok(!JSON.stringify(bound).includes("synthetic-plugin-model-key"));
+  // 与对话共用同一条配置
+  assert.equal(f.manager.snapshot().bindings.chat, "chat-config");
+  await f.edit((disk) => { disk.models.find((m: any) => m.id === "chat-config").enabled = false; });
+  assert.equal(f.models.visionBinding(), null, "模型停用");
+  await f.edit((disk) => { disk.models.find((m: any) => m.id === "chat-config").enabled = true; disk.providers[0].enabled = false; });
+  assert.equal(f.models.visionBinding(), null, "提供商停用");
+  await f.edit((disk) => { disk.providers[0].enabled = true; disk.model_bindings.vision = "embedding-config"; });
+  assert.equal(f.models.visionBinding(), null, "类型不符（只认对话模型）");
+  await f.edit((disk) => { disk.model_bindings.vision = "chat-config"; disk.providers[0].protocol = "custom"; });
+  assert.equal(f.models.visionBinding(), null, "协议不是 openai-compatible");
+  await f.edit((disk) => { disk.providers[0].protocol = "openai-compatible"; disk.model_bindings.vision = null; });
+  assert.equal(f.models.visionBinding(), null, "解除绑定");
+});

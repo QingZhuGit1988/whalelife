@@ -812,6 +812,61 @@ test("hibernationUses 声明 llm.chat：工具执行时调模型不常驻，结�
   assert.equal(snapshot("declared").eligible, true);
 });
 
+test("旧清单插件休眠后首次取模型服务可正常调用并转常驻，后续调用仍可用", async t => {
+  const { app, idle, tools, snapshot, trace } = await fixture(t, [{
+    id: "legacychat", setup: tool("legacy_chat", `
+      const llm = args.key === "one" ? ctx.get("llm") : ctx.llm;
+      return (await llm.chat({ model: args.key, messages: [] })).text;
+    `),
+  }]);
+  const calls: string[] = [];
+  t.mock.method(app.llm, "chat", async ({ model }: any) => {
+    calls.push(model);
+    return { text: "done-" + model };
+  });
+  await idle();
+  assert.equal(snapshot("legacychat").state, "sleeping");
+  for (const key of ["one", "two"]) {
+    const reply = await tools.call("legacy_chat", { key }, full);
+    assert.ok(reply.ok);
+    assert.equal(reply.result, "done-" + key);
+    await idle();
+    assert.equal(snapshot("legacychat").eligible, false);
+    assert.equal(snapshot("legacychat").state, "running");
+  }
+  assert.deepEqual(calls, ["one", "two"]);
+  assert.equal((await trace("legacychat")).filter(line => line === "start").length, 2);
+});
+
+test("旧清单唤醒并转常驻后，延迟初始化和已返回工具仍不能借用新请求", async t => {
+  const { app, idle, tools, snapshot, trace } = await fixture(t, [{
+    id: "legacydelay", setup: `
+      const invoke = model => ctx.llm.chat({ model, messages: [] });
+      let initReady, oldReady, old;
+      const pending = (name, register) => new Promise(register).then(async () => {
+        try { await invoke(name); } catch { note("denied-" + name); }
+      });
+      const init = pending("init", resolve => initReady = resolve);
+    ` + tool("legacy_delay", `
+      if (args.key === "one") old = pending("old", resolve => oldReady = resolve);
+      else {
+        initReady(); oldReady();
+        await Promise.all([init, old]);
+      }
+      await invoke(args.key);
+      return "ok";
+    `),
+  }]);
+  const calls: string[] = [];
+  t.mock.method(app.llm, "chat", async ({ model }: any) => { calls.push(model); return { text: "ok" }; });
+  await idle();
+  assert.equal(snapshot("legacydelay").state, "sleeping");
+  for (const key of ["one", "two"]) assert.ok((await tools.call("legacy_delay", { key }, full)).ok);
+  assert.deepEqual(calls, ["one", "two"]);
+  const denied = (await trace("legacydelay")).filter(line => line.startsWith("denied-"));
+  assert.deepEqual(denied.sort(), ["denied-init", "denied-old"]);
+});
+
 test("hibernationUses 声明了 llm.chat 但初始化（apply）时就调模型：保持常驻", async t => {
   const { snapshot } = await fixture(t, [
     { id: "inite", manifest: { hibernationUses: ["llm.chat"] }, setup: `

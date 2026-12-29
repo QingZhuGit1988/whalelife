@@ -926,7 +926,6 @@ export class Runtime {
           const valid = () => !this.closing && !controller.signal.aborted && this.records.get(id) === record &&
             this.pluginState.enabled(id) && ancestorsValid();
           record.hibernator = new PluginHibernation({
-            trackModelCalls: hibernationQueries.llm?.includes("chat"),
             valid,
             execution: () => record.execution,
             start: () => this.wakeQueue.run(controller.signal, async () => {

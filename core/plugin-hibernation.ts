@@ -293,7 +293,6 @@ const pluginStopped = () => Object.assign(Error("插件已停用"), { status: 50
 type Handler = (...args: any[]) => any;
 type Entry = { signature: unknown; handler?: Handler; dispose: () => void };
 type SleepHost = {
-  trackModelCalls?: boolean;
   valid(): boolean;
   execution(): PluginProcess | undefined;
   start(): Promise<void>;
@@ -331,7 +330,7 @@ export class PluginHibernation {
     if (this.stage !== "running") this.pin("初始化包含写入或外部动作");
   }
   /**
-   * 声明的外部调用（llm.chat）的入口判定。
+   * 模型调用（llm.chat）的入口判定，适用于新旧清单。
    * 只放行本插件仍在处理的入口派生的调用。初始化任务与其他请求并发时不能借用它们的身份。
    * 请求之外（初始化、它起的异步任务、定时器）：
    *   首次启动（还没睡过）→ pin「初始化包含写入或外部动作」，整只插件保持常驻（不再醒来重调）；
@@ -343,7 +342,7 @@ export class PluginHibernation {
     if (this.wakeCount === 0) { this.pin("初始化包含写入或外部动作"); return; }
     throw Error("唤醒时插件在请求之外调用了模型（初始化？），已拦下、未发出请求");
   }
-  /** 一次「声明放行的外部调用」（如 llm.chat）开始/结束：调用在飞时不睡，结束后重新计时。 */
+  /** 模型调用在途时不睡，结束后重新计时。 */
   beginUse() { ++this.uses; ++this.activity; }
   endUse() { if (this.uses > 0) --this.uses; this.lastUsed = Date.now(); }
   pin(reason: string) {
@@ -424,7 +423,8 @@ export class PluginHibernation {
         if (!this.host.valid()) throw pluginStopped();
         const handler = this.entries[index].handler;
         if (!handler) throw Error("插件入口已失效");
-        if (!this.host.trackModelCalls) return await handler(...args);
+        // Old plugins may first acquire llm inside this handler. Their manifest
+        // determines residency, not whether the handler has a live identity.
         // Allocate only after wake. The import/apply chain must never inherit
         // the waiting caller, and work left behind after return must expire.
         const id = randomUUID();

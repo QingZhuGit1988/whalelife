@@ -72,7 +72,7 @@
     },
     {
       "id": "vision",
-      "version": "0.6.0",
+      "version": "0.7.0",
       "name": "视听理解",
       "author": "iinukami 和贡献者",
       "description": "理解图片、视频和音频。视频可智能选帧或按间隔采样，支持调整帧数和分析时长。",

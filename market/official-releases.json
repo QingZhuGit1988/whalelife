@@ -2247,6 +2247,129 @@
       "requiredPlugins": [],
       "verifiedReleases": [
         {
+          "version": "0.7.0",
+          "hostRange": "0.1.0",
+          "platform": "win32",
+          "arch": "x64",
+          "dependencies": {},
+          "sourceCommit": "2e7f36537effd151758f44e121418430d7612dcd",
+          "verification": "market/official-builds.md",
+          "delivery": "github-release",
+          "composition": {
+            "name": "FFmpeg",
+            "version": "9.0.2",
+            "packagePart": {
+              "repository": "https://github.com/iinukami/whalelife-plugin-vision",
+              "assetUrl": "https://github.com/iinukami/whalelife-plugin-vision/releases/download/v0.7.0/vision-0.7.0-win32-x64-plugin-only.wlpkg.gz",
+              "sha256": "f7093db0884db0ac0b882ebdc9f9d4c5ba7a848147ae2193448ddbdcc6af9313",
+              "sizeBytes": 9584136
+            },
+            "zipPart": {
+              "repository": "https://github.com/GyanD/codexffmpeg",
+              "assetUrl": "https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-essentials_build.zip",
+              "sha256": "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba",
+              "sizeBytes": 114768076,
+              "files": [
+                {
+                  "path": "runtime/ffmpeg/win32-x64/ffmpeg.exe",
+                  "member": "ffmpeg-9.0.2-essentials_build/bin/ffmpeg.exe"
+                },
+                {
+                  "path": "runtime/ffmpeg/win32-x64/ffprobe.exe",
+                  "member": "ffmpeg-9.0.2-essentials_build/bin/ffprobe.exe"
+                },
+                {
+                  "path": "runtime/ffmpeg/win32-x64/LICENSE",
+                  "member": "ffmpeg-9.0.2-essentials_build/LICENSE"
+                },
+                {
+                  "path": "runtime/ffmpeg/win32-x64/README.txt",
+                  "member": "ffmpeg-9.0.2-essentials_build/README.txt"
+                }
+              ]
+            }
+          },
+          "sha256": "82dd3182d4bff231e4587811a9c26f649bcc80372f33f21992afc00784560640",
+          "fileCount": 394,
+          "sizeBytes": 88830854,
+          "inventorySha256": "3a259a6c890798f69ce102171ca096ef4090a18c56c0a19b4582e1f7fd98905e"
+        },
+        {
+          "version": "0.7.0",
+          "hostRange": "0.1.0",
+          "platform": "win32",
+          "arch": "x64",
+          "dependencies": {},
+          "sourceCommit": "2e7f36537effd151758f44e121418430d7612dcd",
+          "verification": "market/official-builds.md",
+          "delivery": "inventory",
+          "sha256": "3a259a6c890798f69ce102171ca096ef4090a18c56c0a19b4582e1f7fd98905e",
+          "fileCount": 394,
+          "sizeBytes": 54633,
+          "recognitionOnly": true,
+          "inventoryPath": "market/inventories/3a259a6c890798f69ce102171ca096ef4090a18c56c0a19b4582e1f7fd98905e.json"
+        },
+        {
+          "version": "0.7.0",
+          "hostRange": "0.1.19",
+          "platform": "linux",
+          "arch": "x64",
+          "dependencies": {},
+          "sourceCommit": "2e7f36537effd151758f44e121418430d7612dcd",
+          "verification": "market/official-builds.md",
+          "delivery": "github-release",
+          "assetUrl": "https://github.com/iinukami/whalelife-plugin-vision/releases/download/v0.7.0/vision-0.7.0-linux-x64.wlpkg.gz",
+          "sha256": "1ba9f3659257a1442807f5af766b24d97faab68eaf0f7bac64e21d8e2d3b07e2",
+          "fileCount": 276,
+          "sizeBytes": 747662,
+          "inventorySha256": "31e95596acb79569199f21c5a36997b9b465b307ad2d6d530d7479222850c375"
+        },
+        {
+          "version": "0.7.0",
+          "hostRange": "0.1.19",
+          "platform": "linux",
+          "arch": "x64",
+          "dependencies": {},
+          "sourceCommit": "2e7f36537effd151758f44e121418430d7612dcd",
+          "verification": "market/official-builds.md",
+          "delivery": "inventory",
+          "sha256": "31e95596acb79569199f21c5a36997b9b465b307ad2d6d530d7479222850c375",
+          "fileCount": 276,
+          "sizeBytes": 38480,
+          "recognitionOnly": true,
+          "inventoryPath": "market/inventories/31e95596acb79569199f21c5a36997b9b465b307ad2d6d530d7479222850c375.json"
+        },
+        {
+          "version": "0.7.0",
+          "hostRange": "0.1.19",
+          "platform": "linux",
+          "arch": "arm64",
+          "dependencies": {},
+          "sourceCommit": "2e7f36537effd151758f44e121418430d7612dcd",
+          "verification": "market/official-builds.md",
+          "delivery": "github-release",
+          "assetUrl": "https://github.com/iinukami/whalelife-plugin-vision/releases/download/v0.7.0/vision-0.7.0-linux-arm64.wlpkg.gz",
+          "sha256": "c7c214020d583ba4a6e6509a50497e482ae852502363bc2cfa4c664169425edf",
+          "fileCount": 276,
+          "sizeBytes": 747702,
+          "inventorySha256": "f313a21e6cb38d8d70b63753cdea0d89a3d5da5867d4184a8f7885ab3d8801fd"
+        },
+        {
+          "version": "0.7.0",
+          "hostRange": "0.1.19",
+          "platform": "linux",
+          "arch": "arm64",
+          "dependencies": {},
+          "sourceCommit": "2e7f36537effd151758f44e121418430d7612dcd",
+          "verification": "market/official-builds.md",
+          "delivery": "inventory",
+          "sha256": "f313a21e6cb38d8d70b63753cdea0d89a3d5da5867d4184a8f7885ab3d8801fd",
+          "fileCount": 276,
+          "sizeBytes": 38480,
+          "recognitionOnly": true,
+          "inventoryPath": "market/inventories/f313a21e6cb38d8d70b63753cdea0d89a3d5da5867d4184a8f7885ab3d8801fd.json"
+        },
+        {
           "version": "0.6.0",
           "hostRange": "0.1.0",
           "platform": "win32",

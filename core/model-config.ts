@@ -481,6 +481,11 @@ function normalize(config: any, root: string) {
     timeout_seconds: p.timeout_seconds ?? 120,
     proxy_url: p.proxy_url ?? "",
   }));
+  // Legacy callers treat anything except false as enabled. Keep the distinction
+  // between an omitted flag and malformed input for opt-in image routing only.
+  const invalidProviderFlags = new Set(legacy
+    .filter((p: any) => Object.hasOwn(p, "enabled") && typeof p.enabled !== "boolean")
+    .map((p: any) => p.id));
   const bindings: Record<ModelRole, string | null> = Object.fromEntries(
     MODEL_ROLES.map((role) => [role, config.model_bindings?.[role] ?? null]),
   ) as any;
@@ -509,6 +514,7 @@ function normalize(config: any, root: string) {
   }
   return {
     providers,
+    invalidProviderFlags,
     models,
     bindings,
     personas,
@@ -732,7 +738,14 @@ export class ModelConfig {
       const selected = this.source.bindings.vision;
       if (!selected) return null;
       id(selected, "模型配置 ID");
+      // An explicit connection keeps its historical first-match behavior.
+      // Following a binding must never choose between competing destinations.
+      if (this.source.models.filter((m: ModelDefinition) => m.id === selected).length !== 1)
+        return null;
       const { model, provider } = this.validatedConnection(selected);
+      if (this.source.invalidProviderFlags.has(provider.id) ||
+          this.source.providers.filter((p: ProviderConfig) => p.id === provider.id).length !== 1)
+        return null;
       if (model.type !== "chat" || provider.protocol !== "openai-compatible") return null;
       return {
         id: model.id, name: model.name, model: model.model, type: model.type,

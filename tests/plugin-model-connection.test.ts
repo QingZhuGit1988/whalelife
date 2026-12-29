@@ -243,3 +243,47 @@ test("识图查询仅校验绑定目标，失效时不返回旧绑定或其他�
   await writeFile(f.file, "{", "utf8");
   assert.equal(f.models.visionBinding(), null, "配置无法读取时不能沿用上次绑定");
 });
+
+test("识图绑定的模型和提供商都必须唯一，重复项顺序和无关项不影响判定", async (t) => {
+  const f = await fixture(t);
+  const original = JSON.parse(await readFile(f.file, "utf8"));
+  original.model_bindings.vision = "chat-config";
+  for (const key of ["providers", "models"]) {
+    const target = original[key].find((item: any) => item.id === (key === "models" ? "chat-config" : "cloud"));
+    const duplicate = key === "models" ? { ...target, model: "other" }
+      : { ...target, base_url: "https://other.example/v1" };
+    for (const first of [true, false]) {
+      const disk = structuredClone(original);
+      if (first) disk[key].unshift(duplicate);
+      else disk[key].push(duplicate);
+      await writeFile(f.file, JSON.stringify(disk));
+      assert.equal(f.models.visionBinding(), null, key);
+      const explicit = f.models.connection("chat-config");
+      const expected = first ? duplicate : target;
+      assert.equal(key === "models" ? explicit.model : explicit.base_url,
+        key === "models" ? expected.model : expected.base_url, "保留显式调用原有行为");
+    }
+    const other = { ...duplicate, id: "unrelated" };
+    await writeFile(f.file, JSON.stringify({ ...original, [key]: [...original[key], other, other] }));
+    assert.equal(f.models.visionBinding()?.id, "chat-config");
+  }
+});
+
+test("识图跟随兼容旧连接省略 enabled，但拒绝显式非法值", async (t) => {
+  const f = await fixture(t);
+  await f.edit((disk) => {
+    disk.model_bindings.vision = "chat-config";
+    delete disk.providers[0].enabled;
+  });
+  assert.equal(f.models.visionBinding()?.id, "chat-config");
+  for (const flag of ["false", 0, "true", 1, null, {}, []]) {
+    await f.edit((disk) => { disk.providers[0].enabled = flag; });
+    assert.equal(f.models.visionBinding(), null, JSON.stringify(flag));
+    assert.equal(f.models.connection("chat-config").provider_id, "cloud");
+  }
+  await f.edit((disk) => {
+    disk.providers[0].enabled = true;
+    disk.providers.push({ ...disk.providers[0], id: "other", enabled: "false" });
+  });
+  assert.equal(f.models.visionBinding()?.id, "chat-config");
+});

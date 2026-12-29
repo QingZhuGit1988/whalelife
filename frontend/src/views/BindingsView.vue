@@ -49,6 +49,8 @@ const slots: Slot[] = [
 ]
 
 const config = ref<any>(null)
+const visibleSlots = computed(() => slots.filter(slot =>
+  slot.key !== 'vision' || Object.hasOwn(config.value?.bindings ?? {}, 'vision')))
 const bindings = ref<Record<string, string>>({})
 const personaModels = ref<Record<string, string>>({})
 const activePersona = ref('')
@@ -201,6 +203,7 @@ async function save() {
     // 主干 validateBinding 只认 null 为留空；空字符串会按模型 ID 查找并报 400。
     const normalizedBindings: Record<string, string | null> = {}
     for (const role of MODEL_ROLES) {
+      if (role === 'vision' && !Object.hasOwn(config.value.bindings ?? {}, role)) continue
       const v = (bindings.value[role] ?? '').trim()
       normalizedBindings[role] = v ? v : null
     }
@@ -218,8 +221,11 @@ async function save() {
     }
     if (activePersona.value) payload.activePersona = activePersona.value
     const saved = await post<any>('/api/model-config', payload)
+    const visionUnsupported = (config.value.bindings?.vision || normalizedBindings.vision)
+      && !Object.hasOwn(saved?.bindings ?? {}, 'vision')
     applyConfig(saved)
-    notice.value = '使用配置已保存，下一次请求起生效。'
+    if (visionUnsupported) error.value = '当前宿主不支持识图绑定，识图选择未保存。请刷新页面后核对其他配置。'
+    else notice.value = '使用配置已保存，下一次请求起生效。'
     emit('refresh')
   } catch (caught: any) {
     error.value = caught?.status === 409 ? '配置已变化，请刷新后重试。' : String(caught?.message ?? '保存失败')
@@ -382,7 +388,7 @@ onMounted(loadAll)
         <CardContent>
           <div v-if="loading" class="text-xs text-muted-foreground">正在读取配置…</div>
           <div v-else class="grid gap-4">
-            <div v-for="slot in slots" :key="slot.key" class="grid gap-1.5">
+            <div v-for="slot in visibleSlots" :key="slot.key" class="grid gap-1.5">
               <label :for="'binding-' + slot.key" class="flex min-w-0 items-baseline justify-between gap-3">
                 <span class="text-[13px] font-medium">{{ slot.label }}</span>
                 <span class="font-mono text-[11px] text-muted-foreground">{{ slot.key }}</span>

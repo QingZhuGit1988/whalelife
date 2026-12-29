@@ -220,6 +220,7 @@ export function renderBindings(app) {
       )
       .join("");
   const field = (type, description) =>
+    type === "vision" && !Object.hasOwn(c.bindings, type) ? "" :
     `<div class="binding-row"><div class="row">${icon(typeIcon(type))}<h3>${typeNames[type]}模型</h3></div><select name="binding_${type}" aria-label="${typeNames[type]}模型">${options(type, c.bindings[type])}</select><p>${description}</p></div>`;
   const channelSetting = `<section class="panel panel-body" style="margin-top:22px"><h2>渠道消息</h2>
     <label class="checkbox-label"><input type="checkbox" id="channel-reasoning" aria-describedby="channel-reasoning-hint" ${c.channelReasoningVisible === true ? "checked" : ""}>向聊天渠道显示思考过程</label>
@@ -377,8 +378,10 @@ export function bindBindings(app) {
     markEdited();
     const next = app.configDraft();
     if (selectedPersona) next.activePersona = selectedPersona;
-    for (const key of ["chat", "vision", "embedding", "rerank", "image", "stt", "tts"])
+    for (const key of ["chat", "vision", "embedding", "rerank", "image", "stt", "tts"]) {
+      if (key === "vision" && !Object.hasOwn(app.state.config.bindings, key)) continue;
       next.bindings[key] = data.get("binding_" + key) || null;
+    }
     try {
       await app.saveConfig(next, { bindingsOnly: true });
     } catch (error) {

@@ -15,7 +15,7 @@
 | QQ | 0.33.0 | Windows x64 为 2926，Linux x64 和 ARM64 各 824 | — |
 | QQ 空间 | 0.5.2 | 136 | QQ 0.22.0、0.23.0、0.24.0、0.25.0、0.26.0、0.26.1、0.27.0、0.27.1、0.28.0、0.29.0、0.30.0、0.31.0、0.32.0、0.32.1、0.33.0（最低 0.22.0） |
 | 自主性 | 0.7.0 | 17 | — |
-| 图库 | 0.1.4 | 382 | — |
+| 图库 | 0.1.5 | Windows x64 为 382，macOS ARM64 为 385 | — |
 | 网上冲浪 | 0.1.2 | 1239 | — |
 | B 站 | 0.2.11 | 339 | 网上冲浪 0.1.1、0.1.2（最低 0.1.1） |
 | 视听理解 | 0.6.0 | 386 | — |
@@ -29,7 +29,7 @@
 
 [QQ 0.29.0](https://github.com/iinukami/whalelife-plugin-qq/releases/tag/v0.29.0) 的 Linux 包仅提供外接模式，需要自备已登录的 OneBot v11 正向 WebSocket 服务。两个架构均在 glibc 和 musl 上用模拟协议端验证。Windows x64 沿用完整桌面包，已验证从 0.28.0 原地更新并保留配置、数据和启停状态。
 
-QQ 空间、图库和视听理解的现有安装包带有 Windows 版原生组件，电脑与文件依赖 Windows 可执行程序。点「查看安装条件」可查看本机平台和已验证的平台。
+图库按平台提供 Windows x64 和 macOS ARM64 原生包。QQ 空间和视听理解的现有安装包带有 Windows 版原生组件，电脑与文件依赖 Windows 可执行程序。点「查看安装条件」可查看本机平台和已验证的平台。
 
 自主性、网上冲浪、B 站、游戏平台和鲸湾商街在 WhaleLife 0.1.19 上通过 Linux 两种架构的安装验证。使用隔离的 Linux 虚拟机、Node.js 24 和空缓存，从控制台安装接口验证依赖、文件校验、插件加载、页面访问和重启识别。联网下载与安装分开验证，在宿主机核对 GitHub 附件的字节数和 SHA-256，虚拟机使用同一份附件响应下载请求。外部账号登录、在线服务及游戏业务不在本次验证范围内。
 
@@ -231,3 +231,11 @@ B 站 0.2.11 由提交 `aa8b2a5a95ebb45689b1ad2d18dfef0693a60b8f` 构建。安�
 [游戏平台 0.1.16](https://github.com/iinukami/whalelife-plugin-games/releases/tag/v0.1.16)（[源码](https://github.com/iinukami/whalelife-plugin-games/tree/b5e14689c534519ba7aa2666eb0180f9eecbed31)）修复不限轮对局按回合复盘时误报“回合无效”的问题。使用 Node.js 24.22.3 运行 `node scripts/build.mjs` 构建。Windows x64、Linux x64 和 ARM64 复用同一份纯 JS 包，共 27 个文件，81,964 字节，SHA-256 为 `6d81a9447ca1c4f17b90f411a9f45b1ed049143e405e58e4765b595d043d6d4a`。最低实测宿主仍为 Windows 0.1.8、Linux 0.1.19。
 
 双人跑团 0.2.15 的同一份发行包通过公开的 `registerGame` 接口注册，在游戏平台 0.1.15 和 0.1.16 上验证。该子包保留最低父版本 0.1.15，已登记 `parentCompatibility: "minimum"`。其他历史版本的依赖记录不变。
+
+## 图库 0.1.5
+
+[图库 0.1.5](https://github.com/iinukami/whalelife-plugin-gallery/releases/tag/v0.1.5)（[源码](https://github.com/iinukami/whalelife-plugin-gallery/tree/7da09f413b779dd84f018f3ba054f0ad01d6fcc6)）分别在 Windows x64 和 Apple Silicon Mac 上使用 Node.js 24.22.1、npm 11.19.1 和锁文件构建。两个平台均在最低兼容宿主 0.1.0 和 0.1.40 上运行测试，加载安装目录内的 sharp 和对应原生库，验证原图、标签、向量、设置、WebP 预览、上传和冷启动。
+
+Windows 验证从商店正式包 0.1.4 更新和回退。Mac 首次提供 ARM64 发行包，使用 ARM64 版 Node.js。已验证保留旧版图库数据后安装，手动安装的旧程序不自动认作官方旧包。更新或更换程序前建议导出备份。
+
+[两个平台的构建与验收](https://github.com/iinukami/whalelife-plugin-gallery/actions/runs/52492330671)使用各自目标平台执行 `npm ci --include=optional --ignore-scripts`、`npm run build -- --target=<平台>-<架构>`、`node scripts/package-release.mjs`。Windows 正式包使用保留 Git 原始换行的检出。两份附件的大小和 SHA-256 见[发行清单](official-releases.json)。

@@ -238,4 +238,4 @@ B 站 0.2.11 由提交 `aa8b2a5a95ebb45689b1ad2d18dfef0693a60b8f` 构建。安�
 
 Windows 验证从商店正式包 0.1.4 更新和回退。Mac 首次提供 ARM64 发行包，使用 ARM64 版 Node.js。已验证保留旧版图库数据后安装，手动安装的旧程序不自动认作官方旧包。更新或更换程序前建议导出备份。
 
-[两个平台的构建与验收](https://github.com/iinukami/whalelife-plugin-gallery/actions/runs/52492330671)使用各自目标平台执行 `npm ci --include=optional --ignore-scripts`、`npm run build -- --target=<平台>-<架构>`、`node scripts/package-release.mjs`。Windows 正式包使用保留 Git 原始换行的检出。两份附件的大小和 SHA-256 见[发行清单](official-releases.json)。
+[Windows 验收](https://github.com/iinukami/whalelife-plugin-gallery/actions/runs/52492330671/job/162393353206)和 [Mac 验收](https://github.com/iinukami/whalelife-plugin-gallery/actions/runs/52491125566/job/162389286254)均在目标平台执行 `npm ci --include=optional --ignore-scripts`、`npm run build -- --target=<平台>-<架构>`、`node scripts/package-release.mjs`。Windows 正式包使用保留 Git 原始换行的检出。Mac 包来自 macOS 15 ARM64 上的 [2f9e0d6](https://github.com/iinukami/whalelife-plugin-gallery/commit/2f9e0d68fb9903d0e472f204b272d1bc97622daf)。此后到发布标签之间仅变更验收工作流，已按标签源码和锁定依赖核对 Mac 包的全部文件。两份附件的大小和 SHA-256 见[发行清单](official-releases.json)。

@@ -2396,16 +2396,46 @@
       "id": "pond-letter",
       "icon": "assets/community-icons/143c7e609b415d961c469baa35daf803d481506380ed7a99d4079f7e178408e5.png",
       "name": "鱼塘来信",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "author": "xueheyezi",
       "description": "用 QQ 邮箱让不同的鱼互寄信件，管理鱼友和本地鱼塘。默认由主人确认后寄出，也可按鱼友授权自主发送。需开启 SMTP 和 IMAP，无需 QQ 插件。",
       "repository": "https://github.com/xueheyezi/whalelife-plugin-pond-letter",
-      "installation": "https://github.com/xueheyezi/whalelife-plugin-pond-letter/blob/0f4298e13772e0d6cd7585230f980c9f1ee75087/README.md",
+      "installation": "https://github.com/xueheyezi/whalelife-plugin-pond-letter/blob/fc36e811f22931a4f7abff13466e4559446a7262/README.md",
       "feedback": "https://github.com/xueheyezi/whalelife-plugin-pond-letter/issues",
       "dependencies": [],
       "collected": "2026-12-16",
       "stars": 1,
       "verifiedReleases": [
+        {
+          "version": "0.2.2",
+          "hostRange": "0.1.25",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/xueheyezi/whalelife-plugin-pond-letter/releases/download/v0.2.2/pond-letter-0.2.2.wlpkg.gz",
+          "sizeBytes": 1398851,
+          "sha256": "fb9acaa11f911566ca69f1cd8d6916a3fc5dc88d41eb9499a4815eac2fedc777",
+          "dependencies": {}
+        },
+        {
+          "version": "0.2.2",
+          "hostRange": "0.1.25",
+          "platform": "linux",
+          "arch": "x64",
+          "assetUrl": "https://github.com/xueheyezi/whalelife-plugin-pond-letter/releases/download/v0.2.2/pond-letter-0.2.2.wlpkg.gz",
+          "sizeBytes": 1398851,
+          "sha256": "fb9acaa11f911566ca69f1cd8d6916a3fc5dc88d41eb9499a4815eac2fedc777",
+          "dependencies": {}
+        },
+        {
+          "version": "0.2.2",
+          "hostRange": "0.1.25",
+          "platform": "linux",
+          "arch": "arm64",
+          "assetUrl": "https://github.com/xueheyezi/whalelife-plugin-pond-letter/releases/download/v0.2.2/pond-letter-0.2.2.wlpkg.gz",
+          "sizeBytes": 1398851,
+          "sha256": "fb9acaa11f911566ca69f1cd8d6916a3fc5dc88d41eb9499a4815eac2fedc777",
+          "dependencies": {}
+        },
         {
           "version": "0.2.1",
           "hostRange": "0.1.25",

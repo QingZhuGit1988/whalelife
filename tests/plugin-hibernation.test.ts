@@ -822,6 +822,100 @@ test("hibernationUses 声明了 llm.chat 但初始化（apply）时就调模型�
   assert.match(String(snapshot("inite").reason), /初始化/);
 });
 
+test("唤醒后的初始化和已结束工具不能借用另一个处理器发起模型请求", async t => {
+  const { app, tools, idle, snapshot, trace } = await fixture(t, [{
+    id: "overlap", manifest: { hibernationUses: ["llm.chat"] }, setup: `
+      const llm = ctx.get("llm");
+      const invoke = model => llm.chat({ model, messages: [] });
+      // Register the continuations in their original contexts. Release them
+      // inside the second handler without relying on timer ordering.
+      let releaseInit, releaseOld, old;
+      const defer = (key, register) => new Promise(register).then(async () => {
+        try { await invoke(key); } catch { note("denied-" + key); }
+      });
+      const init = defer("init", resolve => releaseInit = resolve);
+    ` + tool("overlap_call", `
+      if (args.key === "first") {
+        old = defer("old", resolve => releaseOld = resolve);
+      } else {
+        releaseInit(); releaseOld();
+        await Promise.all([init, old]);
+        if (args.key === "model") await invoke("handler");
+      }
+      return "ok";
+    `),
+  }]);
+  const calls: string[] = [];
+  t.mock.method(app.llm, "chat", async ({ model }: any) => { calls.push(model); return { text: "ok" }; });
+  for (const key of ["local", "model"]) {
+    await idle();
+    assert.equal(snapshot("overlap").state, "sleeping");
+    assert.ok((await tools.call("overlap_call", { key: "first" }, full)).ok);
+    assert.ok((await tools.call("overlap_call", { key }, full)).ok);
+    assert.equal(snapshot("overlap").state, "running");
+    assert.deepEqual(calls, key === "local" ? [] : ["handler"]);
+  }
+  const denied = (await trace("overlap")).filter(line => line.startsWith("denied-"));
+  assert.deepEqual(denied.sort(), ["denied-init", "denied-init", "denied-old", "denied-old"]);
+});
+
+test("事件、页面和接口唤醒后只有当前入口可以调用模型", async t => {
+  const { app, runtime, idle, snapshot, trace } = await fixture(t, [{
+    id: "modelentry", manifest: {
+      hibernationEvents: ["channel/message", "channel/reply"], hibernationUses: ["llm.chat"],
+    }, setup: `
+      let release;
+      const chat = model => ctx.llm.chat({ model, messages: [] });
+      const pending = new Promise(resolve => release = resolve).then(async () => {
+        try { await chat("init"); } catch { note("denied"); }
+      });
+      async function handle(name) {
+        release();
+        await pending;
+        await chat(name);
+      }
+      for (const name of ["channel/message", "channel/reply"]) ctx.on(name, () => handle(name));
+      ctx.web.page("/plugins/modelentry/page", async (req, res) => {
+        if (req.rawHeaders.some(item => item.toLowerCase() === "x-whalelife-plugin-invocation")) return res.end("leaked");
+        await handle("page");
+        res.end("ok");
+      });
+      ctx.web.api("/plugins/modelentry/api", (req, res) => {
+        req.on("end", () => handle("api").then(() => res.end("ok"), e => res.end(e.message)));
+        req.resume();
+      });
+    `,
+  }]);
+  const calls: string[] = [];
+  t.mock.method(app.llm, "chat", async ({ model }: any) => { calls.push(model); return { text: "ok" }; });
+  const url = "http://127.0.0.1:" + app.web.server.address().port;
+  const login = await fetch(url + "/api/login", { method: "POST", body: "{}" });
+  const cookie = login.headers.get("set-cookie")!.split(";")[0];
+  const entries = ["channel/message", "channel/reply", "page", "api"];
+  for (const entry of entries) {
+    await idle();
+    // The previous HTTP response can reach fetch before the worker socket closes.
+    for (let i = 0; i < 50 && snapshot("modelentry").state === "running"; i++) {
+      await delay(20);
+      await idle();
+    }
+    assert.equal(snapshot("modelentry").state, "sleeping", entry);
+    if (entry === "page" || entry === "api") {
+      const response = await fetch(url + "/plugins/modelentry/" + entry, {
+        ...(entry === "api" ? { method: "POST", body: "test" } : {}),
+        headers: { Cookie: cookie, "x-whalelife-plugin-invocation": "client" }, signal: AbortSignal.timeout(10000),
+      });
+      assert.equal(await response.text(), "ok");
+    } else {
+      runtime.events.emit(entry, {});
+      await runtime.events.drain();
+    }
+    assert.equal(snapshot("modelentry").state, "running");
+  }
+  assert.deepEqual(calls, entries);
+  assert.equal((await trace("modelentry")).filter(line => line === "denied").length, entries.length);
+});
+
 test("beginUse/endUse：声明放行的调用在飞时不算空闲，结束后重新计时", async () => {
   let retired = 0;
   const execution = { idleCheck: async () => "ready" };

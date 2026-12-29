@@ -518,7 +518,7 @@ export class Runtime {
       const hibernationEvents = hibernationEventsFor(pluginHibernationEvents(manifest.hibernationEvents));
       const get = (name: string, strict = true) => {
         alive();
-        // 只有明确列出的只读查询（服务 → 方法）不让插件常驻；其余服务依赖一律 pin 成常驻。
+        // 只有明确列出的只读查询和声明放行的方法不让插件常驻。
         // 同一个服务既能查列表、也能注册长期回调（上下文提供器、人格转换器、渠道账号、游戏大厅），
         // 睡着后回调跟着进程一起没了，所以按服务和具体方法列明，不整组放开、不按方法名推断。
         if (!["web", "tools", "logger"].includes(name) && !hibernationQueries[name]) pin("使用其他服务或依赖");
@@ -926,6 +926,7 @@ export class Runtime {
           const valid = () => !this.closing && !controller.signal.aborted && this.records.get(id) === record &&
             this.pluginState.enabled(id) && ancestorsValid();
           record.hibernator = new PluginHibernation({
+            trackModelCalls: hibernationQueries.llm?.includes("chat"),
             valid,
             execution: () => record.execution,
             start: () => this.wakeQueue.run(controller.signal, async () => {

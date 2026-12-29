@@ -3,6 +3,8 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import { isDeepStrictEqual } from "node:util";
+import { randomUUID } from "node:crypto";
+import { pluginInvocation } from "./plugin-invocation.ts";
 import { validPluginId } from "./plugin-state.ts";
 import type { PluginProcess } from "./plugin-process.ts";
 
@@ -291,6 +293,7 @@ const pluginStopped = () => Object.assign(Error("插件已停用"), { status: 50
 type Handler = (...args: any[]) => any;
 type Entry = { signature: unknown; handler?: Handler; dispose: () => void };
 type SleepHost = {
+  trackModelCalls?: boolean;
   valid(): boolean;
   execution(): PluginProcess | undefined;
   start(): Promise<void>;
@@ -311,7 +314,7 @@ export class PluginHibernation {
   private transition?: Promise<void>;
   private rebound = 0;
   private calls = 0;
-  private handling = 0;
+  private readonly handlers = new Set<string>();
   private wakeCount = 0;
   private uses = 0;
   private activity = 0;
@@ -329,13 +332,14 @@ export class PluginHibernation {
   }
   /**
    * 声明的外部调用（llm.chat）的入口判定。
-   * 在工具/页面/接口/事件的处理里调用（handling > 0）：放行，由 beginUse/endUse 记账。
+   * 只放行本插件仍在处理的入口派生的调用。初始化任务与其他请求并发时不能借用它们的身份。
    * 请求之外（初始化、它起的异步任务、定时器）：
    *   首次启动（还没睡过）→ pin「初始化包含写入或外部动作」，整只插件保持常驻（不再醒来重调）；
    *   唤醒之后 → 在请求发出前拦下（每次醒来重跑初始化都会多花一笔钱）。
    */
   declareUse() {
-    if (this.handling > 0) return;
+    const id = pluginInvocation.getStore();
+    if (id && this.handlers.has(id)) return;
     if (this.wakeCount === 0) { this.pin("初始化包含写入或外部动作"); return; }
     throw Error("唤醒时插件在请求之外调用了模型（初始化？），已拦下、未发出请求");
   }
@@ -420,8 +424,13 @@ export class PluginHibernation {
         if (!this.host.valid()) throw pluginStopped();
         const handler = this.entries[index].handler;
         if (!handler) throw Error("插件入口已失效");
-        ++this.handling;
-        try { return await handler(...args); } finally { --this.handling; }
+        if (!this.host.trackModelCalls) return await handler(...args);
+        // Allocate only after wake. The import/apply chain must never inherit
+        // the waiting caller, and work left behind after return must expire.
+        const id = randomUUID();
+        this.handlers.add(id);
+        try { return await pluginInvocation.run(id, handler, ...args); }
+        finally { this.handlers.delete(id); }
       } finally {
         this.lastUsed = Date.now();
         --this.calls;

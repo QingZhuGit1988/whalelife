@@ -272,11 +272,14 @@ test("恢复旧备份后头像文件缺失：头像地址回退默认头像而�
     const fallbackRes = await get("/api/persona/avatar?id=whale");
     assert.equal(fallbackRes.status, 200);
     assert.match(fallbackRes.headers.get("content-type") || "", /image\/png/);
+    assert.match(fallbackRes.headers.get("cache-control") || "", /no-store/);
     assert.deepEqual(Buffer.from(await fallbackRes.arrayBuffer()), defaultAvatar);
     const fallback = await app.personaFiles.avatar("whale");
     assert.deepEqual(fallback?.bytes, defaultAvatar);
     assert.equal(await avatarUrl(), afterPersona.avatar);
-    assert.deepEqual(Buffer.from(await (await get(afterPersona.avatar)).arrayBuffer()), defaultAvatar);
+    const versionedFallback = await get(afterPersona.avatar);
+    assert.match(versionedFallback.headers.get("cache-control") || "", /no-store/);
+    assert.deepEqual(Buffer.from(await versionedFallback.arrayBuffer()), defaultAvatar);
 
     // 反向恢复时，另一窗口可能已经缓存了同一绑定的默认图。
     assert.ok((await app.memoryAdmin.restore({ id: safety })).ok);
@@ -295,6 +298,29 @@ test("恢复旧备份后头像文件缺失：头像地址回退默认头像而�
     assert.notEqual(newUrl, missingUrl, "重传同图后不可复用已缓存的默认图");
     assert.equal(await avatarUrl(), newUrl);
     assert.deepEqual(Buffer.from(await (await get(newUrl)).arrayBuffer()), Buffer.from(PNG_1X1, "base64"));
+
+    // 先移除或换图，再传回原图时，原图地址可能与回退图完全相同。
+    const setAvatar = async (avatarPngBase64: string | null) => {
+      const current = await (await get("/api/model-config")).json();
+      const response = await post("/api/persona/config", {
+        id: "whale", name: "鲸鲸", model: null, prompt: detail.prompt,
+        revision: detail.revision, configRevision: current.revision, activate: false, avatarPngBase64,
+      });
+      assert.equal(response.status, 200);
+    };
+    for (const intermediate of [null, makeTestPng(2, 2).toString("base64")]) {
+      assert.equal((await post("/api/memory/restore", { id: backup.id })).status, 200);
+      const missing = await get(await avatarUrl());
+      assert.match(missing.headers.get("cache-control") || "", /no-store/);
+      assert.deepEqual(Buffer.from(await missing.arrayBuffer()), defaultAvatar);
+      await setAvatar(intermediate);
+      if (intermediate === null) assert.equal(await avatarUrl(), undefined);
+      else assert.deepEqual(Buffer.from(await (await get(await avatarUrl())).arrayBuffer()), Buffer.from(intermediate, "base64"));
+      await setAvatar(PNG_1X1);
+      const actual = await get(await avatarUrl());
+      assert.match(actual.headers.get("cache-control") || "", /private, max-age=300/);
+      assert.deepEqual(Buffer.from(await actual.arrayBuffer()), Buffer.from(PNG_1X1, "base64"));
+    }
   } finally {
     await app?.close();
   }

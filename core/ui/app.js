@@ -6,7 +6,7 @@ import { api, escapeHTML as e, availableModels } from "./api.js";
 import { icon, whale } from "./icons.js";
 import { renderRich, detailsState, applyDetailsState, hasVisibleText, personaAvatarMarkup, DEFAULT_PERSONA_AVATAR } from "./rich.js";
 import { renderModels, bindModels } from "./models.js";
-import { renderPersonas, bindPersonas } from "./personas.js";
+import { renderPersonas, bindPersonas, invalidateSavedPersonas, checkPersonaOnFocus } from "./personas.js";
 import { watchEditors } from "./persona-transfer.js";
 import { renderMemory, bindMemory, loadMemory } from "./memory.js";
 import { renderContextMeter } from "./context.js";
@@ -152,6 +152,7 @@ class ConsoleApp {
       this.storeNavigating = false;
       const route = storeRoute();
       const page = this.pageFromHash();
+      if (page === "personas" && this.state.page !== page) invalidateSavedPersonas(this.state);
       if (route && this.authenticated) {
         if (page !== this.state.page) {
           this.hideStore();
@@ -1169,6 +1170,7 @@ class ConsoleApp {
       this.syncing = true;
       try {
         await this.refreshStatus();
+        if (page === "personas") await checkPersonaOnFocus(this);
         if (page === "chat") {
           await this.refreshSessionContext();
           await this.reconcileSession();
@@ -1245,6 +1247,7 @@ class ConsoleApp {
     button.disabled = true;
     try {
       await this.load();
+      if (this.state.page === "personas") invalidateSavedPersonas(this.state);
       if (this.state.page === "memory") await loadMemory(this);
       this.render(extensionActiveKey(this.state.status, this.state.page).startsWith("plugin:"));
       if (!this.sessionFollowPaused) this.toast("状态已刷新");

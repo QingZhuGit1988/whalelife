@@ -893,8 +893,9 @@ export async function startWeb(config: any, services: any, runtime: any) {
         const id = params.get("id");
         const avatar = id ? await services.personaFiles.avatar(id) : null;
         if (!avatar) return send(404, { error: "头像不存在" });
-        const versioned = /^[a-f0-9]{64}$/.test(params.get("v") || "");
-        res.writeHead(200, { "Content-Type": "image/png", "Content-Length": avatar.bytes.length, "Cache-Control": versioned ? "private, max-age=300" : "private, no-store", "X-Content-Type-Options": "nosniff" });
+        // A missing avatar can be re-uploaded at exactly the same versioned URL.
+        const cacheable = !avatar.fallback && /^[a-f0-9]{64}$/.test(params.get("v") || "");
+        res.writeHead(200, { "Content-Type": "image/png", "Content-Length": avatar.bytes.length, "Cache-Control": cacheable ? "private, max-age=300" : "private, no-store", "X-Content-Type-Options": "nosniff" });
         return res.end(avatar.bytes);
       }
       if (req.method === "GET" && req.url?.startsWith("/api/persona?")) {

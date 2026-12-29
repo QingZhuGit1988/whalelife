@@ -41,6 +41,48 @@ function fixture(tab = "local-facts", text = "") {
   };
 }
 
+test("only successful restore invalidates saved persona editors and late reads, never pending edits", async t => {
+  const app: any = fixture("backups");
+  const s = app.state;
+  const clean = { prompt: "山里", revision: "mountain", configRevision: "same", dirty: false };
+  const drafts = {
+    edited: { ...clean, prompt: "继续编辑", dirty: true },
+    new: { name: "新建", prompt: "草稿", dirty: true, configRevision: "same" },
+    choosing: { ...clean, avatarProcessing: true },
+    removing: { ...clean, avatarPngBase64: null },
+    uploading: { ...clean, avatarPngBase64: "png" },
+    saving: { ...clean, dirty: true },
+  };
+  const expected = structuredClone(drafts);
+  const loading = { id: "pending", configRevision: "same" };
+  Object.assign(s, {
+    personaSelection: "whale", personaLoadError: "读取失败", personaLoading: loading,
+    personaSaving: drafts.saving, personaDrafts: { ...drafts, whale: clean, other: { ...clean } },
+  });
+  const restore: any = { dataset: { restore: "backup-1" } };
+  app.content.querySelectorAll = (q: string) => q === "[data-restore]" ? [restore] : [];
+  app.dialog = (_title: string, _body: string, confirm: () => Promise<void>) => confirm();
+  app.load = async () => {};
+  let allow = false;
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url !== "/api/memory/restore") return Response.json({});
+    assert.equal(init.method, "POST");
+    assert.deepEqual(JSON.parse(String(init.body)), { id: "backup-1" });
+    return allow ? Response.json({ safety_backup: { id: "safety" } })
+      : Response.json({ error: "恢复失败" }, { status: 409 });
+  });
+  bindMemory(app);
+  await assert.rejects(restore.onclick(), /恢复失败/);
+  assert.equal(s.personaDrafts.whale, clean);
+  assert.equal(s.personaLoading, loading);
+  allow = true;
+  await restore.onclick();
+  assert.equal(s.personaSelection, "whale");
+  assert.ok(!s.personaLoading && !s.personaLoadError);
+  assert.deepEqual(s.personaDrafts, expected);
+  for (const [id, draft] of Object.entries(drafts)) assert.equal(s.personaDrafts[id], draft);
+});
+
 test("cognition maintenance exposes provenance and rollback without reviving superseded records", () => {
   const app = fixture("knowledge");
   app.state.memoryDetails = { items: [
@@ -346,7 +388,7 @@ test("knowledge view escapes sources and separates measured cumulative usage fro
   assert.doesNotMatch(renderMemory(app), /name="unlimited_memory_tokens" checked/);
 });
 
-test("daily memory budget can be set to zero independently from retrieval settings", async (t) => {
+test("saving retrieval and a zero daily budget never sends a membership snapshot", async (t) => {
   const app = fixture("knowledge");
   delete app.nodes["#memory-local-facts"];
   const submit = { disabled: false };
@@ -382,7 +424,6 @@ test("daily memory budget can be set to zero independently from retrieval settin
         daily_memory_tokens: 0,
         unlimited_memory_tokens: false,
       },
-      memberships: ["team"],
     },
   ]);
   assert.deepEqual(app.errors, []);
@@ -441,7 +482,7 @@ test("the unlimited control preserves the disabled numeric value and only posts 
   assert.deepEqual(app.errors, []);
 });
 
-test("joining a space does not submit a first budget choice or replay an old unlimited setting", async t => {
+test("joining or leaving sends only the selected space without replaying settings or other memberships", async t => {
   const app: any = fixture("spaces");
   const toggle: any = { dataset: { spaceJoined: "false", spaceToggle: "team" } };
   app.content.querySelectorAll = (selector: string) => selector === "[data-space-toggle]" ? [toggle] : [];
@@ -452,10 +493,13 @@ test("joining a space does not submit a first budget choice or replay an old unl
     return new Response(JSON.stringify({}));
   });
   for (const budget of [{ daily_memory_tokens: 20000 }, { daily_memory_tokens: 0, unlimited_memory_tokens: true }]) {
-    app.state.memoryDetails = { settings: { ...retrieval, ...budget }, memberships: [] };
-    bindMemory(app);
-    await toggle.onclick();
-    assert.deepEqual(posts.at(-1), { id: "one", settings: retrieval, memberships: ["team"] });
+    for (const joined of [true, false]) {
+      toggle.dataset.spaceJoined = String(!joined);
+      app.state.memoryDetails = { settings: { ...retrieval, ...budget }, memberships: joined ? ["other"] : ["other", "team"] };
+      bindMemory(app);
+      await toggle.onclick();
+      assert.deepEqual(posts.at(-1), { id: "one", membership: { space_id: "team", joined } });
+    }
   }
   assert.deepEqual(app.errors, []);
 });

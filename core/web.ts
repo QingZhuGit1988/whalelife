@@ -795,7 +795,14 @@ export async function startWeb(config: any, services: any, runtime: any) {
         memoryUrl.pathname === "/api/memory/settings"
       ) {
         const input = await body(req);
-        const saved = await services.memoryEngine.settings(input.id, input.settings, input.memberships);
+        if (input.membership !== undefined) {
+          if (input.settings !== undefined || input.memberships !== undefined)
+            throw Error("请分开修改检索设置和共享空间成员");
+          return send(200, await services.memoryEngine.setMembership(
+            input.id, input.membership?.space_id, input.membership?.joined,
+          ));
+        }
+        const saved = await services.memoryEngine.settings(input.id, input.settings, input.memberships, "verify");
         if (input.settings?.daily_memory_tokens !== undefined || input.settings?.unlimited_memory_tokens !== undefined)
           sessions.diaries?.start(input.id, undefined, true);
         return send(200, saved);
@@ -882,10 +889,13 @@ export async function startWeb(config: any, services: any, runtime: any) {
       if (req.method === "POST" && memoryUrl.pathname === "/api/memory/restore")
         return send(200, await services.memoryAdmin.restore(await body(req)));
       if (req.method === "GET" && req.url?.startsWith("/api/persona/avatar?")) {
-        const id = new URL(req.url, access.localUrl).searchParams.get("id");
+        const params = new URL(req.url, access.localUrl).searchParams;
+        const id = params.get("id");
         const avatar = id ? await services.personaFiles.avatar(id) : null;
         if (!avatar) return send(404, { error: "头像不存在" });
-        res.writeHead(200, { "Content-Type": "image/png", "Content-Length": avatar.bytes.length, "Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff" });
+        // A missing avatar can be re-uploaded at exactly the same versioned URL.
+        const cacheable = !avatar.fallback && /^[a-f0-9]{64}$/.test(params.get("v") || "");
+        res.writeHead(200, { "Content-Type": "image/png", "Content-Length": avatar.bytes.length, "Cache-Control": cacheable ? "private, max-age=300" : "private, no-store", "X-Content-Type-Options": "nosniff" });
         return res.end(avatar.bytes);
       }
       if (req.method === "GET" && req.url?.startsWith("/api/persona?")) {

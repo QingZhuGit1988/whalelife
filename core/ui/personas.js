@@ -17,6 +17,18 @@ function newDraftDirty(draft) {
   return !!(String(draft?.name || "").trim() || draft?.model || String(draft?.prompt || "").trim() || avatarPending(draft));
 }
 
+// 恢复会替换人格文件，配置版本却可能不变。保留草稿及其读取时的版本，
+// 让保存时仍能发现正文冲突。恢复前在途的读取不得重新填回旧副本。
+export function invalidateRestoredPersonas(s) {
+  s.personaRestoreEpoch = (s.personaRestoreEpoch || 0) + 1;
+  s.personaLoading = null;
+  s.personaLoadError = "";
+  for (const [id, draft] of Object.entries(s.personaDrafts || {})) {
+    if (id !== "new" && draft !== s.personaSaving && !draft.dirty && !avatarPending(draft))
+      delete s.personaDrafts[id];
+  }
+}
+
 // 同一窗口保存 A 可能更新整份配置。B 的配置版本只跟随这一次已确认的变更，
 // 正文版本仍用读取 B 时的值，让服务端能发现另一窗口对 B 的修改。
 function syncOtherDrafts(state, before, result) {
@@ -222,7 +234,8 @@ export function bindPersonas(app) {
         app.state.personaSelection = b.dataset.persona;
         // Switching the active persona can leave a clean cached editor at an old revision.
         const cached = app.state.personaDrafts[b.dataset.persona];
-        if (cached && !cached.dirty && cached.configRevision !== app.state.config.revision)
+        if (cached && !cached.dirty && !avatarPending(cached) && cached !== app.state.personaSaving &&
+            cached.configRevision !== app.state.config.revision)
           delete app.state.personaDrafts[b.dataset.persona];
         app.render();
       }),
@@ -272,7 +285,7 @@ export function bindPersonas(app) {
     d.name = form.elements.name.value;
     d.model = form.elements.model.value;
     d.prompt = form.elements.prompt.value;
-    d.dirty = id === "new" ? newDraftDirty(d) : !!(d.name.trim() || d.model || d.prompt.trim() || avatarPending(d));
+    d.dirty = id === "new" ? newDraftDirty(d) : true;
     markPersonaEdit(app, id);
     form.querySelector("#persona-save-state").textContent = d.dirty ? "有未保存的修改" : (app.state.personaSelection === "new" ? "新建人格（未填写内容）" : "已保存");
   };
@@ -341,6 +354,7 @@ export function bindPersonas(app) {
       ...(d.avatarPngBase64 !== undefined ? { avatarPngBase64: d.avatarPngBase64 } : {}),
     };
     const submittedConfig = app.state.config;
+    const submittedEpoch = app.state.personaRestoreEpoch;
     app.state.personaSaving = d;
     errorBox.textContent = "";
     setSaving(form, true);
@@ -357,6 +371,16 @@ export function bindPersonas(app) {
       return;
     } finally {
       app.state.personaSaving = false;
+    }
+    // 保存已完成，但回执可能晚于恢复。先前提交的内容不能再标为当前正文。
+    if (submittedEpoch !== app.state.personaRestoreEpoch) {
+      const s = app.state;
+      if (s.personaDrafts[id] === d) {
+        delete s.personaDrafts[id];
+        if (id === "new" && s.personaSelection === id) s.personaSelection = result.persona.id;
+      }
+      if (s.page === "personas") app.render();
+      return;
     }
     // A refresh can observe A → B → A with the original revision hash.
     // Never replace a snapshot read during the save with its delayed receipt.

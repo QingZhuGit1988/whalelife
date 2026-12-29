@@ -16,7 +16,7 @@ import { PackageProgress } from "./package-progress.ts";
 import { PluginEvents } from "./plugin-events.ts";
 import { PluginProcess, pluginRuntimeOptions, type PluginRuntimeOptions } from "./plugin-process.ts";
 import { DeferredSyncReply } from "./plugin-rpc.ts";
-import { PluginHibernation, PluginWakeQueue, normalizeHibernation, hibernationFromRuntime, effectiveIdleMs, idleThresholdFields, pluginHibernationDeclaration, pluginHibernationUses, type HibernationSettings } from "./plugin-hibernation.ts";
+import { PluginHibernation, PluginWakeQueue, normalizeHibernation, hibernationFromRuntime, effectiveIdleMs, idleThresholdFields, pluginHibernationDeclaration, pluginHibernationUses, pluginHibernationEvents, type HibernationSettings } from "./plugin-hibernation.ts";
 import { assertPluginCompatibility, PLUGIN_API_VERSION } from "./plugin-compatibility.ts";
 import { OptionalServices } from "./optional-services.ts";
 import { PersonaTransferRegistry } from "./persona-transfer.ts";
@@ -57,6 +57,14 @@ function hibernationQueriesFor(declared: Record<string, string[]>): Record<strin
   return result;
 }
 
+/** 声明后睡着仍能收到、并以此唤醒插件的事件（宿主白名单：先只放渠道消息/回复两条）。 */
+const HIBERNATION_WAKE_EVENTS: readonly string[] = Object.freeze(["channel/message", "channel/reply"]);
+
+/** 本插件可唤醒的事件：清单声明过且在宿主白名单里的。 */
+function hibernationEventsFor(declared: string[]): string[] {
+  return declared.filter(name => HIBERNATION_WAKE_EVENTS.includes(name));
+}
+
 type MarketplaceHost = { plugin(id: string, signal: AbortSignal): MarketplaceAPI };
 type ConfigWrites = {
   tail?: Promise<void>;
@@ -89,6 +97,7 @@ export class Runtime {
   private hibernation: HibernationSettings;
   private readonly wakeQueue = new PluginWakeQueue();
   private idleTimer?: NodeJS.Timeout;
+  private idlePollInterval = 0;
   private optionalServices: OptionalServices;
   private marketplace?: MarketplaceHost;
   // Keep the host out of the named service registry: plugins may already provide
@@ -148,8 +157,15 @@ export class Runtime {
   }
   private scheduleIdle() {
     clearInterval(this.idleTimer);
+    this.idlePollInterval = this.idlePollMs();
     if (!this.closing && this.hibernation.enabled)
-      this.idleTimer = setInterval(() => void this.collectIdle(), this.idlePollMs()).unref();
+      this.idleTimer = setInterval(() => void this.collectIdle(), this.idlePollInterval).unref();
+  }
+  /** 休眠资格变了（刚被 pin 成常驻、撤销入口等）：重算间隔，真变了才重排定时器。 */
+  private refreshIdlePoll() {
+    if (this.closing || !this.hibernation.enabled) return;
+    if (this.idlePollMs() === this.idlePollInterval) return;
+    this.scheduleIdle();
   }
   hibernationSnapshot() {
     return [...this.records.values()].filter(r => !r.manifest.builtin).map(record => {
@@ -306,6 +322,7 @@ export class Runtime {
       throw Error("console.groupChildren 必须是布尔值");
     pluginHibernationDeclaration(manifest.hibernation);
     pluginHibernationUses(manifest.hibernationUses);
+    pluginHibernationEvents(manifest.hibernationEvents);
     if (manifest.depends !== undefined && (!Array.isArray(manifest.depends) || manifest.depends.some((name: any) => typeof name !== "string")))
       throw Error("插件依赖必须是服务名称数组");
     if (manifest.optionalDepends !== undefined && (!Array.isArray(manifest.optionalDepends) || manifest.optionalDepends.some((name: any) =>
@@ -498,6 +515,7 @@ export class Runtime {
       const facades = new Map<string, any>();
       const pin = (reason: string) => record.hibernator?.pin(reason);
       const hibernationQueries = hibernationQueriesFor(pluginHibernationUses(manifest.hibernationUses));
+      const hibernationEvents = hibernationEventsFor(pluginHibernationEvents(manifest.hibernationEvents));
       const get = (name: string, strict = true) => {
         alive();
         // 只有明确列出的只读查询（服务 → 方法）不让插件常驻；其余服务依赖一律 pin 成常驻。
@@ -757,8 +775,7 @@ export class Runtime {
         effect: (fn: any) => { alive(); return native.effect(fn); },
         on: (event: string, fn: any) => {
           alive();
-          pin("需要持续接收事件");
-          const dispose = this.events.on(event, async (...args: any[]) => {
+          const guarded = async (...args: any[]) => {
             if (controller.signal.aborted) return;
             try {
               await fn(...args);
@@ -767,7 +784,18 @@ export class Runtime {
               fail(error);
               await this.stop(id, true);
             }
-          });
+          };
+          // 清单里声明过、宿主也允许的事件（如 channel/message）：跟页面和写入接口一样当静态入口，
+          // 睡着时宿主侧的订阅还在，事件来了先唤醒插件（重新 apply 接上 handler）再转发。
+          if (record.hibernator && hibernationEvents.includes(event)) {
+            const hibernator = record.hibernator;
+            // native.effect 放进 install 里（跟页面 / 工具同一个写法）：只有首次安装入口时登记一次清理，
+            // 醒来重绑只换 handler，不再每次多留一份清理回调（PR #187 复审：12 轮唤醒后 4→16）。
+            const install = (proxy: any) => native.effect(() => this.events.on(event, proxy));
+            return hibernator.event(event, guarded, install);
+          }
+          pin("需要持续接收事件");
+          const dispose = this.events.on(event, guarded);
           return native.effect(() => dispose);
         },
         emit: (event: string, payload: any) => { alive();
@@ -914,6 +942,7 @@ export class Runtime {
               if (record.execution === execution) record.execution = undefined;
             },
             fault: error => fault(error),
+            changed: () => this.refreshIdlePoll(),
           });
           if (manifest.sub !== undefined) pin("声明了子插件");
           if (manifest.optionalDepends?.length) pin("声明了可选服务");
@@ -969,6 +998,7 @@ export class Runtime {
       for (const child of this.records.values())
         if (child.parent === record && child.status === "active")
           await this.stop(child.id, true);
+      record.hibernator?.dispose();
       await record.fork.dispose();
       await record.execution?.close();
     }
@@ -983,6 +1013,7 @@ export class Runtime {
     const interrupted = record.status === "loading";
     record.stopping = (async () => {
     record.controller?.abort(Error("插件已停用"));
+    record.hibernator?.dispose();
     for (const child of this.records.values())
       if (child.parent === record && (child.status === "active" || child.status === "loading"))
         await this.stop(child.id, true, "父插件未启用：" + id);

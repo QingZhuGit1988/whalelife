@@ -24,17 +24,7 @@ export function pluginServices(config: any, modelConfig: ModelConfig, sessions: 
         .map((m: any) => ({ id: m.id, name: m.name, model: m.model, type: m.type, provider: m.provider, context_window: m.context_window,
           callable: m.type === "chat" && snapshot.providers.find((p: { id: string; protocol: string }) => p.id === m.provider)?.protocol === "openai-compatible" }));
     }, connection(id: string) { return modelConfig.connection(id); },
-      visionBinding(): ModelChoice | null {
-        const snapshot = modelConfig.snapshot();
-        const id = snapshot.bindings?.vision;
-        if (!id) return null;
-        const model = snapshot.models.find((m: any) => m.id === id);
-        if (!model || model.type !== "chat" || !model.enabled || model.configuration_error) return null;
-        const provider = snapshot.providers.find((p: any) => p.id === model.provider);
-        if (!provider || provider.enabled === false || (provider.protocol ?? "openai-compatible") !== "openai-compatible") return null;
-        return { id: model.id, name: model.name, model: model.model, type: model.type, provider: model.provider,
-          context_window: model.context_window ?? null, callable: true };
-      } } satisfies ModelsAPI,
+      visionBinding() { return modelConfig.visionBinding(); } } satisfies ModelsAPI,
     // Plugins only receive the documented id/name/model fields; UI-only fields such as avatar stay in the host.
     personas: { list(): PersonaChoice[] { return modelConfig.snapshot().personas.map(({ id, name, model }: PersonaChoice) => ({ id, name, model })); } },
     sessions: { plugin(owner: string, signal: AbortSignal, callTimeoutMs?: number): SessionAPI {

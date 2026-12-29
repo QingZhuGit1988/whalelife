@@ -17,7 +17,7 @@ import { normalizeProxyURL, proxyAddressError, redactProxyURL } from "./network-
 import { defaultDownloadMode, normalizeDownloadSettings, type DownloadSettings } from "./download-sources.ts";
 import { defaultCallTimeoutMs, validCallTimeout, validCallTimeoutId } from "./plugin-process.ts";
 import { normalizeHibernation, hibernationFromRuntime, hibernationToRuntime, type HibernationSettings } from "./plugin-hibernation.ts";
-import type { ModelConnection } from "./model-connection.ts";
+import type { ModelChoice, ModelConnection } from "./model-connection.ts";
 import type { ModelPreset } from "./plugin-api.ts";
 import { modelContextMetadata } from "./model-context.ts";
 import { isOfficialClaude } from "./claude-compat.ts";
@@ -658,7 +658,7 @@ export class ModelConfig {
     if (this.config.channels?.web)
       this.config.channels.web.persona = this.source.activePersona;
   }
-  snapshot() {
+  private refreshFromDisk() {
     const raw = readFileSync(this.file, "utf8");
     if (hash(raw) !== this.revision) {
       this.source = normalize(parseConfig(raw), this.root);
@@ -666,6 +666,9 @@ export class ModelConfig {
       this.apply();
       this.logger.info("模型配置已从磁盘刷新");
     }
+  }
+  snapshot() {
+    this.refreshFromDisk();
     return {
       revision: this.revision,
       openBrowserOnStart: this.source.openBrowserOnStart,
@@ -709,10 +712,7 @@ export class ModelConfig {
       })),
     };
   }
-  /** Backend-only credential access. Browser snapshots deliberately omit this. */
-  connection(selected: string): ModelConnection {
-    id(selected, "模型配置 ID");
-    this.snapshot();
+  private validatedConnection(selected: string) {
     const rawModel = this.source.models.find((m: ModelDefinition) => m.id === selected);
     if (!rawModel) throw new ModelConfigError("模型配置不存在");
     const model = readModel(rawModel);
@@ -723,6 +723,31 @@ export class ModelConfig {
     if (!provider.enabled) throw new ModelConfigError("模型提供商已停用");
     const error = modelConfigurationError(model, provider);
     if (error) throw new ModelConfigError(error);
+    return { model, provider };
+  }
+  visionBinding(): ModelChoice | null {
+    try {
+      // A broken, unrelated model must not invalidate the selected binding.
+      this.refreshFromDisk();
+      const selected = this.source.bindings.vision;
+      if (!selected) return null;
+      id(selected, "模型配置 ID");
+      const { model, provider } = this.validatedConnection(selected);
+      if (model.type !== "chat" || provider.protocol !== "openai-compatible") return null;
+      return {
+        id: model.id, name: model.name, model: model.model, type: model.type,
+        provider: provider.id, context_window: model.context_window ?? null, callable: true,
+      };
+    } catch {
+      // Do not use a cached binding or fall back to chat when config cannot be verified.
+      return null;
+    }
+  }
+  /** Backend-only credential access. Browser snapshots deliberately omit this. */
+  connection(selected: string): ModelConnection {
+    id(selected, "模型配置 ID");
+    this.snapshot();
+    const { model, provider } = this.validatedConnection(selected);
     return structuredClone({
       id: model.id, name: model.name, model: model.model, type: model.type,
       provider_id: provider.id, provider_name: provider.name, protocol: provider.protocol,

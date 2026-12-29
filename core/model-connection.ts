@@ -45,5 +45,5 @@ export interface ModelsAPI {
    * 未配置、已解除绑定，或模型 / 提供商停用、存在配置错误时返回 null ——
    * 跟随全局设置的插件据此判断“当前不可用”，不要自行换别的模型或服务商。
    */
-  visionBinding(): ModelChoice | null;
+  visionBinding?(): ModelChoice | null;
 }

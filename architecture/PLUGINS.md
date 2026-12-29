@@ -352,7 +352,12 @@ QQ接入只需由QQ插件会话在**父插件**plugin.yaml加入上述声明，Q
 | `ctx.sessions.enqueue(input)` | 与run相同的完整会话，忙时进入主干统一会话队列；返回最终文本Promise<string> |
 | `ctx.sessions.enqueueTransient(input)` | 与runTransient相同的临时输入，忙时排队；可在执行前重新判断有效性 |
 
-「识图」是模型用途（`bindings.vision`）而不是独立的模型类型：同一条已启用的 OpenAI 兼容对话模型配置可以同时绑给 chat 与 vision。是否跟随这个全局绑定由插件自己决定，插件原有选择继续有效；选择跟随的插件用 `ctx.models.visionBinding()` 读取当前绑定。
+「识图」是可选用途（`bindings.vision`），可与普通对话共用同一条已启用的 OpenAI 兼容对话模型配置。主干聊天的发图路径保持原样。插件默认保留原有选择，只有用户在支持的插件中主动选择跟随全局设置时，插件才在调用前读取 `ctx.models.visionBinding?.()`。旧宿主缺少该方法或查询返回 `null` 时，应提示用户检查宿主版本或识图配置，停止本次发图，不自动改投其他模型或服务商。`callable` 仅表示配置可供对话客户端调用，图片支持取决于上游模型。
+
+查询 `models.visionBinding()` 属于休眠允许的只读操作，不发起模型请求，也不会单独使插件常驻。
+
+回退到不支持识图用途的旧宿主后，仅启动再升级可保留原绑定。若用旧宿主保存过模型配置，重新升级后需要再次选择识图模型，普通对话绑定仍可使用。
+
 `model` 是配置ID，不是提供商的裸模型名称。直接模型调用必须明确指定模型；会话调用遵循所选人格及已有模型配置。`callable` 表示可通过核心 chat 调用，仅 OpenAI 兼容协议的对话配置为 true；不能把 Embedding 或插件自定义协议交给 chat。
 
 connection(id) 每次重新读取有效配置，拒绝不存在、停用或类型/服务不匹配的条目，不默认挑选第一项；结果修改不影响主干，后续读取可见用户保存的变化。返回字段为 id/name/model/type/provider_id/provider_name/protocol/base_url/api_key/proxy_url/timeout_seconds/parameters/dimensions/context_window。仅在插件后端使用 api_key，不写日志、不回传设置页。其他模型业务由插件根据 protocol 实现请求，并使用 signal、代理和超时；主干不代管业务预算/重试。自定义协议标识允许小写字母开头的1–64个字母、数字、点、短横线、下划线。未知协议可配置，核心不会伪装成能测试或执行它；不支持模型列表的服务手工填模型。

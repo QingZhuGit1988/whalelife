@@ -2941,17 +2941,27 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "home",
-      "version": "0.57.0",
+      "version": "0.66.49",
       "name": "家",
       "author": "51921hk",
       "description": "布置 3D 房间，为两位住户安排日程和穿搭，在客厅一起看电视。需要支持 WebGL 的桌面浏览器。",
       "repository": "https://github.com/51921hk/whalelife-plugin-home",
-      "installation": "https://github.com/51921hk/whalelife-plugin-home/blob/8153674cd2c88b526054ea1485a103e6a15711e7/README.md",
+      "installation": "https://github.com/51921hk/whalelife-plugin-home/blob/2af809ce23eb3f9d6a0ce6378c6402dded623080/README.md",
       "feedback": "https://github.com/51921hk/whalelife-plugin-home/issues",
       "dependencies": [],
       "collected": "2026-12-21",
       "stars": 0,
       "verifiedReleases": [
+        {
+          "version": "0.66.49",
+          "hostRange": "0.1.27",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/51921hk/whalelife-plugin-home/releases/download/v0.66.49/home-0.66.49.wlpkg.gz",
+          "sizeBytes": 1414147712,
+          "sha256": "a35e82f7b9b8cbf1e177e6a1a9bdeb082ba9eff80a97e8b3fde9f4751a4c5f29",
+          "dependencies": {}
+        },
         {
           "version": "0.57.0",
           "hostRange": "0.1.27",
@@ -3282,6 +3292,37 @@ window.WHALELIFE_CATALOG = {
       ],
       "version": "0.1.6",
       "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-selfcare-loop/blob/d790c43564825989d4cd91ef6d595b290c43355e/README.md"
+    },
+    {
+      "id": "selfcare/wake",
+      "icon": "assets/community-icons/7711ca8f1eff738bd559c4405e3fc0ecd09e3043df58e1a71aa6ac388d48bb95.png",
+      "author": "SSSSmallSlimeSmile",
+      "name": "自我唤醒",
+      "description": "自诊的子插件。定时唤醒指定会话，可设置权限、每小时上限、总次数和截止时间。",
+      "repository": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-wake",
+      "feedback": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-wake/issues",
+      "dependencies": [
+        "selfcare"
+      ],
+      "collected": "2026-12-29",
+      "stars": 0,
+      "verifiedReleases": [
+        {
+          "version": "0.2.7",
+          "hostRange": "0.1.40",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-wake/releases/download/v0.2.7/selfcare-wake-0.2.7.wlpkg.gz",
+          "sizeBytes": 56026,
+          "sha256": "3516731cd08fb0e671b59f33a22d3f09399ddf323cfcbb54a6431fcf51ee5754",
+          "dependencies": {
+            "selfcare": "0.2.6"
+          },
+          "parentCompatibility": "minimum"
+        }
+      ],
+      "version": "0.2.7",
+      "installation": "https://github.com/SSSSmallSlimeSmile/whalelife-plugin-wake/blob/0cc6d08d58b2f9b589e2a4a481fb8e2b14dc3441/README.md"
     }
   ]
 };

@@ -3537,17 +3537,30 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "buddy-credits",
-      "version": "0.1.18",
+      "version": "0.1.36",
       "name": "WorkBuddy",
       "author": "ZweiEins",
-      "description": "查看 WorkBuddy 积分和消耗，管理本地反代。默认开启自动签到，启用时会检查本机已有账号并尝试恢复反代。",
+      "description": "查看积分和消耗，管理本地反代，随包提供子代理。默认开启自动签到，启用时检查本机已有账号并尝试恢复反代。",
       "repository": "https://github.com/ZweiEins/whalelife-aixi-kan",
-      "installation": "https://github.com/ZweiEins/whalelife-aixi-kan/blob/267a170b678cb99c5e5ae9fcb191205e0160eb55/README.md",
+      "installation": "https://github.com/ZweiEins/whalelife-aixi-kan/blob/b5c66ba3c4ecfa14e80091dc96faa7f5f5ec4055/README.md",
       "feedback": "https://github.com/ZweiEins/whalelife-aixi-kan/issues",
       "dependencies": [],
       "collected": "2026-12-29",
       "stars": 3,
       "verifiedReleases": [
+        {
+          "version": "0.1.36",
+          "hostRange": ">=0.1.42 <0.2.0",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/ZweiEins/whalelife-aixi-kan/releases/download/v0.1.36/buddy-credits-0.1.36.wlpkg.gz",
+          "sizeBytes": 334613,
+          "sha256": "19163ff5cd22b77b95a6fdd2d7486bdc9b6d47be0ad18a134c73bd4d8cad9384",
+          "dependencies": {},
+          "bundledPluginIds": [
+            "buddy-credits/subagent"
+          ]
+        },
         {
           "version": "0.1.18",
           "hostRange": ">=0.1.35 <0.2.0",

@@ -422,6 +422,15 @@ export class Sessions {
     } finally { this.locks.delete(id); }
     return this.contextStatus(id);
   }
+  /** 会话执行位和维护状态的即时快照。查询不预留执行位。 */
+  queueState(id: string): { running: boolean; queued: number; busy: boolean } {
+    safeId(id);
+    const lane = this.queue.queueState(id);
+    const busy = this.memoryMaintenance || this.blockedSessions.has(id) || this.locks.has(id)
+      || lane.running || lane.queued > 0;
+    return { ...lane, busy };
+  }
+
   async chat(
     id: string,
     text: string,

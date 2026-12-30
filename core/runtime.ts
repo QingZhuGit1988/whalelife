@@ -28,7 +28,7 @@ import type { MarketplaceAPI, ModelPreset, ModelPresetsAPI } from "./plugin-api.
  * 不在表里的方法一被调用就把插件 pin 成常驻（「使用其他服务或依赖」）。
  */
 const HIBERNATION_QUERY_METHODS: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  models: ["list"],
+  models: ["list", "visionBinding"],
   personas: ["list"],
   sessions: ["list"],
 });
@@ -566,7 +566,8 @@ export class Runtime {
             return value.diagnostics?.enabled ? value.diagnostics.run({ plugin_id: id, purpose: "plugin_chat" }, run) : run();
           } };
           if (name === "models" || name === "personas") facade = { list: (...args: any[]) => { alive(); return value.list(...args); },
-            ...(name === "models" ? { connection: (selected: string) => { alive(); return value.connection(selected); } } : {
+            ...(name === "models" ? { connection: (selected: string) => { alive(); return value.connection(selected); },
+              visionBinding: () => { alive(); return value.visionBinding(); } } : {
               registerTransfer: (adapter: any) => {
                 alive();
                 const dispose = this.personaTransfers.register(id, manifest.name, controller.signal, adapter,

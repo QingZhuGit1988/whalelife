@@ -336,6 +336,7 @@ QQ接入只需由QQ插件会话在**父插件**plugin.yaml加入上述声明，Q
 | --- | --- |
 | `ctx.models.list(type?)` | 读取已启用且配置有效的模型元数据；包含配置ID、名称、类型、提供商ID、上下文上限及callable；不返回密钥/连接凭据 |
 | `ctx.models.connection(id)` | 后端读取指定模型的独立连接快照，包括协议、地址、密钥、代理、超时、参数、用途及上下文/向量维度；不发起模型请求 |
+| `ctx.models.visionBinding()` | 读取全局「识图」用途（`bindings.vision`）当前绑定的对话模型，返回与 `list()` 同形的对象（配置ID、名称、类型、提供商、上下文上限、callable）；未绑定、已解除、模型或提供商停用、或配置有错时返回 `null`，跟随全局的插件据此判断当前不可用，不自动改用别的模型或服务商 |
 | `ctx.modelPresets?.register(preset)` | 在控制台新增连接时提供[模型服务预设](#模型服务预设)，返回撤销函数 |
 | `ctx.personas.list()` | 读取人格ID、名称、专用模型配置ID；不修改当前Web人格 |
 | `ctx.personas.registerTransfer?(adapter)` | 登记[人格文件导入与导出](#人格文件导入与导出)回调，由主干控制台逐次确认。返回撤销登记的函数 |
@@ -350,6 +351,12 @@ QQ接入只需由QQ插件会话在**父插件**plugin.yaml加入上述声明，Q
 | `ctx.sessions.runTransient(input)` | 默认参数与返回类型同run；text仅作为本轮插件输入，不保存为user消息，不持久化检索query；支持下述可探测的单次隔离选项 |
 | `ctx.sessions.enqueue(input)` | 与run相同的完整会话，忙时进入主干统一会话队列；返回最终文本Promise<string> |
 | `ctx.sessions.enqueueTransient(input)` | 与runTransient相同的临时输入，忙时排队；可在执行前重新判断有效性 |
+
+「识图」是可选用途（`bindings.vision`），可与普通对话共用同一条已启用的 OpenAI 兼容对话模型配置。主干聊天的发图路径保持原样。插件默认保留原有选择，只有用户在支持的插件中主动选择跟随全局设置时，插件才在调用前读取 `ctx.models.visionBinding?.()`。旧宿主缺少该方法或查询返回 `null` 时，应提示用户检查宿主版本或识图配置，停止本次发图，不自动改投其他模型或服务商。`callable` 仅表示配置可供对话客户端调用，图片支持取决于上游模型。
+
+查询 `models.visionBinding()` 属于休眠允许的只读操作，不发起模型请求，也不会单独使插件常驻。
+
+回退到不支持识图用途的旧宿主后，仅启动再升级可保留原绑定。若用旧宿主保存过模型配置，重新升级后需要再次选择识图模型，普通对话绑定仍可使用。
 
 `model` 是配置ID，不是提供商的裸模型名称。直接模型调用必须明确指定模型；会话调用遵循所选人格及已有模型配置。`callable` 表示可通过核心 chat 调用，仅 OpenAI 兼容协议的对话配置为 true；不能把 Embedding 或插件自定义协议交给 chat。
 

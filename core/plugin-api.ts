@@ -420,9 +420,16 @@ export type ChannelProgressEvent =
       status: "started" | "completed" | "failed" | "skipped" }
   | { type: "reset" }
   | { type: "end"; status: "completed" | "failed" | "cancelled" };
+/** Opt-in only. Keep the original union exhaustive for existing adapters. */
+export type ChannelProgressUpdate =
+  | Exclude<ChannelProgressEvent, { type: "tool" }>
+  | (Extract<ChannelProgressEvent, { type: "tool" }> & { durationMs?: number })
+  | { type: "preview"; mode: "final_only"; round: number };
 export type ChannelInputOptions = ReceiveOptions & {
   /** Ordered, coalesced previews for this one inbound request. Never replayed on retry. */
   onProgress?: (events: ChannelProgressEvent[]) => void | Promise<void>;
+  /** Replaces onProgress when supported. No private reason or tool data is included. */
+  onProgressWithStatus?: (events: ChannelProgressUpdate[]) => void | Promise<void>;
   /** Also requires the adapter and host to allow channel reasoning. */
   includeReasoning?: boolean;
 };
@@ -449,6 +456,7 @@ export type RebindOptions = { expectedSessionId: string | null; sessionId?: stri
 export interface ChannelHandle {
   /** Feature-detect before passing progress options to receive or openTurn. */
   readonly supportsProgress?: true;
+  readonly supportsProgressStatus?: true;
   readonly supportsSenderProfile?: true;
   /** Check before supplying images to receive, openTurn or append. */
   readonly supportsImageInput?: true;

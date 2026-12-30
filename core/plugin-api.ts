@@ -328,7 +328,21 @@ export interface SessionAPI {
   /** Wait for the session's execution slot. Existing run retains its busy error. */
   enqueue(input: SessionQueuedRun): Promise<string>;
   enqueueTransient(input: SessionQueuedTransientRun): Promise<string>;
+  /**
+   * 会话队列和维护状态的只读快照。查询不预留执行位，后续 enqueue 仍可能排队或被拒绝。
+   */
+  queueState?(id: string): Promise<SessionQueueState>;
 }
+
+/** 插件 sessions.queueState() 的只读返回；不占执行槽。 */
+export type SessionQueueState = {
+  /** 已占用执行位，包括执行前的 beforeRun 检查。 */
+  running: boolean;
+  /** 去重后仍在等待的任务数，不含已占用执行位的任务。 */
+  queued: number;
+  /** 有任务执行或等待，或会话被锁定、正在删除或全局记忆正在恢复。 */
+  busy: boolean;
+};
 
 /** Optional fields preserve legacy records; unknown data must be narrowed by its consumer. */
 export interface MemoryEvent {

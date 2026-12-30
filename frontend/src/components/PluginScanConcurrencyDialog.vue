@@ -18,22 +18,26 @@ const notice = ref('')
 const noticeError = ref(false)
 const draft = ref('1')
 const data = ref<any>(null)
+let requestId = 0
 
 async function openDialog() {
   if (open.value) return
+  const id = ++requestId
   open.value = true
   loading.value = true
+  data.value = null
   loadError.value = ''
   notice.value = ''
   noticeError.value = false
   try {
     const next = await api<any>('/api/plugin-runtime')
+    if (id !== requestId) return
     data.value = next
     draft.value = String(next.scanConcurrency ?? 1)
   } catch (error: any) {
-    loadError.value = String(error?.message ?? '无法读取插件运行设置')
+    if (id === requestId) loadError.value = String(error?.message ?? '无法读取插件运行设置')
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 

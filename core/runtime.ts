@@ -83,6 +83,7 @@ export class Runtime {
   readonly packageRecoveryBlocks = new Map<string, string>();
   events: PluginEvents;
   private actions: Promise<unknown> = Promise.resolve();
+  private parallelScan = false;
   private readonly loadingPaths = new Map<string, Promise<any>>();
   private readonly configWrites = new Map<string, ConfigWrites>();
   private closing = false;
@@ -272,12 +273,20 @@ export class Runtime {
         for (const dir of dirs) await this.scanDirectory(dir.name, join(root, dir.name));
       } else {
         let next = 0;
+        let failure: { error: unknown } | undefined;
+        this.parallelScan = true;
         await Promise.all(Array.from({ length: scanConcurrency }, async () => {
-          while (next < dirs.length) {
-            const dir = dirs[next++];
-            await this.scanDirectory(dir.name, join(root, dir.name));
+          try {
+            while (!failure && next < dirs.length) {
+              const dir = dirs[next++];
+              await this.scanDirectory(dir.name, join(root, dir.name));
+            }
+          } catch (error) {
+            // 停止取件，等其他在途目录退出后再让 serial 释放管理队列。
+            failure ??= { error };
           }
-        }));
+        })).finally(() => { this.parallelScan = false; });
+        if (failure) throw failure.error;
       }
       await this.resumeBlocked();
     });
@@ -382,7 +391,11 @@ export class Runtime {
       if (at.local?.has(name)) return at.local.get(name);
       at = at.parent;
     }
-    return this.services.get(name)?.value;
+    // 同一插件树仍可读取自己和父级的服务。跨树依赖要等提供者完成启动，
+    // 否则 apply 在 provide 之后失败会留下已启动的消费者。
+    const service = this.services.get(name);
+    if (this.parallelScan && service && this.loadingPaths.has(service.owner)) return undefined;
+    return service?.value;
   }
   private async children(record: any) {
     let dirs;
@@ -503,14 +516,6 @@ export class Runtime {
       pending: [],
     };
     this.records.set(id, record);
-    const lookup = (name: string) => {
-      let at = record;
-      while (at) {
-        if (at.local.has(name)) return at.local.get(name);
-        at = at.parent;
-      }
-      return this.services.get(name)?.value;
-    };
     const fail = (error: any) => {
       record.status = record.missingDependencies.size ? "blocked" : "failed";
       record.error = error?.message ?? String(error);
@@ -539,7 +544,7 @@ export class Runtime {
         // 同一个服务既能查列表、也能注册长期回调（上下文提供器、人格转换器、渠道账号、游戏大厅），
         // 睡着后回调跟着进程一起没了，所以按服务和具体方法列明，不整组放开、不按方法名推断。
         if (!["web", "tools", "logger"].includes(name) && !hibernationQueries[name]) pin("使用其他服务或依赖");
-        const value = lookup(name);
+        const value = this.lookup(record, name);
         if (value === undefined && strict) {
           record.missingDependencies.add(name);
           throw Error("依赖缺失：" + name);

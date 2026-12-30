@@ -535,12 +535,12 @@ export async function startWeb(config: any, services: any, runtime: any) {
         return await write;
       }
       if (pathname === "/api/plugin-runtime" && (req.method === "GET" || req.method === "POST")) {
-        const current = services.modelConfig.pluginRuntimeSettings();
-        const view = (value: typeof current) => ({ ...value, defaultCallTimeoutMs, bounds: callTimeoutBounds, scanConcurrencyBounds,
-          activeGlobalMs: runtime.globalCallTimeoutMs ?? current.callTimeoutMs,
-          activeScanConcurrency: runtime?.scanConcurrency ?? current.scanConcurrency,
+        const view = (value = services.modelConfig.pluginRuntimeSettings()) => ({ ...value, defaultCallTimeoutMs, bounds: callTimeoutBounds, scanConcurrencyBounds,
+          activeGlobalMs: runtime.globalCallTimeoutMs ?? value.callTimeoutMs,
+          activeScanConcurrency: runtime?.scanConcurrency ?? value.scanConcurrency,
           activeCallTimeouts: runtime?.activeCallTimeouts?.() ?? {} });
-        if (req.method === "GET") return send(200, await pluginView(async () => view(current)));
+        if (req.method === "GET") return send(200, await pluginView(async () => view()));
+        const current = services.modelConfig.pluginRuntimeSettings();
         if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json")
           return send(415, { error: "请使用 JSON 提交插件运行设置。" });
         const input = await body(req, 8192);

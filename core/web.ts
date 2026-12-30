@@ -31,7 +31,7 @@ import { CacheDiagnostics } from "./cache-diagnostics.ts";
 import { ConsoleAccess } from "./console-access.ts";
 import { configureNetworkProxy, networkFetch, networkProxyNeedsApply, normalizeProxyURL, proxyAddressError, setRunningDirectFallback, summary as networkProxySummary, testProxyConnection, validateNetworkProxy } from "./network-proxy.ts";
 import { configureDownloadSources, normalizeDownloadSettings } from "./download-sources.ts";
-import { callTimeoutBounds, defaultCallTimeoutMs, validCallTimeout, validCallTimeoutId } from "./plugin-process.ts";
+import { callTimeoutBounds, defaultCallTimeoutMs, scanConcurrencyBounds, validCallTimeout, validCallTimeoutId, validScanConcurrency } from "./plugin-process.ts";
 import { marketAsset, marketMetadata } from "./market-download.ts";
 
 const marketFiles = new Map([
@@ -536,8 +536,9 @@ export async function startWeb(config: any, services: any, runtime: any) {
       }
       if (pathname === "/api/plugin-runtime" && (req.method === "GET" || req.method === "POST")) {
         const current = services.modelConfig.pluginRuntimeSettings();
-        const view = (value: typeof current) => ({ ...value, defaultCallTimeoutMs, bounds: callTimeoutBounds,
+        const view = (value: typeof current) => ({ ...value, defaultCallTimeoutMs, bounds: callTimeoutBounds, scanConcurrencyBounds,
           activeGlobalMs: runtime.globalCallTimeoutMs ?? current.callTimeoutMs,
+          activeScanConcurrency: runtime?.scanConcurrency ?? current.scanConcurrency,
           activeCallTimeouts: runtime?.activeCallTimeouts?.() ?? {} });
         if (req.method === "GET") return send(200, await pluginView(async () => view(current)));
         if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json")
@@ -548,11 +549,16 @@ export async function startWeb(config: any, services: any, runtime: any) {
         if (input.revision !== current.revision) return send(409, { error: "插件运行设置已变化，请刷新后重新编辑。" });
         if (input.reload !== undefined && typeof input.reload !== "boolean")
           return send(400, { error: "reload 只能是布尔值。" });
-        const patch: { callTimeoutMs?: number; overrides?: Record<string, number | null> } = {};
+        const patch: { callTimeoutMs?: number; scanConcurrency?: number; overrides?: Record<string, number | null> } = {};
         if (input.callTimeoutMs !== undefined) {
           if (!validCallTimeout(input.callTimeoutMs))
             return send(400, { error: `调用时长须在 ${callTimeoutBounds.min}–${callTimeoutBounds.max} 毫秒之间。` });
           patch.callTimeoutMs = input.callTimeoutMs;
+        }
+        if (input.scanConcurrency !== undefined) {
+          if (!validScanConcurrency(input.scanConcurrency))
+            return send(400, { error: `加载并发须在 ${scanConcurrencyBounds.min}–${scanConcurrencyBounds.max} 之间。` });
+          patch.scanConcurrency = input.scanConcurrency;
         }
         if (input.overrides !== undefined) {
           if (!input.overrides || typeof input.overrides !== "object" || Array.isArray(input.overrides))
@@ -570,12 +576,13 @@ export async function startWeb(config: any, services: any, runtime: any) {
           }
           if (Object.keys(overrides).length) patch.overrides = overrides;
         }
-        if (patch.callTimeoutMs === undefined && patch.overrides === undefined)
+        if (patch.callTimeoutMs === undefined && patch.scanConcurrency === undefined && patch.overrides === undefined)
           return send(400, { error: "没有要保存的插件运行设置。" });
         const write = runtimeWrites.then(async () => {
           const saved = await services.modelConfig.setPluginRuntimeSettings(current.revision, patch);
           // 单插件覆盖马上交给运行时（对该插件 reload 后生效）；全局值要重启宿主才生效，这里不动。
           if (patch.overrides !== undefined) runtime?.setPluginCallTimeouts?.(saved.callTimeouts);
+          if (patch.scanConcurrency !== undefined) runtime?.setScanConcurrency?.(saved.scanConcurrency);
           let reloaded: { id: string; ok: boolean; status?: string; error?: string }[] | undefined;
           if (input.reload === true && patch.overrides !== undefined && typeof runtime?.action === "function") {
             const statuses = new Map(runtime.list().map((p: { id: string; status?: string }) => [p.id, p.status]));

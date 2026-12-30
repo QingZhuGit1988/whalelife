@@ -8,8 +8,13 @@ import { PluginRPC } from "./plugin-rpc.ts";
 import { forwardPluginHttp, type PluginHttpEndpoint } from "./plugin-http-bridge.ts";
 import type { HibernationSettings } from "./plugin-hibernation.ts";
 
-export type PluginRuntimeOptions = { hibernation?: HibernationSettings; startupTimeoutMs?: number; callTimeoutMs?: number; heartbeatTimeoutMs?: number; stopTimeoutMs?: number; maxOldGenerationSizeMb?: number; callTimeouts?: Record<string, number> };
-const defaults = { startupTimeoutMs: 15000, callTimeoutMs: 600000, heartbeatTimeoutMs: 5000, stopTimeoutMs: 1000, maxOldGenerationSizeMb: 256 };
+export type PluginRuntimeOptions = { hibernation?: HibernationSettings; startupTimeoutMs?: number; callTimeoutMs?: number; heartbeatTimeoutMs?: number; stopTimeoutMs?: number; maxOldGenerationSizeMb?: number; scanConcurrency?: number; callTimeouts?: Record<string, number> };
+const defaults = { startupTimeoutMs: 15000, callTimeoutMs: 600000, heartbeatTimeoutMs: 5000, stopTimeoutMs: 1000, maxOldGenerationSizeMb: 256, scanConcurrency: 1 };
+/** 启动扫描插件目录的并发数（插件管理「加载并发」高级选项）。 */
+export const scanConcurrencyBounds = { min: 1, max: 16 };
+export const validScanConcurrency = (value: unknown): value is number =>
+  Number.isSafeInteger(value) && (value as number) >= scanConcurrencyBounds.min && (value as number) <= scanConcurrencyBounds.max;
+export const defaultScanConcurrency = 1;
 export const defaultCallTimeoutMs = defaults.callTimeoutMs;
 /** 调用时长的合法范围（毫秒）：与插件运行配置的校验保持一致。 */
 export const callTimeoutBounds = { min: 50, max: 3600000 };
@@ -22,7 +27,8 @@ export function pluginRuntimeOptions(input: PluginRuntimeOptions = {}) {
   const result: typeof defaults & { callTimeouts: Record<string, number> } = { ...defaults, callTimeouts: {} };
   for (const key of Object.keys(defaults) as Array<keyof typeof defaults>) if (input[key] !== undefined) {
     const value = input[key]!;
-    if (!Number.isSafeInteger(value) || value < (key === "maxOldGenerationSizeMb" ? 16 : callTimeoutBounds.min) || value > (key === "maxOldGenerationSizeMb" ? 4096 : callTimeoutBounds.max)) throw Error("插件运行配置无效：" + key);
+    const [low, high] = key === "maxOldGenerationSizeMb" ? [16, 4096] : key === "scanConcurrency" ? [scanConcurrencyBounds.min, scanConcurrencyBounds.max] : [callTimeoutBounds.min, callTimeoutBounds.max];
+    if (!Number.isSafeInteger(value) || value < low || value > high) throw Error("插件运行配置无效：" + key);
     result[key] = value;
   }
   // 单个插件覆盖全局 callTimeoutMs；只影响之后启动的插件进程（reload 一次即生效）。

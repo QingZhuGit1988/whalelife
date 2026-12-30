@@ -216,6 +216,11 @@ export class Runtime {
   setPluginCallTimeouts(callTimeouts: Record<string, number>) {
     this.processOptions = pluginRuntimeOptions({ ...this.processOptions, callTimeouts: { ...callTimeouts } });
   }
+  /** 顶层插件的加载并发（下一次 scan 起生效；默认 1）。 */
+  setScanConcurrency(concurrency: number) {
+    this.processOptions = pluginRuntimeOptions({ ...this.processOptions, scanConcurrency: concurrency });
+  }
+  get scanConcurrency() { return this.processOptions.scanConcurrency ?? 1; }
   /** 各插件进程当前实际使用的调用时长（毫秒）：只在活动中的扩展插件上存在。 */
   activeCallTimeouts(): Record<string, number> {
     const result: Record<string, number> = {};
@@ -259,8 +264,20 @@ export class Runtime {
     return this.serial(async () => {
       const root = join(this.root, "plugins");
       await mkdir(root, { recursive: true });
-      for (const dir of await readdir(root, { withFileTypes: true })) {
-        if (dir.isDirectory()) await this.scanDirectory(dir.name, join(root, dir.name));
+      const dirs = (await readdir(root, { withFileTypes: true })).filter((dir) => dir.isDirectory());
+      // 顶层插件并发加载（「加载并发」高级选项，默认 1 = 串行）：依赖没满足的会被标 blocked，
+      // 末尾 resumeBlocked() 再挨个补。并发 >1 时同名服务谁先注册谁赢（未定义）。
+      const scanConcurrency = Math.max(1, Math.min(this.processOptions.scanConcurrency ?? 1, dirs.length || 1));
+      if (scanConcurrency <= 1) {
+        for (const dir of dirs) await this.scanDirectory(dir.name, join(root, dir.name));
+      } else {
+        let next = 0;
+        await Promise.all(Array.from({ length: scanConcurrency }, async () => {
+          while (next < dirs.length) {
+            const dir = dirs[next++];
+            await this.scanDirectory(dir.name, join(root, dir.name));
+          }
+        }));
       }
       await this.resumeBlocked();
     });

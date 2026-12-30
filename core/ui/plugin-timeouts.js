@@ -302,3 +302,68 @@ function setupFloating(dlg) {
     grip.addEventListener("pointercancel", up);
   });
 }
+
+// 加载并发（高级）：启动时同时扫描/加载多少个顶层插件目录。默认 1（串行）。
+export function scanConcurrencyButton() {
+  return `<button type="button" class="btn small" id="plugin-scan-concurrency-open" title="高级设置：启动时加载插件的并发数（默认 1，串行）">${icon("grid")}加载并发（高级）</button>`;
+}
+
+async function openScanDialog(app) {
+  let data;
+  try {
+    data = await api("/api/plugin-runtime");
+  } catch (error) {
+    app.toast(error.message, true);
+    return;
+  }
+  const bounds = data.scanConcurrencyBounds ?? { min: 1, max: 16 };
+  const body = `<div class="plugin-scan-concurrency">
+    <p class="hint">启动宿主时同时加载的插件目录数。默认 1（逐个加载）；调大可缩短启动时间，但会同时起多个插件进程，内存峰值更高。推荐 4–6（一般够用，也不会一次起太多进程）。允许 ${e(bounds.min)}–${e(bounds.max)}。</p>
+    <label class="form-field"><span>加载并发</span>
+      <input id="plugin-scan-concurrency-value" type="number" min="${e(bounds.min)}" max="${e(bounds.max)}" step="1" value="${e(data.scanConcurrency ?? 1)}" title="启动时同时加载的插件目录数"></label>
+    <div class="plugin-timeout-row"><button type="button" class="btn small primary" id="plugin-scan-concurrency-save">保存</button>
+      <small class="hint">${data.activeScanConcurrency === undefined ? "运行中的并发未知（当前宿主尚未加载这一项，重启宿主后可见）" : `运行中的并发 ${e(data.activeScanConcurrency)}`}；保存后下次启动宿主（重新扫描插件目录）时生效。</small></div>
+    <p id="plugin-scan-concurrency-status" class="hint" role="status"></p>
+  </div>`;
+  app.dialog("插件加载并发（高级设置）", body, null);
+  const panel = document.getElementById("dialog");
+  const input = panel?.querySelector("#plugin-scan-concurrency-value");
+  const saveBtn = panel?.querySelector("#plugin-scan-concurrency-save");
+  const status = panel?.querySelector("#plugin-scan-concurrency-status");
+  if (!input || !saveBtn || !status) return;
+  const say = (text, error = false) => {
+    status.textContent = text;
+    status.classList.toggle("error", error);
+  };
+  let revision = data.revision;
+  saveBtn.onclick = async () => {
+    if (app.dialogBusy) return;
+    const value = input.valueAsNumber;
+    if (!Number.isSafeInteger(value) || value < bounds.min || value > bounds.max)
+      return say(`请填写 ${bounds.min}–${bounds.max} 之间的整数。`, true);
+    app.dialogBusy = true;
+    input.disabled = saveBtn.disabled = true;
+    say("正在保存…");
+    try {
+      const saved = await api("/api/plugin-runtime", { revision, scanConcurrency: value });
+      revision = saved.revision ?? revision;
+      input.value = input.defaultValue = String(saved.scanConcurrency ?? value);
+      say(`已保存：加载并发 ${saved.scanConcurrency ?? value}；下次启动宿主时生效。`);
+    } catch (error) {
+      if (error.status === 409) say("设置已变化，本次未保存。请关闭并重新打开窗口。", true);
+      else say(error.message, true);
+    } finally {
+      app.dialogBusy = false;
+      input.disabled = saveBtn.disabled = false;
+    }
+  };
+}
+
+export function bindScanConcurrency(app) {
+  const open = app.content?.querySelector?.("#plugin-scan-concurrency-open");
+  if (open) open.onclick = async () => {
+    if (open.disabled) return;
+    open.disabled = true;
+    try { await openScanDialog(app); } finally { open.disabled = false; }
+  };
+}

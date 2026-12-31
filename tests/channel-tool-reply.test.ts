@@ -108,13 +108,14 @@ test("out-of-band, misaddressed, duplicate, incomplete and forged result confirm
   assert.deepEqual(f.sent.map(m => m.text), ["还有一件事"]);
 });
 
+function gate<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { resolve, promise };
+}
+
 test("an addition accepted after acknowledgement still reaches the model and receives one ordinary reply", { timeout: 10000 }, async t => {
   const f = await fixture(t);
-  function gate<T>() {
-    let resolve!: (value: T) => void;
-    const promise = new Promise<T>(done => { resolve = done; });
-    return { resolve, promise };
-  }
   const started = gate<boolean>(), release = gate<void>();
   t.after(() => release.resolve());
   f.tool(async () => {
@@ -173,12 +174,16 @@ test("plugin references protect the transcript even without a progress callback"
   assert.doesNotMatch(JSON.stringify([rows, result]), /SYNTHETIC_PLUGIN_REFERENCE/);
 });
 
-for (const mode of ["receive", "openTurn"]) {
-  test(mode + " preserves confirmed delivery when recording the assistant message fails", async t => {
+for (const mode of ["receive", "openTurn"]) for (const stage of ["tool", "assistant"]) {
+  test(mode + " preserves confirmed delivery when writing the " + stage + " record fails", async t => {
     const f = await fixture(t);
     const save = f.memory.appendEvent.bind(f.memory);
+    let failures = 0;
     t.mock.method(f.memory, "appendEvent", async (event: any, ...args: any[]) => {
-      if (event.type === "message" && event.role === "assistant") throw Error("PRIVATE_STORAGE_ERROR");
+      if (stage === "tool" ? event.type === "tool" : event.type === "message" && event.role === "assistant") {
+        failures++;
+        throw Error("PRIVATE_STORAGE_ERROR");
+      }
       return save(event, ...args);
     });
     let calls = 0;
@@ -189,17 +194,61 @@ for (const mode of ["receive", "openTurn"]) {
     });
     const message = input("history-error");
     const first = mode === "receive" ? await f.handle.receive(message) : await (await f.handle.openTurn!(message)).result();
+    assert.equal(failures, 1);
     assert.equal(first.status, "sent");
     assert.equal(first.toolDeliveryId, receipt.deliveryId);
+    assert.equal(first.text, undefined);
     assert.match(first.error ?? "", /勿重复发送/);
-    assert.doesNotMatch(JSON.stringify(first), /PRIVATE_STORAGE_ERROR/);
+    assert.doesNotMatch(JSON.stringify(first), /PRIVATE_STORAGE_ERROR|明天见/);
     assert.deepEqual(await f.handle.retry("friend", message.messageId), { ...first, duplicate: true });
     assert.deepEqual(await f.handle.receive(message), { ...first, duplicate: true });
+    await f.channels.close();
+    await f.sessions.close();
+    const next = await f.start();
+    assert.deepEqual(await next.handle.receive(message), { ...first, duplicate: true });
+    assert.deepEqual(await next.handle.retry("friend", message.messageId), { ...first, duplicate: true });
     assert.equal(calls, 1);
     assert.equal(f.requests.length, 1);
     assert.equal(f.sent.length, 0);
+    assert.equal((await next.handle.receive(input("after-error"))).status, "sent");
+    assert.deepEqual(f.sent.map(m => m.text), ["还有一件事"]);
   });
 }
+
+test("a failed tool record cannot claim an unanswered addition as delivered", { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const writing = gate<void>(), release = gate<void>();
+  t.after(() => release.resolve());
+  const save = f.memory.appendEvent.bind(f.memory);
+  t.mock.method(f.memory, "appendEvent", async (event: any, ...args: any[]) => {
+    if (event.type !== "tool") return save(event, ...args);
+    writing.resolve();
+    await release.promise;
+    throw Error("tool record unavailable");
+  });
+  let confirmed = false;
+  f.tool(async () => {
+    confirmed = await f.handle.confirmToolReply!(receipt);
+    return "sent";
+  });
+  const group = await f.handle.openTurn!(input("first"));
+  const added = input("second");
+  try {
+    await writing.promise;
+    assert.equal(confirmed, true);
+    assert.equal((await group.append(added)).status, "accepted");
+  } finally { release.resolve(); }
+  const result = await group.result();
+  assert.equal(result.status, "generation_failed");
+  assert.equal(result.toolDeliveryId, undefined);
+  const duplicate = await f.handle.receive(added);
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(duplicate.status, result.status);
+  assert.equal(duplicate.toolDeliveryId, undefined);
+  await assert.rejects(f.handle.retry("friend", added.messageId), /不能重放/);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.sent.length, 0);
+});
 
 test("a local receipt archive error after delivery cannot cause an extra send or a tool replay", async t => {
   const f = await fixture(t);

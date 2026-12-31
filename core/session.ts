@@ -1161,6 +1161,12 @@ export class Sessions {
         if (reply.toolCalls.some((call: any) => (!allowed || offeredNames.has(call.name)) &&
             (registrations?.get(call.name)?.transientResult || (!allowed && tools.entries?.get(call.name)?.transientResult)))) turn.transient = true;
         const delivery: { id?: string; text?: string } = {};
+        // Admission stays open through the tool and its audit write, even when the write fails.
+        const adoptDelivery = () => {
+          if (!delivery.id || signal.aborted || turn.replyAdapter?.aborted || (input && !input.tryFinish())) return false;
+          turn.toolDeliveryId = delivery.id;
+          return true;
+        };
         const attachments = [];
         let superseded = false;
         for (const [index, call] of reply.toolCalls.entries()) {
@@ -1250,16 +1256,22 @@ export class Sessions {
           if (channelPictures.length && (echoesPictures(JSON.stringify(storedResult)) ||
             (!media && storedResult !== result && echoesPictures(JSON.stringify(result)))))
             throw Error("工具返回了原始图片数据，已停止本轮");
-          await memory.appendEvent({
-            type: "tool",
-            ...source,
-            origin: toolOrigin ?? { action: "工具调用" },
-            session: id,
-            name: turn.transient && !toolOrigin ? "[未注册工具]" : call.name,
-            ...(turn.transient ? {} : { args: call.arguments }),
-            ...storedResult,
-            ...context,
-          });
+          try {
+            await memory.appendEvent({
+              type: "tool",
+              ...source,
+              origin: toolOrigin ?? { action: "工具调用" },
+              session: id,
+              name: turn.transient && !toolOrigin ? "[未注册工具]" : call.name,
+              ...(turn.transient ? {} : { args: call.arguments }),
+              ...storedResult,
+              ...context,
+            });
+          } catch (error) {
+            // Preserve an eligible platform acknowledgement for the channel's sent-with-warning path.
+            adoptDelivery();
+            throw error;
+          }
           if (media) {
             mediaSignals.push(media.signal);
             // Preserve actual receipts above, but never continue with stopped/expired media.
@@ -1278,9 +1290,7 @@ export class Sessions {
           });
           diagnostics?.event("context.change", { operation: "append", source: "tool_result", after: messages.at(-1) });
         }
-        // Admission stays open through the tool and its audit write. Seal only when no addition is pending.
-        if (delivery.id && !signal.aborted && !turn.replyAdapter?.aborted && (!input || input.tryFinish())) {
-          turn.toolDeliveryId = delivery.id;
+        if (adoptDelivery()) {
           final = !turn.transient && !finalOnly && delivery.text
             ? delivery.text : "[已通过渠道工具回复]";
           await execution?.write("tool_reply_delivered", { round: turn.round });

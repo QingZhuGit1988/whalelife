@@ -4,7 +4,7 @@
  */
 import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { PluginRPC } from "./plugin-rpc.ts";
+import { CallTimer, DeferredSyncReply, PluginRPC } from "./plugin-rpc.ts";
 import { forwardPluginHttp, type PluginHttpEndpoint } from "./plugin-http-bridge.ts";
 import type { HibernationSettings } from "./plugin-hibernation.ts";
 
@@ -115,19 +115,68 @@ export class PluginProcess {
     this.onFault(error);
     void this.close(true);
   }
+  private startup?: CallTimer;
+  private startCall?: CallTimer;
+  private queued?: Promise<void>;
+
+  // All registrations in this worker share one predecessor barrier. A stalled
+  // predecessor cannot make the queue unbounded or prevent cancellation.
+  afterScanTurn(turn: Promise<void>, signal: AbortSignal, install: () => unknown) {
+    const { startupTimeoutMs, stopTimeoutMs, scanConcurrency } = this.options;
+    const limit = scanConcurrency * (startupTimeoutMs + stopTimeoutMs);
+    if (!this.queued) {
+      const resumeStartup = this.startup?.pause();
+      const resumeCall = this.startCall?.pause();
+      this.queued = new Promise<void>((resolve, reject) => {
+        const abort = () => finish(signal.reason ?? Error("插件已停用"));
+        const timer = setTimeout(() => {
+          const error = Error("等待前序插件加载超时");
+          finish(error);
+          this.fault(error);
+        }, limit);
+        function finish(error?: unknown) {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", abort);
+          if (error !== undefined) reject(error);
+          else resolve();
+        }
+        if (signal.aborted) abort();
+        else {
+          signal.addEventListener("abort", abort, { once: true });
+          void turn.then(() => finish(), finish);
+        }
+      }).finally(() => {
+        resumeStartup?.();
+        resumeCall?.();
+        this.queued = undefined;
+      });
+    }
+    return new DeferredSyncReply(this.queued, limit, () => {
+      signal.throwIfAborted();
+      return install();
+    });
+  }
   async start(directory: string) {
-    let timer: NodeJS.Timeout | undefined;
-    const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => { const error = Error("插件初始化超时，已切割"); this.fault(error); reject(error); }, this.options.startupTimeoutMs); });
+    const deadline = new Promise<never>((_, reject) => {
+      this.startup = new CallTimer(this.options.startupTimeoutMs, () => {
+        const error = Error("插件初始化超时，已切割");
+        this.fault(error);
+        reject(error);
+      });
+    });
     try {
       const result = await Promise.race([(async () => {
         await this.ready;
-        return this.peer.call("entry", "start", [this.peer.expose(this.peerObject()), directory]);
+        return this.peer.startPlugin([this.peer.expose(this.peerObject()), directory], timer => { this.startCall = timer; });
       })(), deadline]);
       // Worker readiness precedes import and apply, which can block pulses during cold start.
       this.lastPulse = performance.now();
       if (!this.watchdog) this.checkHeartbeat();
       return result;
-    } finally { clearTimeout(timer); }
+    } finally {
+      this.startup?.close();
+      this.startup = this.startCall = undefined;
+    }
   }
   private peerObject() {
     // Decoded back-references resolve to the original kernel in this peer.

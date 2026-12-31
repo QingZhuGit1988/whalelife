@@ -13,7 +13,7 @@ import { Tools } from "../core/tools.ts";
 import { Logger } from "../core/logger.ts";
 import { ModelConfig } from "../core/model-config.ts";
 import { startWeb } from "../core/web.ts";
-import { pluginRuntimeOptions } from "../core/plugin-process.ts";
+import { PluginProcess, pluginRuntimeOptions } from "../core/plugin-process.ts";
 import { temporaryDirectory } from "./temporary-directory.ts";
 
 test("插件加载并发：默认 1，接受 1–16 的整数，越界或非整数拒绝", () => {
@@ -177,6 +177,53 @@ test("父插件首次等待子插件时可使用前序目录提供的依赖", { 
   await runtime.scan();
   assert.equal(runtime.records.get("beta/child")?.status, "active");
   assert.equal(runtime.services.get("source")?.owner, "beta");
+});
+
+test("宿主排队不占注册者的调用预算，恢复后仍累计排队前的耗时", { timeout: 20000 }, async t => {
+  const { runtime, plugin } = await fixture(t, 3);
+  const ready = barrier();
+  const events: string[] = [];
+  runtime.setPluginCallTimeouts({ beta: 1500, gamma: 1500 });
+  await runtime.builtin("probe", {
+    wait: () => ready.ready,
+    note(name: string) { events.push(name); if (name === "gamma") ready.release(); },
+  });
+  await runtime.bus.start();
+  await plugin("alpha", 'await ctx.get("probe").wait(); await new Promise(r => setTimeout(r, 1900));');
+  await plugin("beta", 'ctx.get("probe").note("beta"); ctx.provide("healthy", {});');
+  await plugin("gamma", `
+    await new Promise(r => setTimeout(r, 900));
+    ctx.get("probe").note("gamma");
+    ctx.provide("temporary", {});
+    ctx.get("probe").note("registered");
+    await new Promise(r => setTimeout(r, 900));
+  `);
+  await runtime.scan();
+  assert.equal(runtime.records.get("alpha")?.status, "active");
+  assert.equal(runtime.services.get("healthy")?.owner, "beta");
+  assert.deepEqual(events.sort(), ["beta", "gamma", "registered"]);
+  assert.match(runtime.records.get("gamma")?.error, /插件调用超时/);
+  assert.equal(runtime.services.has("temporary"), false);
+});
+
+test("等待扫描顺序可取消、有上限，放行后不会补做失效的注册", { timeout: 10000 }, async t => {
+  const errors: Error[] = [];
+  const worker = new PluginProcess("queued", { logger: { info() {}, warn() {} } },
+    { startupTimeoutMs: 100, stopTimeoutMs: 100, scanConcurrency: 2 }, error => errors.push(error));
+  t.after(() => worker.close(true));
+  const turn = barrier();
+  let installed = 0;
+  const abort = new AbortController();
+  const first = worker.afterScanTurn(turn.ready, abort.signal, () => installed++);
+  abort.abort(Error("cancelled"));
+  await assert.rejects(first.reply, /cancelled/);
+  assert.equal(errors.length, 0);
+  const second = worker.afterScanTurn(turn.ready, new AbortController().signal, () => installed++);
+  await assert.rejects(second.reply, /等待前序插件加载超时/);
+  turn.release();
+  await setImmediate();
+  assert.equal(installed, 0);
+  assert.equal(errors.length, 1);
 });
 
 test("异常手填并发不阻断预检和冷启动，不修改原配置或其他超时设置", async () => {

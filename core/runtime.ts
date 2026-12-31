@@ -554,7 +554,7 @@ export class Runtime {
       // this worker waits, until earlier trees have finished or cleaned up.
       const registerInOrder = (install: () => unknown, local = false) => {
         const turn = isolated && !local && this.scanTurns?.get(tree);
-        return turn ? new DeferredSyncReply(turn.then(install)) : install();
+        return turn ? record.execution.afterScanTurn(turn, controller.signal, install) : install();
       };
       const log = Object.freeze(Object.fromEntries(["log", "debug", "info", "warn", "error"].map((name) => [name, (...args: any[]) => (this.logger as any)[name](...args)])));
       native.effect(() => () => controller.abort(Error("插件已停用")));
@@ -880,7 +880,8 @@ export class Runtime {
           // keep the original rejection for the caller and the startup wait.
           void task.catch(() => {});
           if (record.status === "loading") record.pending.push(task);
-          return task;
+          // A child may be waiting for a dependency in an earlier tree.
+          return registerInOrder(() => task);
         },
       };
       const market = this.marketplace;

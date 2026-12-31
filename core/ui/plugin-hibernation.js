@@ -259,7 +259,7 @@ function openSettings(app, button, data) {
         payload.idleSeconds = unit === "seconds" ? idleValue : null;
         payload.idleSecondsByPlugin = idleSecondsByPlugin;
       }
-      const saved = await api(endpoint, payload);
+      const saved = await app.savePluginSettings(endpoint, payload);
       if (currentButton(app) === button) showSnapshot(app, button, saved);
       else if (currentButton(app)) void bindPluginHibernation(app);
       app.toast("插件休眠设置已保存");

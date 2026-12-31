@@ -129,7 +129,7 @@ async function openDialog(app, button) {
       // 单插件保存时由服务端在同一次请求里完成重载：重载跟着这次保存的先后顺序走，
       // 迟到的成功回执不会再对更新的进程触发一次重载。
       const patch = plugin ? { overrides: { [plugin.id]: value }, reload: willReload(data, plugin) } : { callTimeoutMs: value };
-      const saved = await api("/api/plugin-runtime", { revision, ...patch });
+      const saved = await app.savePluginSettings("/api/plugin-runtime", { revision, ...patch });
       revision = saved.revision;
       persisted = true;
       input.defaultValue = input.value;
@@ -357,7 +357,7 @@ async function openScanDialog(app, button) {
     input.disabled = saveBtn.disabled = true;
     say("正在保存…");
     try {
-      const saved = await api("/api/plugin-runtime", { revision, scanConcurrency: value });
+      const saved = await app.savePluginSettings("/api/plugin-runtime", { revision, scanConcurrency: value });
       revision = saved.revision ?? revision;
       input.value = input.defaultValue = String(saved.scanConcurrency ?? value);
       say(`已保存：加载并发 ${saved.scanConcurrency ?? value}；下次启动宿主时生效。`);

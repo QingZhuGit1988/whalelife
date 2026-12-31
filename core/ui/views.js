@@ -240,7 +240,7 @@ export function renderBindings(app) {
     </div>
   </div><p id="bindings-error" class="form-error" role="alert"></p></form>${channelSetting}`;
 }
-// 只有本窗口的绑定或渠道显示开关可以沿用原草稿。其他保存可能修改了编辑对象本身。
+// 只接续本窗口已确认的绑定、渠道显示或插件运行设置。其他保存可能修改了编辑对象本身。
 export function syncBindingEditors(app, before, savedRevision) {
   const { config, modelDraft, modelSaving, page } = app.state;
   const confirmed = config.revision === savedRevision;

@@ -13,6 +13,7 @@ import { renderContextMeter } from "./context.js";
 import { renderStore, bindStore } from "./plugin-store.js";
 import { resetHostUpdateSession } from "./host-updates.js";
 import { togglePassword } from "./console-access.js";
+import { bindPluginHibernation } from "./plugin-hibernation.js";
 import { extensionPage, extensionNavigation, extensionActiveKey, extensionSignature, updateExtensionContent } from "./extensions.js";
 import {
   renderOverview,
@@ -1313,6 +1314,33 @@ class ConsoleApp {
         c.personas.map((p) => [p.id, p.model || null]),
       ),
     };
+  }
+  async savePluginSettings(path, input) {
+    const before = this.state.config;
+    const sameBase = before.revision === input.revision;
+    const saved = await api(path, input);
+    if (!saved.revision) return saved;
+    // 休眠按钮使用进页时的快照。其他运行设置保存后重读一次，不改已打开的表单。
+    if (path === "/api/plugin-runtime" && saved.revision !== input.revision && this.state.page === "plugins")
+      void bindPluginHibernation(this);
+    // 插件运行设置只改 plugin_runtime，和模型、人格共用整份配置的版本。
+    // 弹窗独立读取版本，不能把其他窗口已经改过的配置当成本窗口的修改。
+    const current = this.state.config;
+    if (sameBase && current === before && current.revision === input.revision) {
+      // 换对象，让保存前发出的 load() 不能再写回旧版。
+      this.state.config = { ...before, revision: saved.revision };
+    } else if (current.revision !== saved.revision) {
+      try {
+        const latest = await api("/api/model-config");
+        if (this.state.config === current) this.state.config = latest;
+      } catch {
+        this.toast("插件设置已保存，配置同步失败，请刷新核对，无需重复保存。", true);
+        return saved;
+      }
+    }
+    if (sameBase && this.state.config.revision === saved.revision)
+      syncBindingEditors(this, before, saved.revision);
+    return saved;
   }
   async saveConfig(next, { bindingsOnly = false } = {}) {
     const before = this.state.config;

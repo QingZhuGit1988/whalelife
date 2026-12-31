@@ -1362,6 +1362,7 @@ class ConsoleApp {
     );
   }
   dialog(title, body, submit, label = "保存", danger = false, backgroundError) {
+    this.dialogRevision = (this.dialogRevision ?? 0) + 1;
     if ($("dialog").open) this.closeDialog();
     this.dialogBusy = false;
     $("dialog-content").innerHTML =

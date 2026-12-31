@@ -1171,7 +1171,7 @@ export class Sessions {
           const known = progress && offeredNames.has(call.name);
           const step = progress && { type: "tool" as const, round: round + 1, stepId: `${round + 1}-${index + 1}`,
             name: known ? call.name : "[未注册工具]", ...(known && toolOrigin?.action && { label: toolOrigin.action }) };
-          let result;
+          let result, rejection: string | undefined;
           superseded ||= input?.hasPending() ?? false;
           const factWrite = FACT_WRITE_TOOLS.has(call.name);
           // Also guard calls already in this batch or returned despite the narrower tool list.
@@ -1189,13 +1189,20 @@ export class Sessions {
             await execution?.write("tool_skipped", { round: turn.round, ...(!turn.transient && { tool_call_id: call.id }),
               tool: turn.transient && !toolOrigin ? "[未注册工具]" : call.name, reason: result.reason });
           } else try {
-            if (allowed && (!offeredNames.has(call.name) || !allowed.has(call.name) || changedTool(call.name)))
+            if (allowed && (!offeredNames.has(call.name) || !allowed.has(call.name) || changedTool(call.name))) {
+              rejection = session.permission === "off" ? "permission_deny"
+                : route?.allowedTools !== undefined && !route.allowedTools.includes(call.name) ? "channel_scope"
+                : allowed.has(call.name) && changedTool(call.name) ? "tool_changed"
+                : route?.allowedTools !== undefined ? "tool_unavailable" : "task_scope";
               throw Error(route?.allowedTools !== undefined ? "工具不在本次渠道允许的范围内，或已被停用/重载"
                 : "工具不在本次隔离任务允许的范围内，或已被停用/重载");
+            }
             // A removed tool still follows the ordinary "missing tool" path,
             // including its failed tool/called event. Never hand off to a replacement.
-            if (changedTool(call.name) && tools.entries.has(call.name))
+            if (changedTool(call.name) && tools.entries.has(call.name)) {
+              rejection = "tool_changed";
               throw Error("工具注册已变更，本次未执行。请勿在本轮重试此工具。");
+            }
             if (route?.describeImages) executedToolIds.add(call.id);
             const toolSession = factWrite || call.name === "recall_memory"
               ? { ...session, [memoryTurn]: memorySnapshot } : session;
@@ -1222,7 +1229,8 @@ export class Sessions {
             result = { ok: false, result: turn.transient ? "临时调用参数或执行失败；原始错误不保存" : error.message };
             diagnostics?.event("tool.end", { tool_call_id: call.id, name: call.name, arguments: call.arguments,
               status: "rejected", error });
-            await execution?.write("tool_rejected", { round: turn.round,
+            await execution?.write("tool_rejected", { round: turn.round, failure: rejection ?? "tool_rejected",
+              plugin: toolOrigin?.plugin ?? (!turn.transient ? tools.entries?.get(call.name)?.origin?.plugin : undefined),
               tool: turn.transient && !toolOrigin ? "[未注册工具]" : call.name, error: result.result,
               ...(turn.transient ? {} : { arguments: call.arguments }) });
           }

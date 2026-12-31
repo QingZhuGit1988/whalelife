@@ -603,6 +603,7 @@ class ConsoleApp {
     }
     this.sessionFollowPaused = false;
     if (this.state.session !== id) {
+      this.closeHistory?.();
       // 回填或取回的文字也属于原会话。手动切换和跟随其他窗口共用这条路径。
       const drafts = this.chatDrafts ||= new Map();
       if (this.state.session && this.state.chatDraft) drafts.set(this.state.session, this.state.chatDraft);
@@ -1619,6 +1620,8 @@ class ConsoleApp {
     if ($("password").type === "text") togglePassword($("password"), $("login-password-eye"), "访问密码");
     this.closePinMenu();
     this.hideStore();
+    this.closeHistory?.();
+    delete this.state.memorySearchDraft;
     this.generation++;
     this.chatWS?.close();
     this.logWS?.close();

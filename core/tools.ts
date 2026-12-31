@@ -148,7 +148,7 @@ export class Tools {
       kind: "direct_tool", tool: storedName, origin: tool?.origin,
     }) : undefined);
     const call = createHash("sha256").update(String(callId)).digest("hex").slice(0, 24);
-    let verdict: string | undefined;
+    let verdict: string | undefined, diagnosis: string | undefined;
     let argumentsDigest: string | undefined;
     try { argumentsDigest = createHash("sha256").update(JSON.stringify(args) ?? "undefined").digest("hex"); } catch { /* Diagnostic hashing must not change tool semantics. */ }
     await execution?.write("tool_start", { round: turn.round, call, tool: storedName, origin: tool?.origin,
@@ -165,8 +165,8 @@ export class Tools {
         elapsed_ms: Date.now() - started, transient: turn.transient, permission: verdict,
         // Archive reads never copy another archive into this one. Transient contracts still exclude raw content.
         result: tool?.archiveRead ? "按需读取，内容不重复存档" : stored.result,
-        ...(!ok ? { error: result, failure: session.signal?.aborted || tool?.signal.aborted ? "cancelled"
-          : !tool ? "tool_unavailable" : verdict && verdict !== "allow" ? "permission_" + verdict : "tool_failed" } : {}),
+        ...(!ok ? { plugin: tool?.origin?.plugin, diagnosis, failure: session.signal?.aborted || tool?.signal.aborted ? "cancelled"
+          : !tool ? "tool_unavailable" : verdict && verdict !== "allow" ? "permission_" + verdict : "tool_failed", error: result } : {}),
         note: "ok仅表示工具执行状态，业务是否成功以实际回执为准",
       });
       if (!turn.execution) await execution?.end(ok ? "completed" : session.signal?.aborted || tool?.signal.aborted ? "cancelled" : "failed");
@@ -187,8 +187,10 @@ export class Tools {
       return returned;
     };
     try {
-      if (!withinScope)
+      if (!withinScope) {
+        diagnosis = channel?.channelPermission ? "channel_scope" : "task_scope";
         throw Error(channel?.channelPermission ? "工具不在本次渠道允许的范围内" : "工具不在本次隔离任务允许的范围内");
+      }
       if (!tool) throw Error("工具不存在");
       const signal = AbortSignal.any([tool.signal, ...(session.signal ? [session.signal] : [])]);
       signal.throwIfAborted();
@@ -237,6 +239,15 @@ export class Tools {
     } catch (error: any) {
       if (echoesPrivateChannelImage(error?.message ?? error)) error = Error("工具处理渠道图片失败，原始错误不保存");
       this.diagnostics?.event("tool.error", { tool_call_id: callId, name, error });
+      // Keep transient messages private. Only the category reaches the archive.
+      if (!diagnosis && tool) {
+        try {
+          if (error instanceof Error && (error.name === "TimeoutError" || (error as NodeJS.ErrnoException).code === "ETIMEDOUT" ||
+              error.message === "插件调用超时，已切割该插件" || error.message === "插件接口等待超时"))
+            diagnosis = "timeout";
+          else if (tool.signal.aborted && !session.signal?.aborted) diagnosis = "tool_stopped";
+        } catch { /* A plugin error may have throwing accessors. Diagnostics must not affect the result. */ }
+      }
       const message = error instanceof ToolContentError ? error.message : turn.transient ? "临时工具调用失败，未保存原始错误；外部动作结果请通过插件回执核对，不要自动重试。" : error?.message ?? String(error);
       this.logger.error("工具调用失败", { name: storedName, error: turn.transient ? message : error });
       return report(false, message);

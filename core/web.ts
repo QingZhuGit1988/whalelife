@@ -13,6 +13,8 @@ import { WebSocketServer, WebSocket } from "ws";
 import { Channels, type ChannelDeliveryRef } from "./channels.ts";
 import { TurnInput } from "./turn-input.ts";
 import { conversationRows } from "./channel-history.ts";
+import { safeId } from "./memory.ts";
+import { MemoryAdminError } from "./memory-admin-rows.ts";
 import { toolContentSnapshot } from "./tool-content.ts";
 import { PluginWebRegistry } from "./plugin-web.ts";
 import { PersonaTransfers, TransferError } from "./persona-transfer.ts";
@@ -204,6 +206,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
     "personas.js",
     "persona-transfer.js",
     "memory.js",
+    "history.js",
     "context.js",
     "extensions.js",
     "avatar-image.js",
@@ -722,6 +725,56 @@ export async function startWeb(config: any, services: any, runtime: any) {
         finally { lastOfficial = undefined; }
       }
       const memoryUrl = new URL(req.url!, access.localUrl);
+      // Keep private search terms out of URLs and error logs. Reads are tied to this
+      // HTTP request only, never to the user's active turn or chat input.
+      if (req.method === "POST" && ["/api/memory/messages/search", "/api/memory/messages/context",
+        "/api/session/tool-failures"].includes(memoryUrl.pathname)) {
+        if (sessions.memoryMaintenance) return send(409, { error: "正在恢复记忆，请稍后再查看" });
+        const failures = memoryUrl.pathname === "/api/session/tool-failures";
+        const stop = new AbortController();
+        const abort = () => stop.abort();
+        const signal = AbortSignal.any([lifetime.signal, stop.signal]);
+        res.once("close", abort);
+        try {
+          const input = await body(req, 8192);
+          if (!input || Array.isArray(input) || typeof input !== "object")
+            return send(400, { error: "查询条件无效" });
+          let result;
+          if (failures) {
+            if (Object.keys(input).some(key => !["id", "before", "limit"].includes(key)))
+              return send(400, { error: "工具诊断查询条件无效" });
+            let id: string;
+            try { id = safeId(input.id); }
+            catch { return send(400, { error: "请选择有效的会话" }); }
+            const exists = async () => {
+              const meta = await memory.sessionMeta(id);
+              return meta && !meta.deleted;
+            };
+            if (!await exists()) return send(404, { error: "会话不存在或已删除" });
+            if (!services.executionArchive?.toolFailures)
+              return send(503, { error: "当前无法读取执行档案" });
+            result = await services.executionArchive.toolFailures(id, { before: input.before, limit: input.limit }, signal);
+            if (!await exists()) return send(404, { error: "会话不存在或已删除" });
+          } else {
+            result = memoryUrl.pathname.endsWith("/context")
+              ? await services.memoryAdmin.messageContext(input, signal)
+              : await services.memoryAdmin.searchMessages(input, signal);
+          }
+          if (signal.aborted || res.destroyed) return;
+          if (!authorized(req) || !access.allows(req)) return send(401, { error: "请重新登录" });
+          if (sessions.memoryMaintenance) return send(409, { error: "正在恢复记忆，请稍后再查看" });
+          return send(200, result);
+        } catch (error: any) {
+          if (signal.aborted || res.destroyed) return;
+          if (!failures && error instanceof MemoryAdminError && [400, 404, 409, 410, 413].includes(error.status))
+            return send(error.status, { error: error.message });
+          if (error?.status === 400 || error?.message === "请求过大" || error?.message === "请求 JSON 格式无效")
+            return send(400, { error: "查询条件无效，请检查后重试" });
+          return send(500, { error: failures ? "无法读取工具执行记录" : "无法读取会话消息" });
+        } finally {
+          res.off("close", abort);
+        }
+      }
       if (memoryUrl.pathname === "/api/session/list" && req.method === "GET") {
         const entries = await memory.listSessionMeta();
         return send(200, { items: Object.entries<any>(entries).filter(([, meta]) => !meta.deleted)

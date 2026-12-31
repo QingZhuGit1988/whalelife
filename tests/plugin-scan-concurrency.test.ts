@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { Runtime } from "../core/runtime.ts";
+import { boot, prepareHostTrial } from "../core/index.ts";
 import { Tools } from "../core/tools.ts";
 import { Logger } from "../core/logger.ts";
 import { ModelConfig } from "../core/model-config.ts";
@@ -29,10 +30,10 @@ async function fixture(t: TestContext, scanConcurrency: number) {
   const logger: any = { secrets: [], log() {}, debug() {}, info() {}, warn() {}, error() {} };
   const runtime = new Runtime(root, logger, { scanConcurrency });
   t.after(() => runtime.bus.stop());
-  async function plugin(id: string, body = "", depends: string[] = []) {
+  async function plugin(id: string, body = "", depends: string[] = [], optionalDepends: string[] = []) {
     const dir = join(root, "plugins", id);
     await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, "plugin.yaml"), JSON.stringify({ id, name: id, description: "fixture", version: "1.0.0", depends }));
+    await writeFile(join(dir, "plugin.yaml"), JSON.stringify({ id, name: id, description: "fixture", version: "1.0.0", depends, optionalDepends }));
     await writeFile(join(dir, "index.ts"), `export async function apply(ctx) { ${body} }`);
   }
   return { runtime, logger, plugin };
@@ -66,6 +67,73 @@ function barrier() {
   const ready = new Promise<void>(resolve => { release = resolve; });
   return { ready, release };
 }
+
+for (const fail of [false, true]) test(`同名服务按目录顺序发布，首个提供者${fail ? "失败" : "成功"}，不重跑初始化`, { timeout: 30000 }, async t => {
+  const { runtime, plugin } = await fixture(t, 4);
+  const first = barrier(), second = barrier(), optional = barrier();
+  const calls: string[] = [], started: string[] = [];
+  await runtime.builtin("probe", {
+    start(id: string) { started.push(id); },
+    async waitFirst() { await first.ready; },
+    async waitSecond() { first.release(); await second.ready; },
+    offered() { second.release(); },
+    note(value: string) { calls.push(value); if (value.startsWith("optional:")) optional.release(); },
+  });
+  await runtime.bus.start();
+  // Invert registration order for two healthy providers. In the failure case,
+  // make alpha fail only after beta has offered its own implementation.
+  await plugin("alpha", `
+    const probe = ctx.get("probe");
+    await probe.start("alpha");
+    ${fail ? "" : "await probe.waitSecond();"}
+    ctx.provide("source", { read: () => "alpha" });
+    ${fail ? 'await probe.waitSecond(); throw Error("failed after provide");' : ""}
+  `);
+  await plugin("beta", `
+    const probe = ctx.get("probe");
+    await probe.start("beta");
+    await probe.waitFirst();
+    ctx.provide("extra", {});
+    ctx.provide("source", { read: () => "beta" });
+    await probe.offered();
+  `);
+  await plugin("reader", 'await ctx.get("probe").note("required:" + await ctx.get("source").read());', ["source"]);
+  await plugin("watcher", `ctx.optional("source", async binding => {
+    if (binding) await ctx.get("probe").note("optional:" + await binding.service.read());
+  });`, [], ["source"]);
+  await runtime.scan();
+  const owner = fail ? "beta" : "alpha";
+  assert.equal(runtime.services.get("source")?.owner, owner);
+  assert.equal(runtime.services.has("extra"), fail);
+  assert.deepEqual(started.sort(), ["alpha", "beta"]);
+  await optional.ready;
+  assert.deepEqual(calls.sort(), ["optional:" + owner, "required:" + owner]);
+});
+
+test("异常手填并发不阻断预检和冷启动，不修改原配置或其他超时设置", async () => {
+  const root = await temporaryDirectory("whale-scan-invalid-");
+  const file = join(root, "config/config.json");
+  await mkdir(join(root, "config"));
+  const config = {
+    web: { host: "127.0.0.1", port: 0, password: "test-password" }, log: { level: "error" },
+    providers: [{ id: "mock", base_url: "http://127.0.0.1:1", api_key: "", model: "unused" }],
+    personas: { whale: { name: "测试", provider: "mock", file: "memory/personas/whale.md", permission: "off" } },
+    channels: { web: { persona: "whale", permission: "off" } }, memory: { root: "memory", diary_enabled: false },
+  };
+  for (const scanConcurrency of [24, "4", false, null]) {
+    const plugin_runtime = { scanConcurrency, callTimeoutMs: 45000 };
+    await writeFile(file, JSON.stringify({ ...config, plugin_runtime }));
+    for (const start of [prepareHostTrial, boot]) {
+      const app = await start(root);
+      try {
+        assert.equal(app.runtime.scanConcurrency, 1);
+        assert.equal(app.web.server.listening, true);
+        assert.equal(app.modelConfig.pluginRuntimeSettings().callTimeoutMs, 45000);
+      } finally { await app.close(); }
+      assert.deepEqual(JSON.parse(await readFile(file, "utf8")).plugin_runtime, plugin_runtime);
+    }
+  }
+});
 
 test("空目录和多轮取件：同一轮使用固定上限，每个目录只处理一次", async t => {
   const { runtime, plugin } = await fixture(t, 3);
@@ -142,6 +210,45 @@ for (const fail of [true, false]) test(`提供者注册后启动${fail ? "失败
   assert.equal(runtime.records.get("provider").status, fail ? "failed" : "active");
   assert.deepEqual(statuses, fail ? ["blocked"] : ["blocked", "active"]);
   assert.deepEqual(hits, fail ? [] : ["consumer"]);
+});
+
+test("加载并发、超时和休眠共用弹窗时，迟到的 GET 不能覆盖新草稿", async t => {
+  const ui = await import(new URL("../core/ui/plugin-timeouts.js", import.meta.url).href);
+  const sleep = await import(new URL("../core/ui/plugin-hibernation.js", import.meta.url).href);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "document", previous);
+    else Reflect.deleteProperty(globalThis, "document");
+  });
+  Object.defineProperty(globalThis, "document", { configurable: true, value: { getElementById: () => null } });
+  let delay: ReturnType<typeof barrier> | undefined;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    assert.equal(init.method, undefined);
+    const pending = delay;
+    delay = undefined;
+    if (pending) await pending.ready;
+    return Response.json({ plugins: [], idleMinutes: 5, alwaysOn: [], idleMinutesByPlugin: {},
+      callTimeoutMs: 600000, activeGlobalMs: 600000, bounds: { min: 50, max: 3600000 } });
+  });
+  for (const [first, second] of [["scan-concurrency", "timeouts"], ["timeouts", "scan-concurrency"], ["scan-concurrency", "hibernation"]]) {
+    const buttons: Record<string, any> = {};
+    const opens: string[] = [];
+    const app = {
+      content: { querySelector: (id: string) => buttons[id] ??= {}, querySelectorAll: () => [] },
+      state: { status: { plugins: [] } },
+      dialog(title: string) { opens.push(title); },
+    };
+    ui.bindPluginTimeouts(app);
+    ui.bindScanConcurrency(app);
+    await sleep.bindPluginHibernation(app);
+    const gate = delay = barrier();
+    const waiting = buttons["#plugin-" + first + "-open"].onclick();
+    await buttons["#plugin-" + second + "-open"].onclick();
+    assert.equal(opens.length, 1);
+    gate.release();
+    await waiting;
+    assert.equal(opens.length, 1);
+  }
 });
 
 test("加载并发 API：等待管理读锁后读同一版配置，兼容旧页面和默认值清理", async t => {

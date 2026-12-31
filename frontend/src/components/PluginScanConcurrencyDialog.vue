@@ -101,8 +101,7 @@ async function save() {
         <p v-if="loading" class="py-6 text-center text-xs text-muted-foreground">正在读取插件运行设置…</p>
         <template v-else-if="data">
           <p class="mb-3 text-xs leading-relaxed text-muted-foreground">
-            启动宿主时同时加载的插件目录数。默认 1（逐个加载）；调大可缩短启动时间，但会同时起多个插件进程，内存峰值更高。推荐
-            4–6（一般够用，也不会一次起太多进程）。允许 {{ bounds().min }}–{{ bounds().max }}。
+            启动时同时加载的插件目录数，默认 1（逐个加载）。可先试 2 或 4，再根据启动耗时、CPU 和内存占用调整。允许 {{ bounds().min }}–{{ bounds().max }}。
           </p>
           <label class="mb-2 flex flex-col gap-1">
             <span class="text-xs font-medium">加载并发</span>

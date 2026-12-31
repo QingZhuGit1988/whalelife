@@ -5,6 +5,26 @@
 import { api, escapeHTML as e, extensionPlugins } from "./api.js";
 import { icon } from "./icons.js";
 
+// These settings share a single dialog. Only the latest opening can replace it.
+const pendingOpens = new WeakMap();
+export function cancelPluginSettingsOpen(app) {
+  pendingOpens.delete(app);
+}
+
+async function readForOpen(app, button) {
+  const request = {};
+  pendingOpens.set(app, request);
+  const current = () => pendingOpens.get(app) === request && button.isConnected !== false;
+  try {
+    const data = await api("/api/plugin-runtime");
+    if (current()) return data;
+  } catch (error) {
+    if (current()) app.toast(error.message, true);
+  } finally {
+    if (pendingOpens.get(app) === request) pendingOpens.delete(app);
+  }
+}
+
 export function pluginTimeoutsButton() {
   return `<button type="button" class="btn small" id="plugin-timeouts-open" title="高级设置：插件调用时长（超时会切割该插件）">${icon("bolt")}调用超时（高级）</button>`;
 }
@@ -54,14 +74,9 @@ function dialogBody(data, plugins) {
   </div>`;
 }
 
-async function openDialog(app) {
-  let data;
-  try {
-    data = await api("/api/plugin-runtime");
-  } catch (error) {
-    app.toast(error.message, true);
-    return;
-  }
+async function openDialog(app, button) {
+  let data = await readForOpen(app, button);
+  if (!data) return;
   const plugins = extensionPlugins(app.state.status || { plugins: [] })
     .slice()
     .sort((a, b) => String(a.id).localeCompare(String(b.id)));
@@ -178,7 +193,7 @@ export function bindPluginTimeouts(app) {
   if (open) open.onclick = async () => {
     if (open.disabled) return;
     open.disabled = true;
-    try { await openDialog(app); } finally { open.disabled = false; }
+    try { await openDialog(app, open); } finally { open.disabled = false; }
   };
 }
 
@@ -308,17 +323,12 @@ export function scanConcurrencyButton() {
   return `<button type="button" class="btn small" id="plugin-scan-concurrency-open" title="高级设置：启动时加载插件的并发数（默认 1，串行）">${icon("grid")}加载并发（高级）</button>`;
 }
 
-async function openScanDialog(app) {
-  let data;
-  try {
-    data = await api("/api/plugin-runtime");
-  } catch (error) {
-    app.toast(error.message, true);
-    return;
-  }
+async function openScanDialog(app, button) {
+  const data = await readForOpen(app, button);
+  if (!data) return;
   const bounds = data.scanConcurrencyBounds ?? { min: 1, max: 16 };
   const body = `<div class="plugin-scan-concurrency">
-    <p class="hint">启动宿主时同时加载的插件目录数。默认 1（逐个加载）；调大可缩短启动时间，但会同时起多个插件进程，内存峰值更高。推荐 4–6（一般够用，也不会一次起太多进程）。允许 ${e(bounds.min)}–${e(bounds.max)}。</p>
+    <p class="hint">启动时同时加载的插件目录数，默认 1（逐个加载）。可先试 2 或 4，再根据启动耗时、CPU 和内存占用调整。允许 ${e(bounds.min)}–${e(bounds.max)}。</p>
     <label class="form-field"><span>加载并发</span>
       <input id="plugin-scan-concurrency-value" type="number" min="${e(bounds.min)}" max="${e(bounds.max)}" step="1" value="${e(data.scanConcurrency ?? 1)}" title="启动时同时加载的插件目录数"></label>
     <div class="plugin-timeout-row"><button type="button" class="btn small primary" id="plugin-scan-concurrency-save">保存</button>
@@ -364,6 +374,6 @@ export function bindScanConcurrency(app) {
   if (open) open.onclick = async () => {
     if (open.disabled) return;
     open.disabled = true;
-    try { await openScanDialog(app); } finally { open.disabled = false; }
+    try { await openScanDialog(app, open); } finally { open.disabled = false; }
   };
 }

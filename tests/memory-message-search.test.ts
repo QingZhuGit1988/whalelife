@@ -83,6 +83,91 @@ test("duplicate legacy messages locate distinct original positions with unfilter
   await assert.rejects(admin.messageContext({ id: "a", anchor: newer.anchor }), status(409));
 });
 
+function edge(row: { anchor: string; ts: string }, direction: "older" | "newer" = "older") {
+  return { anchor: row.anchor, ts: row.ts, direction };
+}
+
+test("message paging continues on both sides of the last hit when matches move or disappear", async () => {
+  const { seed, admin } = await fixture();
+  const dated = (n: number) => plain("消息" + n, { ts: new Date(Date.UTC(2026, 11, 30, 12, 0, n)).toISOString() });
+  const query = { query: "消息", limit: 20 };
+  await seed("a", Array.from({ length: 39 }, (_, i) => dated(i + 1)));
+  await seed("b", [dated(40)]);
+  const first = await admin.searchMessages(query);
+  const pageBoundary = edge(first.items.at(-1)!);
+  assert.equal(first.items.at(-1)?.text, "消息21");
+  const older = () => admin.searchMessages({ ...query, pageBoundary });
+  const second = await older();
+  assert.deepEqual(second.items.map(x => x.text), Array.from({ length: 20 }, (_, i) => "消息" + (20 - i)));
+  await seed("c", [dated(41)]);
+  const added = await older();
+  assert.equal(added.offset, 21);
+  assert.deepEqual(added.items, second.items);
+  const back = await admin.searchMessages({ ...query, pageBoundary: edge(added.items[0], "newer") });
+  assert.equal(back.offset, 1);
+  assert.deepEqual(back.items, first.items);
+  const latest = await admin.searchMessages({ ...query, pageBoundary: edge(back.items[0], "newer") });
+  assert.deepEqual(latest.items.map(x => x.text), ["消息41"]);
+  await admin.deleteSession({ id: "c" });
+  await admin.deleteSession({ id: "b" });
+  const removed = await older();
+  assert.equal(removed.offset, 19);
+  assert.deepEqual(removed.items, second.items);
+  const shorter = await admin.searchMessages({ ...query, pageBoundary: edge(removed.items[0], "newer") });
+  assert.equal(shorter.offset, 0);
+  assert.deepEqual(shorter.items, first.items.slice(1));
+});
+
+test("boundaries handle undated or identical timestamps across sessions and recheck matching visibility", async () => {
+  const { seed, admin } = await fixture();
+  const ts = "2026-12-31T06:00:00.000Z";
+  const query = { query: "重复", limit: 2 };
+  await seed("a", [plain("重复"), plain("重复", { ts })], "legacy.jsonl");
+  await seed("b", [plain("重复"), plain("重复", { ts }), plain("重复", { ts })]);
+  const original = (await admin.searchMessages({ ...query, limit: 10 })).items;
+  const pivot = edge(original[1]);
+  await seed("c", [plain("重复", { ts })]);
+  const next = await admin.searchMessages({ ...query, pageBoundary: pivot });
+  assert.deepEqual(next.items, original.slice(2, 4));
+  const last = await admin.searchMessages({ ...query, pageBoundary: edge(next.items[1]) });
+  assert.deepEqual(last.items, original.slice(4));
+  const back = await admin.searchMessages({ ...query, pageBoundary: edge(last.items[0], "newer") });
+  assert.deepEqual(back.items, next.items);
+  for (const patch of [{ anchor: "../" }, { ts: "tomorrow" }, { direction: "both" }])
+    await assert.rejects(admin.searchMessages({ ...query, pageBoundary: { ...pivot, ...patch } }), status(400));
+  await assert.rejects(admin.searchMessages({ ...query, pageBoundary: pivot, offset: 2 }), status(400));
+  for (const input of [{ id: "a" }, { query: "其他" }, { from: "2027-01-01" }, { pageBoundary: { ...pivot, ts: "" } }])
+    await assert.rejects(admin.searchMessages({ ...query, pageBoundary: pivot, ...input }), status(409));
+  await admin.deleteSession({ id: "b" });
+  await assert.rejects(admin.searchMessages({ ...query, pageBoundary: pivot }), status(409));
+});
+
+test("plugin dialogue crosses files and tool records without treating an unpaired technical reply as chat", async () => {
+  const { seed, admin } = await fixture();
+  const plugin = (text: string, role = "user", owner = "game/notes") => ({
+    type: "message", text, session: "room", id: "record-" + text, role, peer: "room", account: owner, channel: "plugin",
+    origin: { plugin: owner, action: role === "user" ? "接收消息" : "生成回复" },
+  });
+  await seed("room", [plugin("私有早期回复", "assistant"), plugin("普通插件消息")], "2026-04.jsonl");
+  await seed("room", [
+    { type: "tool", text: "私有参数" },
+    plugin("普通插件回复", "assistant"),
+    plugin("私有未配对回复", "assistant"),
+    { ...plugin("私有来源不一致"), account: "other" },
+    { ...plugin("私有其他会话"), peer: "other" },
+    { ...plugin("私有临时输入"), transient: true },
+    plugin("私有临时回复", "assistant"),
+    plain("聊天消息"),
+  ]);
+  const q = (query: string) => admin.searchMessages({ query });
+  assert.equal((await q("私有")).total, 0);
+  const item = (await q("普通插件回复")).items[0];
+  assert.equal(item.sender, "助手");
+  const context = await admin.messageContext({ id: "room", anchor: item.anchor });
+  assert.deepEqual(context.items.map(x => x.text), ["普通插件消息", "普通插件回复", "聊天消息"]);
+  assert.equal(context.items[0].sender, "插件 game/notes");
+});
+
 test("a real user quoting a transient message is still searchable, while the private reply stays hidden", async () => {
   const { seed, admin } = await fixture();
   await seed("quotes", [plain(TRANSIENT_REPLY), plain(TRANSIENT_REPLY, { role: "assistant", transient: true })]);
@@ -139,6 +224,29 @@ test("search and neighboring messages respect confirmed historical projections a
   const context = await admin.messageContext({ id: "one", anchor: question.anchor });
   assert.deepEqual(context.items.map(row => row.text), ["正常问题", preview.text]);
   assert.deepEqual(await readFile(file), initial);
+});
+
+test("a failed call followed by an old unmarked transient answer is not a searchable plugin turn", async () => {
+  const { seed, admin } = await fixture();
+  const route = { type: "message", channel: "plugin", account: "sample", peer: "room" };
+  const question = { ...route, origin: { plugin: "sample", action: "接收消息" }, session: "room",
+    role: "user", text: "旧问题", id: "failed" };
+  const header = { ...route, origin: { plugin: "sample", action: "生成回复" }, session: "room" };
+  await seed("room", [
+    question,
+    { ...header, role: "assistant", text: "内部回复", request_usage: null, id: "old" },
+    { ...question, id: "another" },
+    { id: "unknown", ...header, role: "assistant", text: "内部来源不明" },
+    { ...question, id: "paired" },
+    { ...header, id: "bad-link", role: "assistant", text: "内部错配", plugin_input_id: "failed" },
+    { ...question, id: "last" },
+    { ...header, id: "technical", role: "assistant", text: "内部临时", context_sample_excluded: true },
+    plain("定位点"),
+  ]);
+  assert.equal((await admin.searchMessages({ query: "内部" })).total, 0);
+  const located = (await admin.searchMessages({ query: "定位点" })).items[0];
+  const context = await admin.messageContext({ id: "room", anchor: located.anchor });
+  assert.deepEqual(context.items.map(x => x.text), ["旧问题", "旧问题", "旧问题", "旧问题", "定位点"]);
 });
 
 test("large matching pages, legacy paths, damaged lines, deleted sessions and hard links", async () => {

@@ -101,6 +101,15 @@ test("history paging, local dates and exact context stay in the requested conver
   assert.equal(hit.persona, "甲");
   assert.ok(hit.anchor && older.items[0].anchor && hit.anchor !== older.items[0].anchor);
   await message("room", "新增消息", { ts: "2026-04-30T18:02:00.000Z" });
+  // Newly appended matching rows cannot shift the next page or revive a stale anchor.
+  const pageBoundary = { anchor: hit.anchor, ts: hit.ts, direction: "older" };
+  await message("room", "春雨", { ts: "2026-04-30T18:03:00.000Z" });
+  const continued = await read(search, { ...filter, pageBoundary });
+  assert.deepEqual(continued.items, older.items);
+  assert.equal(continued.offset, 2);
+  const conflict = await post(search, { ...filter, id: "other", pageBoundary });
+  assert.equal(conflict.status, 409);
+  assert.doesNotMatch(await conflict.text(), /PRIVATE_OTHER|春雨/);
   const around = await read(context, { id: "room", anchor: hit.anchor });
   const index = around.items.findIndex((item: any) => item.anchor === hit.anchor);
   assert.ok(index > 0);
@@ -110,7 +119,7 @@ test("history paging, local dates and exact context stay in the requested conver
   const wrong = await post(context, { id: "other", anchor: hit.anchor });
   assert.equal(wrong.status, 409);
   assert.doesNotMatch(await wrong.text(), /PRIVATE_OTHER/);
-  assert.equal((await read(search, { query: "春雨" })).total, 4);
+  assert.equal((await read(search, { query: "春雨" })).total, 5);
   const snapshot = await app.memory.readSession("other");
   await read("/api/memory/session/delete", { id: "room" });
   assert.equal((await read(search, { query: "春雨" })).total, 1);

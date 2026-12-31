@@ -158,14 +158,19 @@ export function openHistory(app, { id = app.state.session, query = "", diagnosti
     const { total, offset, items, limit, maxOffset = Infinity } = hits;
     const pages = Math.min(Math.ceil(total / limit), Math.floor(maxOffset / limit) + 1);
     info.textContent = total ? `共 ${total} 条匹配消息，按时间从新到旧排列` : "没有匹配的消息，试试调整关键词或日期。";
-    if (total > pages * limit) info.textContent += "。仅可浏览前 " + pages * limit + " 条，请缩小日期范围。";
+    const end = offset + items.length;
+    if (end < total && end > maxOffset) info.textContent += "。已到翻页上限，请缩小日期范围。";
+    else if (total > pages * limit) info.textContent += "。仅可浏览前 " + pages * limit + " 条，请缩小日期范围。";
     list.innerHTML = items.map((row, i) => renderHistoryRow(row, i, keyword.value.trim())).join("");
     list.scrollTop = scroll;
-    nav.innerHTML = total > limit ? button("prev", "上一页", offset ? "" : "disabled") +
-      `<span>${Math.floor(offset / limit) + 1} / ${pages}</span>` +
-      button("next", "下一页", offset + limit < total && offset + limit <= maxOffset ? "" : "disabled") : "";
+    const position = offset % limit === 0 && (items.length === limit || end === total)
+      ? `${offset / limit + 1} / ${pages}`
+      : items.length === 1 ? `第 ${end} 条` : `第 ${offset + 1}–${end} 条`;
+    nav.innerHTML = (offset > 0 || end < total) ? button("prev", "上一页", offset ? "" : "disabled") +
+      `<span>${position}</span>` +
+      button("next", "下一页", end < total && end <= maxOffset ? "" : "disabled") : "";
   }
-  function search(offset = 0) {
+  function search(direction) {
     const query = keyword.value.trim();
     if (!query && !from.value && !to.value) {
       info.textContent = "请输入关键词或选择日期。";
@@ -177,9 +182,10 @@ export function openHistory(app, { id = app.state.session, query = "", diagnosti
       from.focus();
       return;
     }
+    const edge = direction === "older" ? hits.items.at(-1) : direction === "newer" ? hits.items[0] : null;
     return request("/api/memory/messages/search", {
       id: scope.value || undefined, query, from: from.value || undefined, to: to.value || undefined,
-      offset, limit: pageSize,
+      limit: pageSize, pageBoundary: edge ? { direction, anchor: edge.anchor, ts: edge.ts } : undefined,
     }, data => {
       hits = data;
       scroll = 0;
@@ -238,8 +244,8 @@ export function openHistory(app, { id = app.state.session, query = "", diagnosti
     switch (event.target.closest("[data-lookup]")?.dataset.lookup) {
       case "messages": if (diagnostics) mode(false); break;
       case "failures": if (!diagnostics) mode(true); break;
-      case "prev": void search(hits.offset - hits.limit); break;
-      case "next": void search(hits.offset + hits.limit); break;
+      case "prev": void search("newer"); break;
+      case "next": void search("older"); break;
       case "back":
         stop();
         list.removeAttribute("aria-busy");

@@ -1309,6 +1309,8 @@ export class Sessions {
         session: id,
         id: assistantId,
         role: "assistant",
+        // Link only a persisted plugin conversation. Transient calls have no stored input.
+        ...(channelId === "plugin" && !transient ? { plugin_input_id: userEventId } : {}),
         // User-facing conversation is primary history. Technical plugin runs retain their opt-in privacy.
         text: transient && turn.transient ? TRANSIENT_REPLY : final,
         ...(originalProtocolReply === undefined ? {} : { tool_protocol_original: originalProtocolReply }),

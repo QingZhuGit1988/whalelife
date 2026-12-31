@@ -4,6 +4,7 @@
  */
 import { api, escapeHTML as e, extensionPlugins } from "./api.js";
 import { icon } from "./icons.js";
+import { cancelPluginSettingsOpen } from "./plugin-timeouts.js";
 
 const endpoint = "/api/plugin-hibernation";
 const currentButton = app => app.content.querySelector?.("#plugin-hibernation-open");
@@ -201,6 +202,7 @@ function settingsBody(data, names) {
 }
 
 function openSettings(app, button, data) {
+  cancelPluginSettingsOpen(app);
   const names = new Map(extensionPlugins(app.state.status).map(p => [p.id, p.name]));
   const editable = new Set(data.plugins.filter(p => p.eligible).map(p => p.id));
   const optionsRoot = () => app.content.ownerDocument?.getElementById?.("plugin-hibernation-options");

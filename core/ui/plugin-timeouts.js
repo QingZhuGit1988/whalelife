@@ -324,8 +324,10 @@ export function scanConcurrencyButton() {
 }
 
 async function openScanDialog(app, button) {
+  // Other dialogs, including marketplace permissions, share the same form.
+  const revisionAtClick = app.dialogRevision;
   const data = await readForOpen(app, button);
-  if (!data) return;
+  if (!data || app.dialogRevision !== revisionAtClick) return;
   const bounds = data.scanConcurrencyBounds ?? { min: 1, max: 16 };
   const body = `<div class="plugin-scan-concurrency">
     <p class="hint">启动时同时加载的插件目录数，默认 1（逐个加载）。可先试 2 或 4，再根据启动耗时、CPU 和内存占用调整。允许 ${e(bounds.min)}–${e(bounds.max)}。</p>

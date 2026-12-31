@@ -83,7 +83,7 @@ export class Runtime {
   readonly packageRecoveryBlocks = new Map<string, string>();
   events: PluginEvents;
   private actions: Promise<unknown> = Promise.resolve();
-  // Parallel apply() may finish out of order. Publish services in directory order.
+  // Parallel apply() may finish out of order. Order global registrations by top-level directory.
   private scanTurns?: Map<string, Promise<void>>;
   private readonly loadingPaths = new Map<string, Promise<any>>();
   private readonly configWrites = new Map<string, ConfigWrites>();
@@ -284,6 +284,7 @@ export class Runtime {
               let release!: () => void;
               const done = new Promise<void>(resolve => { release = resolve; });
               turns.set(dir.name, preceding);
+              void preceding.then(() => { turns.delete(dir.name); });
               preceding = Promise.all([preceding, done]).then(() => {});
               try {
                 await this.scanDirectory(dir.name, join(root, dir.name));
@@ -471,10 +472,10 @@ export class Runtime {
       manifest = parse(await readFile(join(dir, "plugin.yaml"), "utf8"));
       this.validateManifest(manifest, dir, id);
       const enabled = this.pluginState.enabled(id);
-      // A dependent provider must see the same predecessors as in a serial
-      // scan. Otherwise it might lose its place merely because they are slow.
-      if (enabled && !parent && this.scanTurns && manifest.depends?.some((name: string) =>
-        this.lookup({}, name) === undefined)) await this.scanTurns.get(id);
+      // ctx.plugin() exposes the child's initial status to its parent. Wait for
+      // earlier trees only, never the parent itself or a later provider.
+      if (enabled && this.scanTurns && manifest.depends?.some((name: string) =>
+        this.lookup({ parent }, name) === undefined)) await this.scanTurns.get(parts[0]);
       const missing = (manifest.depends ?? []).filter((name: string) => this.lookup({ parent }, name) === undefined);
       const blocked = parts.length > 1 && (parent?.controller?.signal.aborted || !["active", "loading"].includes(parent?.status))
         ? "父插件未启用：" + parts.slice(0, -1).join("/")
@@ -517,7 +518,7 @@ export class Runtime {
   ) {
     if (this.closing) throw Error("核心正在关闭");
     if (this.records.get(id)?.status === "active") return this.records.get(id);
-    let turn = !parent && isolated ? this.scanTurns?.get(id) : undefined;
+    const tree = id.split("/")[0];
     const { callTimeouts, ...options } = this.processOptions;
     const callTimeoutMs = Object.hasOwn(callTimeouts, id) ? callTimeouts[id] : options.callTimeoutMs;
     const record: any = {
@@ -548,6 +549,13 @@ export class Runtime {
       record.controller = controller;
       controller.signal.addEventListener("abort", () => this.optionalServices.refresh(), { once: true });
       const alive = () => controller.signal.throwIfAborted();
+      // Keep the worker's synchronous API: conflicts must throw at the call
+      // site, before the plugin acts on success or chooses a fallback. Only
+      // this worker waits, until earlier trees have finished or cleaned up.
+      const registerInOrder = (install: () => unknown, local = false) => {
+        const turn = isolated && !local && this.scanTurns?.get(tree);
+        return turn ? new DeferredSyncReply(turn.then(install)) : install();
+      };
       const log = Object.freeze(Object.fromEntries(["log", "debug", "info", "warn", "error"].map((name) => [name, (...args: any[]) => (this.logger as any)[name](...args)])));
       native.effect(() => () => controller.abort(Error("插件已停用")));
       let pluginMemory: any;
@@ -611,14 +619,14 @@ export class Runtime {
               return sleep ? sleep.api(path, handler, install) : install(handler);
             },
           };
-          const register = (mode: string) => (tool: any) => {
+          const register = (mode: string) => (tool: any) => registerInOrder(() => {
             alive();
             const install = (input: any) => {
               const dispose = value[mode]({ ...input, owner: id, hostBuiltin: false }, controller.signal);
               return native.effect(() => dispose);
             };
             return sleep ? sleep.tool(mode, tool, install) : install(tool);
-          };
+          });
           if (name === "tools") facade = {
             register: register("register"),
             registerTransient: register("registerTransient"),
@@ -797,14 +805,14 @@ export class Runtime {
         apiVersion: PLUGIN_API_VERSION,
         signal: controller.signal,
         config,
-        provide: (name: string, value: any) => {
+        provide: (name: string, value: any) => registerInOrder(() => {
           alive();
           pin("提供服务");
-          if (record.local.has(name) || (!parent && !turn && this.services.has(name)))
+          if (record.local.has(name) || (!parent && this.services.has(name)))
             throw Error("服务重名：" + name);
           record.local.set(name, value);
           record.provided.add(name);
-          if (!parent && !turn) this.services.set(name, { value, owner: id });
+          if (!parent) this.services.set(name, { value, owner: id });
           native.effect(() => () => {
             record.local.delete(name);
             if (!parent && this.services.get(name)?.owner === id)
@@ -812,7 +820,7 @@ export class Runtime {
             this.optionalServices.refresh();
           });
           this.optionalServices.refresh();
-        },
+        }, !!parent),
         effect: (fn: any) => { alive(); return native.effect(fn); },
         on: (event: string, fn: any) => {
           alive();
@@ -1018,16 +1026,6 @@ export class Runtime {
           if (typeof apply !== "function") throw Error("插件缺少 apply");
           await apply(ctx);
         }
-        // Keep provisional services local to this tree. Check the entire set
-        // before publishing any of it; a duplicate fails only this provider.
-        if (turn && record.local.size) {
-          await turn;
-          alive();
-          for (const name of record.local.keys())
-            if (this.services.has(name)) throw Error("服务重名：" + name);
-          for (const [name, value] of record.local) this.services.set(name, { value, owner: id });
-        }
-        turn = undefined;
         alive();
         record.status = "active";
         this.optionalServices.refresh();

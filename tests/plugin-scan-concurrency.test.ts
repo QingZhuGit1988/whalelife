@@ -31,9 +31,9 @@ async function fixture(t: TestContext, scanConcurrency: number) {
   const runtime = new Runtime(root, logger, { scanConcurrency });
   t.after(() => runtime.bus.stop());
   async function plugin(id: string, body = "", depends: string[] = [], optionalDepends: string[] = []) {
-    const dir = join(root, "plugins", id);
+    const dir = join(root, "plugins", id.split("/").join("/sub/"));
     await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, "plugin.yaml"), JSON.stringify({ id, name: id, description: "fixture", version: "1.0.0", depends, optionalDepends }));
+    await writeFile(join(dir, "plugin.yaml"), JSON.stringify({ id: id.split("/").at(-1), name: id, description: "fixture", version: "1.0.0", depends, optionalDepends }));
     await writeFile(join(dir, "index.ts"), `export async function apply(ctx) { ${body} }`);
   }
   return { runtime, logger, plugin };
@@ -76,12 +76,12 @@ for (const fail of [false, true]) test(`同名服务按目录顺序发布，首�
     start(id: string) { started.push(id); },
     async waitFirst() { await first.ready; },
     async waitSecond() { first.release(); await second.ready; },
-    offered() { second.release(); },
+    attempting() { second.release(); },
     note(value: string) { calls.push(value); if (value.startsWith("optional:")) optional.release(); },
   });
   await runtime.bus.start();
-  // Invert registration order for two healthy providers. In the failure case,
-  // make alpha fail only after beta has offered its own implementation.
+  // Signal before the synchronous call. Waiting for beta to return from
+  // provide would make alpha depend on its own registration decision.
   await plugin("alpha", `
     const probe = ctx.get("probe");
     await probe.start("alpha");
@@ -93,9 +93,9 @@ for (const fail of [false, true]) test(`同名服务按目录顺序发布，首�
     const probe = ctx.get("probe");
     await probe.start("beta");
     await probe.waitFirst();
+    probe.attempting();
     ctx.provide("extra", {});
     ctx.provide("source", { read: () => "beta" });
-    await probe.offered();
   `);
   await plugin("reader", 'await ctx.get("probe").note("required:" + await ctx.get("source").read());', ["source"]);
   await plugin("watcher", `ctx.optional("source", async binding => {
@@ -108,6 +108,75 @@ for (const fail of [false, true]) test(`同名服务按目录顺序发布，首�
   assert.deepEqual(started.sort(), ["alpha", "beta"]);
   await optional.ready;
   assert.deepEqual(calls.sort(), ["optional:" + owner, "required:" + owner]);
+});
+
+test("并发扫描在注册处抛出重名错误，插件可捕获降级且不会写入成功标记", { timeout: 30000 }, async t => {
+  const { runtime, plugin, logger } = await fixture(t, 2);
+  const tools = new Tools(logger);
+  const ready = barrier();
+  await runtime.builtin("probe", { wait: () => ready.ready, start: ready.release });
+  await runtime.builtin("tools", tools);
+  await runtime.bus.start();
+  const tool = 'ctx.tools.register({ name: "source_search", description: "test", schema: {}, danger: "safe", run() {} });';
+  await plugin("alpha", 'await ctx.get("probe").wait(); ctx.provide("source", {}); ' + tool);
+  await plugin("beta", `
+    ctx.get("probe").start();
+    try {
+      ctx.provide("source", {});
+      await ctx.config.save("registered.json", { activated: true });
+    } catch (error) {
+      if (!error.message.includes("服务重名")) throw error;
+      ctx.provide("fallback", {});
+    }
+    try { ${tool} } catch (error) {
+      if (!error.message.includes("工具重名")) throw error;
+      ctx.provide("tool_fallback", {});
+    }
+  `);
+  await runtime.scan();
+  assert.equal(runtime.services.get("source")?.owner, "alpha");
+  assert.equal(tools.entries.get("source_search")?.owner, "alpha");
+  assert.equal(runtime.services.get("fallback")?.owner, "beta");
+  assert.equal(runtime.services.get("tool_fallback")?.owner, "beta");
+  await assert.rejects(readFile(join(runtime.root, "plugins/beta/data/registered.json")), { code: "ENOENT" });
+});
+
+for (const fail of [false, true]) test(`先注册工具再提供服务，前序插件${fail ? "失败后接管" : "优先"}`, { timeout: 30000 }, async t => {
+  const { runtime, plugin, logger } = await fixture(t, 2);
+  const tools = new Tools(logger);
+  const ready = barrier();
+  await runtime.builtin("tools", tools);
+  await runtime.builtin("probe", { wait: () => ready.ready, start: ready.release });
+  await runtime.bus.start();
+  const install = `
+    ctx.tools.register({ name: "source_search", description: "test", schema: {}, danger: "safe", run() {} });
+    ctx.provide("source", {});
+  `;
+  await plugin("alpha", 'await ctx.get("probe").wait();' + install + (fail ? 'throw Error("failed");' : ""));
+  await plugin("beta", 'ctx.get("probe").start();' + install);
+  await runtime.scan();
+  const owner = fail ? "beta" : "alpha";
+  assert.equal(tools.entries.get("source_search")?.owner, owner);
+  assert.equal(runtime.services.get("source")?.owner, owner);
+  assert.equal(runtime.records.get(owner)?.status, "active");
+});
+
+test("父插件首次等待子插件时可使用前序目录提供的依赖", { timeout: 30000 }, async t => {
+  const { runtime, plugin } = await fixture(t, 2);
+  const requested = barrier();
+  await runtime.builtin("probe", { wait: () => requested.ready });
+  await runtime.bus.start();
+  const load = runtime.loadPath.bind(runtime);
+  t.mock.method(runtime, "loadPath", (id: string) => {
+    if (id === "beta/child") requested.release();
+    return load(id);
+  });
+  await plugin("alpha", 'await ctx.get("probe").wait(); ctx.provide("gate", {});');
+  await plugin("beta", 'if ((await ctx.plugin({ id: "child" })).status === "active") ctx.provide("source", {});');
+  await plugin("beta/child", 'ctx.get("gate");', ["gate"]);
+  await runtime.scan();
+  assert.equal(runtime.records.get("beta/child")?.status, "active");
+  assert.equal(runtime.services.get("source")?.owner, "beta");
 });
 
 test("异常手填并发不阻断预检和冷启动，不修改原配置或其他超时设置", async () => {
@@ -184,10 +253,14 @@ test("扫描关闭时先等在途目录退出，再拒绝扫描并放行队列",
 
 for (const fail of [true, false]) test(`提供者注册后启动${fail ? "失败" : "成功"}，消费者只在服务就绪后启动`, { timeout: 30000 }, async t => {
   const { runtime, plugin } = await fixture(t, 2);
-  const published = barrier(), checked = barrier();
+  const checked = barrier();
+  const visible: boolean[] = [];
   const hits: string[] = [];
   await runtime.builtin("probe", {
-    async wait() { published.release(); await checked.ready; },
+    async wait() {
+      await checked.ready;
+      visible.push((runtime as any).lookup({}, "connection") !== undefined);
+    },
     note(id: string) { hits.push(id); },
   });
   await runtime.bus.start();
@@ -199,7 +272,7 @@ for (const fail of [true, false]) test(`提供者注册后启动${fail ? "失败
   const statuses: string[] = [];
   t.mock.method(runtime, "loadPath", async (id: string) => {
     if (id !== "consumer") return load(id);
-    await published.ready;
+    // consumer precedes provider and must finish its first attempt before provide returns.
     try {
       const record = await load(id);
       statuses.push(record.status);
@@ -208,11 +281,12 @@ for (const fail of [true, false]) test(`提供者注册后启动${fail ? "失败
   });
   await runtime.scan();
   assert.equal(runtime.records.get("provider").status, fail ? "failed" : "active");
+  assert.deepEqual(visible, [false]);
   assert.deepEqual(statuses, fail ? ["blocked"] : ["blocked", "active"]);
   assert.deepEqual(hits, fail ? [] : ["consumer"]);
 });
 
-test("加载并发、超时和休眠共用弹窗时，迟到的 GET 不能覆盖新草稿", async t => {
+test("加载并发、超时、休眠和商店权限共用弹窗时，迟到的 GET 不能覆盖新草稿", async t => {
   const ui = await import(new URL("../core/ui/plugin-timeouts.js", import.meta.url).href);
   const sleep = await import(new URL("../core/ui/plugin-hibernation.js", import.meta.url).href);
   const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
@@ -230,20 +304,22 @@ test("加载并发、超时和休眠共用弹窗时，迟到的 GET 不能覆盖
     return Response.json({ plugins: [], idleMinutes: 5, alwaysOn: [], idleMinutesByPlugin: {},
       callTimeoutMs: 600000, activeGlobalMs: 600000, bounds: { min: 50, max: 3600000 } });
   });
-  for (const [first, second] of [["scan-concurrency", "timeouts"], ["timeouts", "scan-concurrency"], ["scan-concurrency", "hibernation"]]) {
+  for (const [first, second] of [["scan-concurrency", "timeouts"], ["timeouts", "scan-concurrency"], ["scan-concurrency", "hibernation"], ["scan-concurrency", "marketplace"]]) {
     const buttons: Record<string, any> = {};
     const opens: string[] = [];
     const app = {
       content: { querySelector: (id: string) => buttons[id] ??= {}, querySelectorAll: () => [] },
       state: { status: { plugins: [] } },
-      dialog(title: string) { opens.push(title); },
+      dialogRevision: 0,
+      dialog(title: string) { this.dialogRevision++; opens.push(title); },
     };
     ui.bindPluginTimeouts(app);
     ui.bindScanConcurrency(app);
     await sleep.bindPluginHibernation(app);
     const gate = delay = barrier();
     const waiting = buttons["#plugin-" + first + "-open"].onclick();
-    await buttons["#plugin-" + second + "-open"].onclick();
+    if (second === "marketplace") app.dialog("AI 商店权限");
+    else await buttons["#plugin-" + second + "-open"].onclick();
     assert.equal(opens.length, 1);
     gate.release();
     await waiting;

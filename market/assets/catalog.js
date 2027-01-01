@@ -3410,7 +3410,7 @@ window.WHALELIFE_CATALOG = {
     {
       "id": "whalelife-console",
       "author": "BF-amazing-elder",
-      "name": "WL桌面控制台",
+      "name": "whalelife桌面启动器",
       "description": "Windows x64 桌面控制台，整合对话、模型、插件与记忆，默认随 WhaleLife 启动。原仓 v0.1.3 用户请先退出桌面端，再从网页商店更新。若旧版 WhaleLife 提示仓库不同，可先升级 WhaleLife 或卸载插件后重装，配置和数据保留。",
       "repository": "https://github.com/BF-amazing-elder/whalelife-console",
       "repositoryMigrations": [
@@ -3486,7 +3486,7 @@ window.WHALELIFE_CATALOG = {
           "dependencies": {}
         }
       ],
-      "icon": "assets/community-icons/4a1514c64ab724d1faacbd5110fe40cd8e97a550185066bea27bf831ca97753b.png"
+      "icon": "assets/community-icons/0cb9418b626d6760f60c42099645b095603eb0ac86bbab13a90ba39e5b066f5c.png"
     },
     {
       "id": "dafeiyu",

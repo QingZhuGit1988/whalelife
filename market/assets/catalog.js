@@ -630,7 +630,7 @@ window.WHALELIFE_CATALOG = {
           "dependencies": {}
         }
       ],
-      "icon": "assets/community-icons/2ba5235be49897bb0388402d7256128ae59cc85439d7d079b98440928ee825bb.png"
+      "icon": "assets/community-icons/37f0a3ce833c09ffa95510647a650b9ed83f245f0cda25c79706d25cb75cd006.png"
     },
     {
       "id": "surf/douyin",
@@ -1039,7 +1039,7 @@ window.WHALELIFE_CATALOG = {
           "sizeBytes": 217758
         }
       ],
-      "icon": "assets/community-icons/ce9c00a8750a790c39428fc3141d79afbb4da5796ab288d00ec1aa266b91937b.png"
+      "icon": "assets/community-icons/2d06e65fb6f5288c0944231c930e056f58d916de08986f113989da4c6f754312.png"
     },
     {
       "id": "ledger",
@@ -1115,7 +1115,7 @@ window.WHALELIFE_CATALOG = {
           "dependencies": {}
         }
       ],
-      "icon": "assets/community-icons/ce7e687810df0c35b0ad3f56cb9a145718e5758e209feac14a8d406421ad1d01.png"
+      "icon": "assets/community-icons/a4c9f32fdaf2dbb2e57007a673d1542904c732d51aa0faf9464406428aa887af.png"
     },
     {
       "id": "peek",
@@ -1222,7 +1222,7 @@ window.WHALELIFE_CATALOG = {
           ]
         }
       ],
-      "icon": "assets/community-icons/fad2750603b795d191b3a5dcdfd01b42f49f129b777aee8d18e385e9fccd28ac.png"
+      "icon": "assets/community-icons/b70e7e43733db8593437221388e5caa90cb9b00c954f346a436e4fb5eadc9ee0.png"
     },
     {
       "id": "search-engine",
@@ -1268,7 +1268,7 @@ window.WHALELIFE_CATALOG = {
           "dependencies": {}
         }
       ],
-      "icon": "assets/community-icons/814c5d80fa5d690d9bc38c16c9e88d7410741cde5e7895abec3164ec7e710300.png"
+      "icon": "assets/community-icons/55c3d5155530ffd70f350e647fb3dc0053a8772853fe9fdbfe7b7f002a31d986.png"
     },
     {
       "id": "voice-gsv",
@@ -1434,7 +1434,7 @@ window.WHALELIFE_CATALOG = {
           "dependencies": {}
         }
       ],
-      "icon": "assets/community-icons/6dc36ebfe8c54214047cf6dc4e2d7c99fee5961f78395025be57c192b55b24d2.png"
+      "icon": "assets/community-icons/7a47e5fa2ead0e42e5879b1376388f890f3ec44bcb7aa550e96a796e190065c2.png"
     },
     {
       "id": "ear",
@@ -1490,7 +1490,7 @@ window.WHALELIFE_CATALOG = {
           "dependencies": {}
         }
       ],
-      "icon": "assets/community-icons/ebef7b0ef164a777148083ba0e9364edd8c3ad6dff3d7792d745571a6ece1a9a.png"
+      "icon": "assets/community-icons/40d7ba513110d88b8842d91fe3a24c490b82c3f9ad7ede832195a923d238b8e5.png"
     },
     {
       "id": "games/three-old-cards",
@@ -2415,7 +2415,7 @@ window.WHALELIFE_CATALOG = {
           }
         }
       ],
-      "icon": "assets/community-icons/1aa793cdc4caf480febbbf7b49d8aeaaf8aaf0676d5a22face4e9b0e9900ee63.png"
+      "icon": "assets/community-icons/a3987d97f042a587ee5abcffe2f66c0cd45177590ea1a61daa5708ab4d88e13b.png"
     },
     {
       "id": "pond-letter",
@@ -2742,7 +2742,7 @@ window.WHALELIFE_CATALOG = {
           ]
         }
       ],
-      "icon": "assets/community-icons/54423ad06fa30492927f7eab01196b9e8d39fe2efbcd63a01a8cd651f7291c64.png",
+      "icon": "assets/community-icons/a5e0ea5dea96c53ba1493dcca95cec1a0c686c90720f244831a618066f9fd7ff.png",
       "split": {
         "version": "0.7.1",
         "description": "集中管理本机代理。随附 DSH 和 Marvis。升级时会为已有适配器补装对应独立包。",
@@ -3330,7 +3330,7 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "voice-gsv/hub",
-      "icon": "assets/community-icons/fe070bee89922b6d469410ef670ca5d333c093cc8cf8062c1f0e13092c2ea535.png",
+      "icon": "assets/community-icons/9fa9205e101cc107101c7ddf361d7931fde1cd161ad8147488ad3822e3048794.png",
       "author": "SSSSmallSlimeSmile",
       "name": "嗓子 · GSV 翻唱",
       "description": "使用嗓子中的音色翻唱歌曲，支持片段试听、和声保留、批量队列和混音。需另备本地引擎。",
@@ -3576,7 +3576,7 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "selfcare",
-      "icon": "assets/community-icons/b97f294cfa09cd5e244470de93695529a493056ae8d0570f8f6b7dbbc9d05341.png",
+      "icon": "assets/community-icons/30ef3a64d68f08f98f96c43c0d592a980a6f83d590101f4a18b7626dc42cc4ab.png",
       "author": "SSSSmallSlimeSmile",
       "name": "自诊",
       "description": "巡检本机插件和服务状态。默认只记录，可设置自动重载名单，仅自动重载名单内的异常插件。",
@@ -3612,7 +3612,7 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "selfcare/loop",
-      "icon": "assets/community-icons/8e34a2d52fc247ce1854c30bfc0af72e163d5f4c8e2ee6d073148b71f807e418.png",
+      "icon": "assets/community-icons/32f43f16abc457e7ad0f3a2820dccd10e687fac455b8491e1c0a1cab80ce500d.png",
       "author": "SSSSmallSlimeSmile",
       "name": "自我迭代",
       "description": "自诊的子插件。按轮记录和接续长任务，可设置停止条件和自动推进间隔。",
@@ -3656,7 +3656,7 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "selfcare/wake",
-      "icon": "assets/community-icons/7711ca8f1eff738bd559c4405e3fc0ecd09e3043df58e1a71aa6ac388d48bb95.png",
+      "icon": "assets/community-icons/e395866b69feba88f24151e22ffc7d2281344a88bb596b9713037374c8da62a5.png",
       "author": "SSSSmallSlimeSmile",
       "name": "自我唤醒",
       "description": "自诊的子插件。定时唤醒指定会话，可设置权限、每小时上限、总次数和截止时间。",
@@ -3700,17 +3700,30 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "buddy-credits",
-      "version": "0.1.36",
+      "version": "0.1.42",
       "name": "WorkBuddy",
       "author": "ZweiEins",
       "description": "查看积分和消耗，管理本地反代，随包提供子代理。默认开启自动签到，启用时检查本机已有账号并尝试恢复反代。",
       "repository": "https://github.com/ZweiEins/whalelife-aixi-kan",
-      "installation": "https://github.com/ZweiEins/whalelife-aixi-kan/blob/b5c66ba3c4ecfa14e80091dc96faa7f5f5ec4055/README.md",
+      "installation": "https://github.com/ZweiEins/whalelife-aixi-kan/blob/6755148854fb3e5b693a64d16186e7d8d9034239/README.md",
       "feedback": "https://github.com/ZweiEins/whalelife-aixi-kan/issues",
       "dependencies": [],
       "collected": "2026-12-29",
       "stars": 3,
       "verifiedReleases": [
+        {
+          "version": "0.1.42",
+          "hostRange": ">=0.1.42 <0.2.0",
+          "platform": "win32",
+          "arch": "x64",
+          "assetUrl": "https://github.com/ZweiEins/whalelife-aixi-kan/releases/download/v0.1.42/buddy-credits-0.1.42.wlpkg.gz",
+          "sizeBytes": 374434,
+          "sha256": "c886f6c29b54f915091837d1e9d0c2c177999ada137d2b606efe0bc07f9083c3",
+          "dependencies": {},
+          "bundledPluginIds": [
+            "buddy-credits/subagent"
+          ]
+        },
         {
           "version": "0.1.36",
           "hostRange": ">=0.1.42 <0.2.0",
@@ -4114,6 +4127,7 @@ window.WHALELIFE_CATALOG = {
     },
     {
       "id": "hands",
+      "icon": "assets/community-icons/05bec3b6e3aac15b0faeb9dad3907ada3ace2e062ffd8c312b9468d8962fd219.png",
       "author": "SSSSmallSlimeSmile",
       "name": "手",
       "description": "高权限工具，可列目录、读写文件、执行 PowerShell 命令和 Node.js 脚本。目录限制只约束文件路径和工作目录，命令以当前用户权限运行。",
